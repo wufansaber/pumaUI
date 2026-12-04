@@ -898,55 +898,58 @@ class LightPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        paint_simulated_die(painter, self.rect(), channel=2, brightfield=True)
-        painter.setPen(QPen(QColor("#777777"), 1))
-        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
-        for group in (self.care_areas or {}).get("groups", []):
-            page_break = "Page Break" in group.get("kind", "")
-            for area in group.get("areas", []):
+        try:
+            paint_simulated_die(painter, self.rect(), channel=2, brightfield=True)
+            painter.setPen(QPen(QColor("#777777"), 1))
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            for group in (self.care_areas or {}).get("groups", []):
+                page_break = "Page Break" in group.get("kind", "")
+                for area in group.get("areas", []):
+                    self._draw_box(
+                        painter,
+                        area,
+                        QPen(QColor("#c049c9" if page_break else "#9a9a9a"), 2),
+                        QColor(192, 73, 201, 60) if page_break else QColor(165, 165, 165, 90),
+                    )
+            self._draw_box(
+                painter,
+                self.state["noise_box"],
+                QPen(QColor("#d8a500"), 2),
+                QColor(190, 157, 0, 105),
+            )
+            for region in self.state.get("active_regions", []):
                 self._draw_box(
                     painter,
-                    area,
-                    QPen(QColor("#c049c9" if page_break else "#9a9a9a"), 2),
-                    QColor(192, 73, 201, 60) if page_break else QColor(165, 165, 165, 90),
+                    region,
+                    QPen(QColor("#22a850"), 2),
+                    QColor(34, 205, 96, 55),
                 )
-        self._draw_box(
-            painter,
-            self.state["noise_box"],
-            QPen(QColor("#d8a500"), 2),
-            QColor(190, 157, 0, 105),
-        )
-        for region in self.state.get("active_regions", []):
-            self._draw_box(
-                painter,
-                region,
-                QPen(QColor("#22a850"), 2),
-                QColor(34, 205, 96, 55),
-            )
-        if self.drag_start is not None:
-            start, end = self.drag_start, self.stage_position
-            self._draw_box(
-                painter,
-                [
-                    min(start[0], end[0]),
-                    min(start[1], end[1]),
-                    abs(end[0] - start[0]),
-                    abs(end[1] - start[1]),
-                ],
-                QPen(QColor("#ffcf20"), 2),
-                QColor(255, 207, 32, 45),
-            )
-        painter.setPen(QPen(QColor("#e53935"), 2))
-        cross_x = int(self.stage_position[0] * self.width())
-        cross_y = int(self.stage_position[1] * self.height())
-        painter.drawLine(cross_x - 10, cross_y, cross_x + 10, cross_y)
-        painter.drawLine(cross_x, cross_y - 10, cross_x, cross_y + 10)
-        if self.first_corner is not None:
-            painter.setPen(QPen(QColor("#d54bce"), 2))
-            first_x = int(self.first_corner[0] * self.width())
-            first_y = int(self.first_corner[1] * self.height())
-            painter.drawLine(first_x - 8, first_y, first_x + 8, first_y)
-            painter.drawLine(first_x, first_y - 8, first_x, first_y + 8)
+            if self.drag_start is not None:
+                start, end = self.drag_start, self.stage_position
+                self._draw_box(
+                    painter,
+                    [
+                        min(start[0], end[0]),
+                        min(start[1], end[1]),
+                        abs(end[0] - start[0]),
+                        abs(end[1] - start[1]),
+                    ],
+                    QPen(QColor("#ffcf20"), 2),
+                    QColor(255, 207, 32, 45),
+                )
+            painter.setPen(QPen(QColor("#e53935"), 2))
+            cross_x = int(self.stage_position[0] * self.width())
+            cross_y = int(self.stage_position[1] * self.height())
+            painter.drawLine(cross_x - 10, cross_y, cross_x + 10, cross_y)
+            painter.drawLine(cross_x, cross_y - 10, cross_x, cross_y + 10)
+            if self.first_corner is not None:
+                painter.setPen(QPen(QColor("#d54bce"), 2))
+                first_x = int(self.first_corner[0] * self.width())
+                first_y = int(self.first_corner[1] * self.height())
+                painter.drawLine(first_x - 8, first_y, first_x + 8, first_y)
+                painter.drawLine(first_x, first_y - 8, first_x, first_y + 8)
+        finally:
+            painter.end()
 
 
 class ActiveRegionCanvas(QWidget):
@@ -1039,40 +1042,43 @@ class ActiveRegionCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#777b7d"))
-        x0, y0, side = self._die_geometry()
-        die_rect = self.rect()
-        die_rect.setRect(int(x0), int(y0), int(side), int(side))
-        paint_simulated_die(painter, die_rect, channel=2, brightfield=True)
-        painter.setPen(QPen(QColor("#dfe8eb"), 2))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRect(int(x0), int(y0), int(side), int(side))
-        painter.setPen(QPen(QColor(190, 205, 209, 95), 1))
-        for index in range(1, 10):
-            offset = int(side * index / 10.0)
-            painter.drawLine(int(x0) + offset, int(y0), int(x0) + offset, int(y0 + side))
-            painter.drawLine(int(x0), int(y0) + offset, int(x0 + side), int(y0) + offset)
-        for index, region in enumerate(self.regions):
-            selected = index == self.selected_index
-            self._draw_region(
-                painter,
-                region,
-                QPen(QColor("#ffe200" if selected else "#22cd60"), 3 if selected else 2),
-                QColor(255, 226, 0, 75) if selected else QColor(34, 205, 96, 55),
-            )
-        if self.drag_start is not None and self.drag_current is not None:
-            start, end = self.drag_start, self.drag_current
-            self._draw_region(
-                painter,
-                [
-                    min(start[0], end[0]),
-                    min(start[1], end[1]),
-                    abs(end[0] - start[0]),
-                    abs(end[1] - start[1]),
-                ],
-                QPen(QColor("#ffcf20"), 2),
-                QColor(255, 207, 32, 45),
-            )
+        try:
+            painter.fillRect(self.rect(), QColor("#777b7d"))
+            x0, y0, side = self._die_geometry()
+            die_rect = self.rect()
+            die_rect.setRect(int(x0), int(y0), int(side), int(side))
+            paint_simulated_die(painter, die_rect, channel=2, brightfield=True)
+            painter.setPen(QPen(QColor("#dfe8eb"), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(int(x0), int(y0), int(side), int(side))
+            painter.setPen(QPen(QColor(190, 205, 209, 95), 1))
+            for index in range(1, 10):
+                offset = int(side * index / 10.0)
+                painter.drawLine(int(x0) + offset, int(y0), int(x0) + offset, int(y0 + side))
+                painter.drawLine(int(x0), int(y0) + offset, int(x0 + side), int(y0) + offset)
+            for index, region in enumerate(self.regions):
+                selected = index == self.selected_index
+                self._draw_region(
+                    painter,
+                    region,
+                    QPen(QColor("#ffe200" if selected else "#22cd60"), 3 if selected else 2),
+                    QColor(255, 226, 0, 75) if selected else QColor(34, 205, 96, 55),
+                )
+            if self.drag_start is not None and self.drag_current is not None:
+                start, end = self.drag_start, self.drag_current
+                self._draw_region(
+                    painter,
+                    [
+                        min(start[0], end[0]),
+                        min(start[1], end[1]),
+                        abs(end[0] - start[0]),
+                        abs(end[1] - start[1]),
+                    ],
+                    QPen(QColor("#ffcf20"), 2),
+                    QColor(255, 207, 32, 45),
+                )
+        finally:
+            painter.end()
 
 
 class ActiveRegionsDialog(QDialog):
@@ -1524,26 +1530,29 @@ class HistogramPlot(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#f5f5f2"))
-        painter.setPen(QPen(QColor("#555555"), 1))
-        margin = 40
-        painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
-        painter.drawLine(margin, 20, margin, self.height() - margin)
-        colors = ["#215fd5", "#d33131", "#159447"]
-        width = max(1, self.width() - margin - 24)
-        height = max(1, self.height() - 70)
-        for channel_index, channel in enumerate(self.channels):
-            scale = min(1.4, float(channel["light_level"]) / 8.0)
-            painter.setPen(QPen(QColor(colors[channel_index]), 2))
-            previous = None
-            for x in range(width):
-                normalized = x / max(1, width - 1)
-                peak = 0.28 + channel_index * 0.20
-                value = exp(-((normalized - peak) ** 2) / 0.012) * scale
-                point = (margin + x, self.height() - margin - int(value * height * 0.72))
-                if previous:
-                    painter.drawLine(previous[0], previous[1], point[0], point[1])
-                previous = point
+        try:
+            painter.fillRect(self.rect(), QColor("#f5f5f2"))
+            painter.setPen(QPen(QColor("#555555"), 1))
+            margin = 40
+            painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
+            painter.drawLine(margin, 20, margin, self.height() - margin)
+            colors = ["#215fd5", "#d33131", "#159447"]
+            width = max(1, self.width() - margin - 24)
+            height = max(1, self.height() - 70)
+            for channel_index, channel in enumerate(self.channels):
+                scale = min(1.4, float(channel["light_level"]) / 8.0)
+                painter.setPen(QPen(QColor(colors[channel_index]), 2))
+                previous = None
+                for x in range(width):
+                    normalized = x / max(1, width - 1)
+                    peak = 0.28 + channel_index * 0.20
+                    value = exp(-((normalized - peak) ** 2) / 0.012) * scale
+                    point = (margin + x, self.height() - margin - int(value * height * 0.72))
+                    if previous:
+                        painter.drawLine(previous[0], previous[1], point[0], point[1])
+                    previous = point
+        finally:
+            painter.end()
 
 
 class LightSamplePlanDialog(QDialog):
@@ -1759,37 +1768,40 @@ class LightDieCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#7b7b7b"))
-        x0, y0, side, cell = self._geometry()
-        painter.setBrush(QColor("#f8f8f6"))
-        painter.setPen(QPen(QColor("#4f4f4f"), 1))
-        painter.drawEllipse(int(x0), int(y0), int(side), int(side))
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                if not self._valid(col, row):
-                    continue
-                die = self._die(col, row)
-                if die == self.reference_die:
-                    color = QColor("#20d8de")
-                elif die in self.selected:
-                    color = QColor("#d849e5")
-                else:
-                    color = QColor("#eeeeee")
-                painter.setBrush(color)
-                painter.setPen(QPen(QColor("#b0b0b0"), 1))
-                painter.drawRect(
-                    int(x0 + col * cell),
-                    int(y0 + row * cell),
-                    max(1, int(cell - 1)),
-                    max(1, int(cell - 1)),
+        try:
+            painter.fillRect(self.rect(), QColor("#7b7b7b"))
+            x0, y0, side, cell = self._geometry()
+            painter.setBrush(QColor("#f8f8f6"))
+            painter.setPen(QPen(QColor("#4f4f4f"), 1))
+            painter.drawEllipse(int(x0), int(y0), int(side), int(side))
+            for row in range(self.GRID):
+                for col in range(self.GRID):
+                    if not self._valid(col, row):
+                        continue
+                    die = self._die(col, row)
+                    if die == self.reference_die:
+                        color = QColor("#20d8de")
+                    elif die in self.selected:
+                        color = QColor("#d849e5")
+                    else:
+                        color = QColor("#eeeeee")
+                    painter.setBrush(color)
+                    painter.setPen(QPen(QColor("#b0b0b0"), 1))
+                    painter.drawRect(
+                        int(x0 + col * cell),
+                        int(y0 + row * cell),
+                        max(1, int(cell - 1)),
+                        max(1, int(cell - 1)),
+                    )
+            if self.edge_exclusion_percent > 0:
+                inset = side * self.edge_exclusion_percent / 100.0
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#252525"), 1, Qt.DashLine))
+                painter.drawEllipse(
+                    int(x0 + inset),
+                    int(y0 + inset),
+                    max(1, int(side - 2 * inset)),
+                    max(1, int(side - 2 * inset)),
                 )
-        if self.edge_exclusion_percent > 0:
-            inset = side * self.edge_exclusion_percent / 100.0
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#252525"), 1, Qt.DashLine))
-            painter.drawEllipse(
-                int(x0 + inset),
-                int(y0 + inset),
-                max(1, int(side - 2 * inset)),
-                max(1, int(side - 2 * inset)),
-            )
+        finally:
+            painter.end()

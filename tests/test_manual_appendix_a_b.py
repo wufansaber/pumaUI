@@ -190,6 +190,12 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
             "Select Inspection", "Wafer", "Tests", "Lot Plan",
             "Wafer Post Processing", "Setup Run", "Save Inspection",
         }.issubset(actions("Set Up")))
+        setup_action = next(action for action in window.menuBar().actions() if action.text() == "Set Up")
+        setup_run = next(action for action in setup_action.menu().actions() if action.text() == "Setup Run")
+        self.assertEqual(
+            [action.text() for action in setup_run.menu().actions()],
+            ["Run One Wafer", "View Current Run Log", "Snapshot Review"],
+        )
         self.assertTrue({
             "Inspection Queue", "Lot Plan", "Snapshot Review", "View Run Log",
         }.issubset(actions("Run")))
@@ -245,28 +251,52 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
     def test_secs_manual_paths_change_persisted_state(self):
         window = self.make_window()
 
-        def menu_actions(menu):
-            return {action.text() for action in menu.actions()}
-
         tools_action = next(action for action in window.menuBar().actions() if action.text() == "Tools")
         secs_action = next(action for action in tools_action.menu().actions() if action.text() == "SECS")
-        self.assertTrue({
-            "Disable Communication", "Online / Remote Mode", "Online / Local Mode",
+        secs_labels = [action.text() for action in secs_action.menu().actions()]
+        self.assertEqual(secs_labels, [
+            "Enable Communication", "Disable Communication", "",
+            "Offline Equipment", "Online/Remote Mode", "Online/Local Mode", "",
             "Set E10 States...", "Set Equipment Constants...",
-            "Send Message To Host...", "Synchronize Clock",
-            "Process Program Upload / Download...",
-        }.issubset(menu_actions(secs_action.menu())))
+            "Send Message To Host...", "Synchronize Clock", "",
+            "ProcessProgram Upload", "ProcessProgram Download",
+        ])
+        self.assertTrue(window.secs_disable_action.isEnabled())
+        self.assertFalse(window.secs_enable_action.isEnabled())
+        self.assertFalse(window.secs_local_action.isEnabled())
+        self.assertTrue(window.secs_remote_action.isEnabled())
+        self.assertTrue(window.secs_upload_action.isEnabled())
 
-        window.toggle_secs_communication()
+        self.assertTrue(window.set_secs_communication(False))
         communication = self.store.get_preferences()["communication"]
         self.assertFalse(communication["secs_enabled"])
-        self.assertEqual(window.secs_communication_action.text(), "Enable Communication")
+        self.assertEqual(communication["control_mode"], "Local")
+        self.assertTrue(window.secs_enable_action.isEnabled())
+        self.assertFalse(window.secs_disable_action.isEnabled())
+        self.assertFalse(window.secs_offline_action.isEnabled())
+        self.assertFalse(window.secs_remote_action.isEnabled())
+        self.assertFalse(window.secs_local_action.isEnabled())
+        self.assertTrue(window.secs_e10_action.isEnabled())
+        self.assertFalse(window.secs_host_message_action.isEnabled())
+        self.assertFalse(window.secs_sync_clock_action.isEnabled())
+        self.assertFalse(window.secs_upload_action.isEnabled())
+        self.assertFalse(window.secs_download_action.isEnabled())
+        self.assertFalse(window.set_secs_control_mode("Remote"))
 
-        window.wafer_runtime_state["wafer_loaded"] = True
+        self.assertTrue(window.set_secs_communication(True))
         self.assertTrue(window.set_secs_control_mode("Remote"))
         communication = self.store.get_preferences()["communication"]
         self.assertTrue(communication["secs_enabled"])
         self.assertEqual(communication["control_mode"], "Remote")
+        self.assertFalse(window.secs_disable_action.isEnabled())
+        self.assertFalse(window.secs_offline_action.isEnabled())
+        self.assertFalse(window.secs_remote_action.isEnabled())
+        self.assertTrue(window.secs_local_action.isEnabled())
+        self.assertFalse(window.set_secs_control_mode("Offline"))
+        self.assertEqual(self.store.get_preferences()["communication"]["control_mode"], "Remote")
+        self.assertTrue(window.set_secs_control_mode("Local"))
+        self.assertEqual(self.store.get_preferences()["communication"]["control_mode"], "Local")
+        self.assertTrue(window.secs_disable_action.isEnabled())
 
         window.synchronize_host_clock()
         admin = self.store.get_preferences()["system_admin"]

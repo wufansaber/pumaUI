@@ -121,6 +121,7 @@ class RecipeStoreTests(unittest.TestCase):
         self.assertEqual(len(store.list_results()), 1)
         self.assertEqual(store.list_results()[0]["defect_count"], 12)
         self.assertEqual(store.list_result_backups()[0]["backup_of"], old["id"])
+        self.assertIn("Results300Backup", store.list_result_backups()[0]["backup_path"])
 
     def test_print_on_run_preferences_persist(self):
         store = RecipeStore(self.store_path)
@@ -156,6 +157,28 @@ class RecipeStoreTests(unittest.TestCase):
         communication = RecipeStore(self.store_path).get_preferences()["communication"]
         self.assertEqual(communication["secs_port"], 5000)
         self.assertEqual(communication["ilink_port"], 6000)
+
+    def test_results_are_stored_outside_the_recipe_file(self):
+        store = RecipeStore(self.store_path)
+        saved = store.save_result({
+            "lot_id": "LOT-9",
+            "wafer_id": "W09",
+            "inspection": "Metal",
+            "status": "Complete",
+            "defect_count": 4,
+            "defects": [{"id": 1}] * 20,
+        })
+        recipe_file = json.loads(self.store_path.read_text(encoding="utf-8"))
+        self.assertEqual(recipe_file["results"], [])
+        self.assertEqual(recipe_file["result_index"][0]["lot_id"], "LOT-9")
+        self.assertNotIn("defects", recipe_file["result_index"][0])
+
+        reopened = RecipeStore(self.store_path)
+        self.assertEqual(reopened.result_count(), 1)
+        self.assertEqual(reopened.result_summaries("Metal")[0]["defect_count"], 4)
+        self.assertEqual(len(reopened.get_result(saved["id"])["defects"]), 20)
+        recipe_file = json.loads(self.store_path.read_text(encoding="utf-8"))
+        self.assertEqual(recipe_file["results"], [])
 
 
 if __name__ == "__main__":

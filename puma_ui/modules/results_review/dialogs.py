@@ -94,6 +94,7 @@ from .models import (
     sensitivity_test_names,
     normalized_filter_analysis_state,
     result_matches_recipe,
+    version_match_errors,
     review_summary,
     select_wafer_transfer_defects,
 )
@@ -250,6 +251,24 @@ def _defect_grid_columns():
 
 
 GRID_COLUMNS = _defect_grid_columns()
+# Assigned only after wafer post-processing, so a partial snapshot hides them.
+POST_PROCESS_GRID_KEYS = {
+    "sample",
+    "cluster_id",
+    "repeater_id",
+    "class_code",
+    "cag_code",
+    "ido_rough_code",
+    "ido_rough_group",
+    "super_class",
+}
+POST_PROCESS_CHARTS = {
+    "Class Code",
+    "Cluster ID",
+    "Repeater ID",
+    "CAG Code",
+    "Super Class",
+}
 FIXED_GRID_COLUMNS = ("id", "marked", "sample", "manual_class")
 GRID_CHECK_COLUMNS = {"marked", "sample"}
 GRID_CHOICE_COLUMNS = {"manual_class"}
@@ -1925,7 +1944,7 @@ class DefectChart(QWidget):
 
 
 class DefectFilterDialog(QDialog):
-    def __init__(self, result, state=None, parent=None):
+    def __init__(self, result, state=None, parent=None, post_processing=True):
         super().__init__(parent)
         self.review_result = result
         self.state = {**default_filter_state(), **(state or {})}
@@ -1981,6 +2000,19 @@ class DefectFilterDialog(QDialog):
         buttons.addWidget(reset)
         buttons.addWidget(cancel)
         root.addLayout(buttons)
+        if not post_processing:
+            self._disable_post_processing_filters()
+
+    def _disable_post_processing_filters(self):
+        """Sampling, clustering, repeaters, and post-process class codes are not available yet."""
+        note = "Available after wafer post-processing is complete."
+        for control in (self.cluster_mode, self.repeater_mode):
+            control.setEnabled(False)
+            control.setToolTip(note)
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index) == "Class Code":
+                self.tabs.setTabEnabled(index, False)
+                self.tabs.setTabToolTip(index, note)
 
     def _choice(self, values, current):
         control = QComboBox()
@@ -11543,7 +11575,7 @@ class ReviewWorkspace(QDialog):
             ("Increase Aperture", lambda: self._step_spin(self.review_aperture, 1)),
             ("Decrease Aperture", lambda: self._step_spin(self.review_aperture, -1)),
         ):
-            optics_menu.addAction(label, callback)
+            self.machine_free_actions.append(optics_menu.addAction(label, callback))
 
         if self.snapshot_mode:
             menu = bar.addMenu("Snapshot Review")
@@ -11579,7 +11611,10 @@ class ReviewWorkspace(QDialog):
         self.access_menu = menu
 
         view_menu = bar.addMenu("View")
-        view_menu.addAction("Camera Image", lambda: self._call_parent("open_image_display"))
+        self.view_camera_action = view_menu.addAction(
+            "Camera Image", lambda: self._call_parent("open_image_display")
+        )
+        self.machine_free_actions.append(self.view_camera_action)
         logs = view_menu.addMenu("Logs")
         logs.addAction("Run Logs", lambda: self._call_parent("open_system_log", "run"))
         logs.addAction("Daily Logs", lambda: self._call_parent("open_system_log", "daily"))
@@ -11653,12 +11688,18 @@ class ReviewWorkspace(QDialog):
         dialog = SelectLotResultsDialog(self.store, self.current_recipe, self)
         if _exec(dialog) != QDialog.Accepted or dialog.selected_result is None:
             return
+        errors = version_match_errors(dialog.selected_result, self.current_recipe)
+        if errors:
+            QMessageBox.warning(self, "Version ID Mismatch", "\n".join(errors))
+            return
         self._load_result(dialog.selected_result)
 
     def _load_result(self, result):
         self.result = deepcopy(result)
         self.available_grid_columns = _review_grid_columns(self.result)
         self.grid_columns = _initial_review_grid_columns(self.result, self.available_grid_columns)
+        if hasattr(self, "_grid_columns_with_postprocess"):
+            del self._grid_columns_with_postprocess
         self.filters = default_filter_state()
         self.selected_id = None
         self.selected_ids.clear()
@@ -11793,6 +11834,8 @@ class ReviewWorkspace(QDialog):
         optics.addWidget(self.sizing_ruler_button)
         optics.addStretch(1)
         layout.addLayout(optics)
+        self.optics_toolbar_host = bar
+        self.machine_free_controls.append(bar)
         return bar
 
     def _optics_badge(self, kind: str) -> QLabel:
@@ -11822,6 +11865,11 @@ class ReviewWorkspace(QDialog):
         layout.setContentsMargins(8, 14, 6, 12)
         layout.setSpacing(8)
         if self.snapshot_mode:
+            title = QLabel("Snapshot Review")
+            title.setAlignment(Qt.AlignCenter)
+            title.setWordWrap(True)
+            title.setStyleSheet("font-weight: 600;")
+            layout.addWidget(title)
             commands = (
                 ("Update\nSnapshot", self._update_snapshot, False, False, "Update Snapshot"),
                 ("Sensitivity Tuner", self._sensitivity_tuner, False, False, "Sensitivity Tuner"),
@@ -11879,6 +11927,9 @@ class ReviewWorkspace(QDialog):
             if text == "Update\nSnapshot":
                 self.snapshot_rail_update = button
             layout.addWidget(SubmenuButtonRow(button, arrow))
+        if self.snapshot_mode:
+            layout.addWidget(self._snapshot_wafer_loader())
+            layout.addWidget(self._snapshot_stage_controls())
         layout.addStretch(1)
         end = ClassicButton("End")
         end.setFixedHeight(40)
@@ -11887,6 +11938,80 @@ class ReviewWorkspace(QDialog):
         end.clicked.connect(self.accept)
         layout.addWidget(SubmenuButtonRow(end))
         return rail
+
+    def _snapshot_wafer_loader(self):
+        """Another wafer in the lot can be selected while swathing; loading waits until the machine is free."""
+        host = QWidget()
+        column = QVBoxLayout(host)
+        column.setContentsMargins(6, 4, 6, 0)
+        column.setSpacing(4)
+        column.addWidget(QLabel("Wafer"))
+        self.snapshot_wafer_choice = QComboBox()
+        current = str(self.result.get("wafer_id") or "Current")
+        others = [
+            str(item)
+            for item in (self.result.get("lot_wafer_ids") or [])
+            if str(item) and str(item) != current
+        ]
+        self.snapshot_wafer_choice.addItems([current, *others])
+        self.snapshot_wafer_choice.setToolTip(
+            "Select another wafer from the same lot. Loading waits until the machine is free."
+        )
+        column.addWidget(self.snapshot_wafer_choice)
+        self.load_snapshot_wafer = QPushButton("Load Wafer")
+        self.load_snapshot_wafer.setToolTip(
+            "Load the selected wafer. Disabled until the inspection system finishes swathing."
+        )
+        self.load_snapshot_wafer.clicked.connect(self._load_snapshot_wafer)
+        self.machine_free_controls.append(self.load_snapshot_wafer)
+        column.addWidget(self.load_snapshot_wafer)
+        return host
+
+    def _snapshot_stage_controls(self):
+        stage = QGroupBox("Move Stage")
+        grid = QGridLayout(stage)
+        grid.setContentsMargins(6, 6, 6, 6)
+        grid.setSpacing(2)
+        moves = (
+            ("↖", 0, 0), ("↑", 0, 1), ("↗", 0, 2),
+            ("←", 1, 0), ("•", 1, 1), ("→", 1, 2),
+            ("↙", 2, 0), ("↓", 2, 1), ("↘", 2, 2),
+        )
+        for label, row, column in moves:
+            button = QPushButton(label)
+            button.setFixedSize(28, 28)
+            button.setStyleSheet("QPushButton { min-height: 0; padding: 0; font-weight: 700; }")
+            button.clicked.connect(lambda _checked=False, label=label: self._move_snapshot_stage(label))
+            grid.addWidget(button, row, column)
+        self.snapshot_stage_box = stage
+        self.machine_free_controls.append(stage)
+        return stage
+
+    def _load_snapshot_wafer(self):
+        if not self._machine_is_free():
+            self.status.setText("Load Wafer is available after the inspection system finishes swathing.")
+            return
+        wafer = self.snapshot_wafer_choice.currentText()
+        self.status.setText(f"Loaded wafer {wafer}.")
+
+    def _move_snapshot_stage(self, label):
+        if not self._machine_is_free():
+            return
+        self.status.setText("Stage centered." if label == "•" else f"Stage moved {label}.")
+
+    def _snapshot_data_complete(self):
+        if not self.snapshot_mode:
+            return True
+        return bool(self.result.get("snapshot_complete"))
+
+    def _machine_is_free(self):
+        if self.result.get("review_mode") == "Review Only":
+            return False
+        if not self.snapshot_mode:
+            return True
+        if "machine_free" in self.result:
+            return bool(self.result.get("machine_free"))
+        return bool(self.result.get("snapshot_complete"))
 
     def _set_optics_engaged(self, engaged):
         self.optics_engaged = bool(engaged)
@@ -12128,7 +12253,7 @@ class ReviewWorkspace(QDialog):
         menu = QMenu(mark)
         menu.addAction("Mark Selected Defects", lambda: self._mark_selected(True))
         menu.addAction("Clear Marks For Selected Defects", lambda: self._mark_selected(False))
-        menu.addAction("Sample Marked Defects", self._sample_marked)
+        self.sample_marked_action = menu.addAction("Sample Marked Defects", self._sample_marked)
         menu.addAction("Clear Marked Defects", self._clear_all_marks)
         # The dropdown lives on its own caret so clicking the face always marks
         # the selection instead of tearing a popup open.
@@ -12243,6 +12368,8 @@ class ReviewWorkspace(QDialog):
             "send-lot",
             self._send_lot,
         )
+        self.send_images = send_images
+        self.send_lot = send_lot
         for button in (send_images, send_wafer, send_lot):
             self.complete_data_controls.append(button)
             transfer_row.addWidget(button)
@@ -14151,6 +14278,22 @@ class ReviewWorkspace(QDialog):
         if mode == "Test Summary":
             lines = [f"{name}: {count}" for name, count in sorted(summary["by_test"].items())]
             text = "Tests\n" + ("\n".join(lines) if lines else "No visible defects")
+            if self._snapshot_data_complete():
+                clustered_ids = [
+                    item.get("cluster_id") for item in self.visible_defects if item.get("cluster_id")
+                ]
+                dies = {(item.get("die_x"), item.get("die_y")) for item in self.visible_defects}
+                text += (
+                    f"\nClusters: {len(set(clustered_ids))}"
+                    f"\nClustered Defects: {len(clustered_ids)}"
+                    f"\nUnclustered Defects: {len(self.visible_defects) - len(clustered_ids)}"
+                    f"\nDie Inspected: {len(dies)}"
+                )
+            else:
+                text += (
+                    "\nClusters, Clustered Defects, Unclustered Defects, and Die Inspected "
+                    "are not available until post-processing is complete."
+                )
         elif mode == "Classification Summary":
             lines = [f"Class {code}: {count}" for code, count in sorted(summary["by_class"].items())]
             text = "Classification\n" + ("\n".join(lines) if lines else "No visible defects")
@@ -14717,6 +14860,12 @@ class ReviewWorkspace(QDialog):
         self._refresh_defects(self.selected_id)
         self.status.setText("Reset Filter: all defects restored to the Defect Grid.")
 
+    def _run_classifiers(self):
+        if not self._snapshot_data_complete():
+            self.status.setText("Classifiers cannot be run until wafer post-processing is complete.")
+            return
+        self.status.setText("Classifiers can run on the completed wafer data.")
+
     def _classify(self):
         selected = [item for item in self.result.get("defects", []) if item.get("id") in self.selected_ids]
         marked = [item for item in self.result.get("defects", []) if item.get("marked")]
@@ -14738,7 +14887,12 @@ class ReviewWorkspace(QDialog):
         self._refresh_defects(self.selected_id)
 
     def _filter(self):
-        dialog = DefectFilterDialog(self.result, self.filters, self)
+        dialog = DefectFilterDialog(
+            self.result,
+            self.filters,
+            self,
+            post_processing=self._snapshot_data_complete(),
+        )
         if _exec(dialog) == QDialog.Accepted and dialog.result_filters is not None:
             self.filters = dialog.result_filters
             self._refresh_defects()
@@ -14872,6 +15026,7 @@ class ReviewWorkspace(QDialog):
         self.defect_details_bar.hide()
         self.review_panes_layout.insertWidget(0, page, 1)
         self.review_rail_layout.insertWidget(self.review_rail_layout.count() - 1, page.stage_box)
+        page.stage_box.setEnabled(self._machine_is_free())
         self._mark_offset_button(die_origin)
         label = "die origin" if die_origin else "current defect"
         self.status.setText(f"Stage connected. Crosshair is at the {label}.")
@@ -15082,10 +15237,24 @@ class ReviewWorkspace(QDialog):
         self._refresh_snapshot_controls()
 
     def _refresh_snapshot_controls(self):
-        complete = not self.snapshot_mode or bool(self.result.get("snapshot_complete"))
+        complete = self._snapshot_data_complete()
+        machine_free = self._machine_is_free()
+        for control in (
+            getattr(self, "defect_details", None),
+            getattr(self, "detail_defect_id", None),
+            getattr(self, "detail_die", None),
+            getattr(self, "detail_rough", None),
+            getattr(self, "detail_cluster", None),
+        ):
+            if control is not None and control not in self.machine_free_controls:
+                self.machine_free_controls.append(control)
+        for widget in getattr(self, "image_widgets", []):
+            if widget not in self.machine_free_controls:
+                self.machine_free_controls.append(widget)
         for control in self.complete_data_controls:
             control.setEnabled(complete)
-        machine_free = complete and self.result.get("review_mode") != "Review Only"
+        if hasattr(self, "sample_marked_action"):
+            self.sample_marked_action.setEnabled(complete)
         for control in self.machine_free_controls:
             control.setEnabled(machine_free)
         if hasattr(self, "grab_dbb_clips"):
@@ -15119,6 +15288,55 @@ class ReviewWorkspace(QDialog):
             button.setEnabled(lot_ready)
         if hasattr(self, "sensitivity_menu_action"):
             self.sensitivity_menu_action.setEnabled(lot_ready)
+        self._apply_snapshot_data_gates()
+
+    def _apply_snapshot_data_gates(self):
+        """Hide post-processing columns, charts, and defect-detail rows until wafer data is complete."""
+        complete = self._snapshot_data_complete()
+        if not hasattr(self, "_grid_columns_with_postprocess"):
+            self._grid_columns_with_postprocess = list(self.grid_columns)
+        desired = list(self._grid_columns_with_postprocess)
+        if not complete:
+            desired = [key for key in desired if key not in POST_PROCESS_GRID_KEYS]
+        if desired != list(self.grid_columns):
+            self.grid_columns = desired
+            if hasattr(self, "grid"):
+                self._apply_grid_headers()
+                if self.result.get("defects"):
+                    self._refresh_defects(self.selected_id)
+        self._apply_chart_dimensions(complete)
+        if hasattr(self, "detail_cluster"):
+            self.detail_cluster.setVisible(complete)
+        if hasattr(self, "summary"):
+            self._refresh_summary()
+
+    def _apply_chart_dimensions(self, complete):
+        if not hasattr(self, "chart_dimension"):
+            return
+        if not hasattr(self, "_all_chart_dimensions"):
+            self._all_chart_dimensions = [
+                self.chart_dimension.itemText(index)
+                for index in range(self.chart_dimension.count())
+            ]
+        items = list(self._all_chart_dimensions)
+        if not complete:
+            items = [item for item in items if item not in POST_PROCESS_CHARTS]
+        existing = [
+            self.chart_dimension.itemText(index)
+            for index in range(self.chart_dimension.count())
+        ]
+        if existing == items:
+            return
+        current = self.chart_dimension.currentText()
+        self.chart_dimension.blockSignals(True)
+        self.chart_dimension.clear()
+        self.chart_dimension.addItems(items)
+        if current in items:
+            self.chart_dimension.setCurrentText(current)
+        elif items:
+            self.chart_dimension.setCurrentIndex(0)
+        self.chart_dimension.blockSignals(False)
+        self._refresh_chart()
 
     def _save_result(self):
         if self.result.get("placeholder"):
@@ -15212,6 +15430,13 @@ class ReviewWorkspace(QDialog):
         self.detail_classify.setToolTip("Assign a class code to the current defect or the selected defects.")
         self._lock_text_width(self.detail_classify, "Classify Defect(s)", 28)
         row.addWidget(self.detail_classify)
+        self.run_classifiers = QPushButton("Run Classifiers")
+        self.run_classifiers.setToolTip(
+            "Run classifiers. Available only after wafer post-processing is complete."
+        )
+        self.run_classifiers.clicked.connect(self._run_classifiers)
+        self.complete_data_controls.append(self.run_classifiers)
+        row.addWidget(self.run_classifiers)
         row.addStretch(1)
         return bar
 

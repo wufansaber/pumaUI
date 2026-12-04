@@ -155,20 +155,23 @@ class StatusDot(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(self.color)
-        painter.drawEllipse(1, 1, 14, 14)
-        if self.status == "valid":
-            painter.setPen(QPen(QColor("#ffffff"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            painter.drawLine(4, 8, 7, 11)
-            painter.drawLine(7, 11, 12, 5)
-        elif self.status == "nonoptimal":
-            painter.setBrush(QColor("#ffffff"))
-            painter.drawEllipse(6, 6, 4, 4)
-        elif self.status in {"incomplete", "invalid"}:
-            painter.setPen(QPen(QColor("#ffffff"), 2, Qt.SolidLine, Qt.RoundCap))
-            painter.drawLine(4, 8, 12, 8)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.color)
+            painter.drawEllipse(1, 1, 14, 14)
+            if self.status == "valid":
+                painter.setPen(QPen(QColor("#ffffff"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.drawLine(4, 8, 7, 11)
+                painter.drawLine(7, 11, 12, 5)
+            elif self.status == "nonoptimal":
+                painter.setBrush(QColor("#ffffff"))
+                painter.drawEllipse(6, 6, 4, 4)
+            elif self.status in {"incomplete", "invalid"}:
+                painter.setPen(QPen(QColor("#ffffff"), 2, Qt.SolidLine, Qt.RoundCap))
+                painter.drawLine(4, 8, 12, 8)
+        finally:
+            painter.end()
 
 
 class ActionLabel(QLabel):
@@ -195,17 +198,20 @@ class WaferMap(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = self.rect().adjusted(10, 10, -16, -16)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#b8b8b8"), 2))
-        painter.drawEllipse(x, y, side, side)
-        painter.setPen(QPen(QColor("#bbbbbb"), 2))
-        painter.drawEllipse(self.width() - 24, self.height() - 24, 8, 8)
-        painter.drawLine(self.width() - 18, self.height() - 18, self.width() - 13, self.height() - 13)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            rect = self.rect().adjusted(10, 10, -16, -16)
+            side = min(rect.width(), rect.height())
+            x = rect.center().x() - side // 2
+            y = rect.center().y() - side // 2
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#b8b8b8"), 2))
+            painter.drawEllipse(x, y, side, side)
+            painter.setPen(QPen(QColor("#bbbbbb"), 2))
+            painter.drawEllipse(self.width() - 24, self.height() - 24, 8, 8)
+            painter.drawLine(self.width() - 18, self.height() - 18, self.width() - 13, self.height() - 13)
+        finally:
+            painter.end()
 
 
 class OverviewWaferMap(QWidget):
@@ -226,41 +232,44 @@ class OverviewWaferMap(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = self.rect().adjusted(2, 0, -26, -24)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            rect = self.rect().adjusted(2, 0, -26, -24)
+            side = min(rect.width(), rect.height())
+            x = rect.center().x() - side // 2
+            y = rect.center().y() - side // 2
 
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#cfcfcf"), 1))
-        painter.drawEllipse(x, y, side, side)
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#cfcfcf"), 1))
+            painter.drawEllipse(x, y, side, side)
 
-        if not self.blank:
-            center_x = x + side / 2
-            center_y = y + side / 2
-            radius = side / 2
-            clip_step = 5
-            painter.setPen(QPen(QColor("#b6b6b6"), 1))
-            for offset in range(clip_step, side, clip_step):
-                x_line = x + offset
-                dx = x_line - center_x
-                y_extent = (radius * radius - dx * dx) ** 0.5 if abs(dx) <= radius else 0
-                painter.drawLine(int(x_line), int(center_y - y_extent), int(x_line), int(center_y + y_extent))
-                y_line = y + offset
-                dy = y_line - center_y
-                x_extent = (radius * radius - dy * dy) ** 0.5 if abs(dy) <= radius else 0
-                painter.drawLine(int(center_x - x_extent), int(y_line), int(center_x + x_extent), int(y_line))
-            painter.setPen(QPen(QColor("#00a040"), 2))
-            painter.drawLine(int(center_x), int(center_y - 5), int(center_x), int(center_y + 5))
-            painter.drawLine(int(center_x - 5), int(center_y), int(center_x + 5), int(center_y))
+            if not self.blank:
+                center_x = x + side / 2
+                center_y = y + side / 2
+                radius = side / 2
+                clip_step = 5
+                painter.setPen(QPen(QColor("#b6b6b6"), 1))
+                for offset in range(clip_step, side, clip_step):
+                    x_line = x + offset
+                    dx = x_line - center_x
+                    y_extent = (radius * radius - dx * dx) ** 0.5 if abs(dx) <= radius else 0
+                    painter.drawLine(int(x_line), int(center_y - y_extent), int(x_line), int(center_y + y_extent))
+                    y_line = y + offset
+                    dy = y_line - center_y
+                    x_extent = (radius * radius - dy * dy) ** 0.5 if abs(dy) <= radius else 0
+                    painter.drawLine(int(center_x - x_extent), int(y_line), int(center_x + x_extent), int(y_line))
+                painter.setPen(QPen(QColor("#00a040"), 2))
+                painter.drawLine(int(center_x), int(center_y - 5), int(center_x), int(center_y + 5))
+                painter.drawLine(int(center_x - 5), int(center_y), int(center_x + 5), int(center_y))
 
-        glass_x = self.width() - 20
-        glass_y = self.height() - 20
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#8d8d8d"), 1.6))
-        painter.drawEllipse(glass_x, glass_y, 9, 9)
-        painter.drawLine(glass_x + 7, glass_y + 7, glass_x + 13, glass_y + 13)
+            glass_x = self.width() - 20
+            glass_y = self.height() - 20
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#8d8d8d"), 1.6))
+            painter.drawEllipse(glass_x, glass_y, 9, 9)
+            painter.drawLine(glass_x + 7, glass_y + 7, glass_x + 13, glass_y + 13)
+        finally:
+            painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
@@ -281,23 +290,26 @@ class DieCornerMap(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = self.rect().adjusted(4, 2, -26, -22)
-        painter.fillRect(rect, QColor("#5f8790"))
-        painter.setPen(QPen(QColor("#527780"), 1))
-        for offset in range(0, rect.width(), 6):
-            painter.drawLine(rect.left() + offset, rect.top(), rect.left() + offset, rect.bottom())
-        corner_x = rect.left() + int(rect.width() * 0.46)
-        corner_y = rect.top() + int(rect.height() * 0.48)
-        painter.setBrush(QColor("#c8c2e8"))
-        painter.setPen(QPen(QColor("#8d85bb"), 1))
-        painter.drawRect(corner_x, corner_y, rect.right() - corner_x, rect.bottom() - corner_y)
-        painter.setPen(QPen(QColor("#24343c"), 2))
-        painter.drawLine(corner_x, corner_y, corner_x, rect.bottom())
-        painter.drawLine(corner_x, corner_y, rect.right(), corner_y)
-        painter.setPen(QPen(QColor("#b8b8b8"), 1.6))
-        painter.drawEllipse(self.width() - 18, self.height() - 18, 8, 8)
-        painter.drawLine(self.width() - 12, self.height() - 12, self.width() - 6, self.height() - 6)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            rect = self.rect().adjusted(4, 2, -26, -22)
+            painter.fillRect(rect, QColor("#5f8790"))
+            painter.setPen(QPen(QColor("#527780"), 1))
+            for offset in range(0, rect.width(), 6):
+                painter.drawLine(rect.left() + offset, rect.top(), rect.left() + offset, rect.bottom())
+            corner_x = rect.left() + int(rect.width() * 0.46)
+            corner_y = rect.top() + int(rect.height() * 0.48)
+            painter.setBrush(QColor("#c8c2e8"))
+            painter.setPen(QPen(QColor("#8d85bb"), 1))
+            painter.drawRect(corner_x, corner_y, rect.right() - corner_x, rect.bottom() - corner_y)
+            painter.setPen(QPen(QColor("#24343c"), 2))
+            painter.drawLine(corner_x, corner_y, corner_x, rect.bottom())
+            painter.drawLine(corner_x, corner_y, rect.right(), corner_y)
+            painter.setPen(QPen(QColor("#b8b8b8"), 1.6))
+            painter.drawEllipse(self.width() - 18, self.height() - 18, 8, 8)
+            painter.drawLine(self.width() - 12, self.height() - 12, self.width() - 6, self.height() - 6)
+        finally:
+            painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if self.zoom_callback:
@@ -320,9 +332,12 @@ class WaferDisk(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        if self.kind in {"empty", "present"}:
-            painter.fillRect(self.rect(), thumbnail_surface_color(self))
-        paint_wafer_thumbnail(painter, self.width(), self.kind, self.orientation)
+        try:
+            if self.kind in {"empty", "present"}:
+                painter.fillRect(self.rect(), thumbnail_surface_color(self))
+            paint_wafer_thumbnail(painter, self.width(), self.kind, self.orientation)
+        finally:
+            painter.end()
 
 
 def thumbnail_surface_color(widget: QWidget) -> QColor:
@@ -493,25 +508,28 @@ class EmptyScrollTrack(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, False)
-        width = self.width()
-        height = self.height()
-        button = 16
-        self._paint_button(painter, 0, width, button, up=True)
-        lower = max(button, height - button)
-        self._paint_button(painter, lower, width, button, up=False)
-        top = button
-        bottom = lower
-        if bottom <= top:
-            return
-        painter.fillRect(0, top, width, bottom - top, QColor("#e7e4db"))
-        for y in range(top, bottom):
-            for x in range(width):
-                if (x + y) % 2 == 0:
-                    painter.setPen(QColor("#d5d1c7"))
-                else:
-                    painter.setPen(QColor("#f3f1ea"))
-                painter.drawPoint(x, y)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, False)
+            width = self.width()
+            height = self.height()
+            button = 16
+            self._paint_button(painter, 0, width, button, up=True)
+            lower = max(button, height - button)
+            self._paint_button(painter, lower, width, button, up=False)
+            top = button
+            bottom = lower
+            if bottom <= top:
+                return
+            painter.fillRect(0, top, width, bottom - top, QColor("#e7e4db"))
+            for y in range(top, bottom):
+                for x in range(width):
+                    if (x + y) % 2 == 0:
+                        painter.setPen(QColor("#d5d1c7"))
+                    else:
+                        painter.setPen(QColor("#f3f1ea"))
+                    painter.drawPoint(x, y)
+        finally:
+            painter.end()
 
     def _paint_button(self, painter: QPainter, top: int, width: int, height: int, *, up: bool):
         painter.fillRect(0, top, width, height, QColor("#e4e1d8"))
@@ -689,78 +707,81 @@ class GroupHeader(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        rect = self.rect()
-        pane = self.variant == "pane"
-        if pane:
-            top = QColor("#3f6fc0")
-            bottom = QColor("#2b5699")
-            span = max(1, rect.height() - 1)
-            for y in range(span):
-                blend = y / max(1, span - 1)
-                painter.fillRect(
-                    0, y, rect.width(), 1,
-                    QColor(
-                        int(top.red() + (bottom.red() - top.red()) * blend),
-                        int(top.green() + (bottom.green() - top.green()) * blend),
-                        int(top.blue() + (bottom.blue() - top.blue()) * blend),
-                    ),
-                )
-            painter.setPen(QColor("#1d3f86"))
-            painter.drawLine(0, rect.height() - 1, rect.width() - 1, rect.height() - 1)
-            ink = QColor("#ffffff")
-            triangle_ink = QColor("#ffffff")
-        else:
-            painter.fillRect(rect, QColor("#e4e1d8"))
-            painter.setPen(QColor("#fbf9f3"))
-            painter.drawLine(0, 0, rect.width() - 1, 0)
-            painter.setPen(QColor("#a8a49a"))
-            painter.drawLine(0, rect.height() - 1, rect.width() - 1, rect.height() - 1)
-            painter.drawLine(rect.width() - 1, 0, rect.width() - 1, rect.height() - 1)
-            ink = QColor("#1d1f23")
-            triangle_ink = QColor("#2a2a2a")
-        expanded = self.group is None or self.group.is_expanded()
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(triangle_ink)
-        scale = self._ui_scale
-        font = QFont(self.font())
-        font.setPixelSize(max(9, int(round(11 * scale))))
-        if pane:
-            font.setBold(True)
-        if self.rail:
-            center_x = rect.width() // 2
+        try:
+            rect = self.rect()
+            pane = self.variant == "pane"
+            if pane:
+                top = QColor("#3f6fc0")
+                bottom = QColor("#2b5699")
+                span = max(1, rect.height() - 1)
+                for y in range(span):
+                    blend = y / max(1, span - 1)
+                    painter.fillRect(
+                        0, y, rect.width(), 1,
+                        QColor(
+                            int(top.red() + (bottom.red() - top.red()) * blend),
+                            int(top.green() + (bottom.green() - top.green()) * blend),
+                            int(top.blue() + (bottom.blue() - top.blue()) * blend),
+                        ),
+                    )
+                painter.setPen(QColor("#1d3f86"))
+                painter.drawLine(0, rect.height() - 1, rect.width() - 1, rect.height() - 1)
+                ink = QColor("#ffffff")
+                triangle_ink = QColor("#ffffff")
+            else:
+                painter.fillRect(rect, QColor("#e4e1d8"))
+                painter.setPen(QColor("#fbf9f3"))
+                painter.drawLine(0, 0, rect.width() - 1, 0)
+                painter.setPen(QColor("#a8a49a"))
+                painter.drawLine(0, rect.height() - 1, rect.width() - 1, rect.height() - 1)
+                painter.drawLine(rect.width() - 1, 0, rect.width() - 1, rect.height() - 1)
+                ink = QColor("#1d1f23")
+                triangle_ink = QColor("#2a2a2a")
+            expanded = self.group is None or self.group.is_expanded()
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(triangle_ink)
+            scale = self._ui_scale
+            font = QFont(self.font())
+            font.setPixelSize(max(9, int(round(11 * scale))))
+            if pane:
+                font.setBold(True)
+            if self.rail:
+                center_x = rect.width() // 2
+                triangle = QPainterPath()
+                triangle.moveTo(center_x - 3 * scale, 5 * scale)
+                triangle.lineTo(center_x + 2 * scale, 9 * scale)
+                triangle.lineTo(center_x - 3 * scale, 13 * scale)
+                triangle.closeSubpath()
+                painter.drawPath(triangle)
+                painter.setPen(ink)
+                painter.setFont(font)
+                painter.save()
+                painter.translate(center_x, rect.height() - 8 * scale)
+                painter.rotate(-90)
+                painter.drawText(0, 0, self.title)
+                painter.restore()
+                return
+            center_y = rect.height() // 2
             triangle = QPainterPath()
-            triangle.moveTo(center_x - 3 * scale, 5 * scale)
-            triangle.lineTo(center_x + 2 * scale, 9 * scale)
-            triangle.lineTo(center_x - 3 * scale, 13 * scale)
+            if expanded:
+                triangle.moveTo(7 * scale, center_y - 3 * scale)
+                triangle.lineTo(16 * scale, center_y - 3 * scale)
+                triangle.lineTo(11.5 * scale, center_y + 3 * scale)
+            else:
+                triangle.moveTo(8 * scale, center_y - 4 * scale)
+                triangle.lineTo(8 * scale, center_y + 4 * scale)
+                triangle.lineTo(14 * scale, center_y)
             triangle.closeSubpath()
             painter.drawPath(triangle)
             painter.setPen(ink)
             painter.setFont(font)
-            painter.save()
-            painter.translate(center_x, rect.height() - 8 * scale)
-            painter.rotate(-90)
-            painter.drawText(0, 0, self.title)
-            painter.restore()
-            return
-        center_y = rect.height() // 2
-        triangle = QPainterPath()
-        if expanded:
-            triangle.moveTo(7 * scale, center_y - 3 * scale)
-            triangle.lineTo(16 * scale, center_y - 3 * scale)
-            triangle.lineTo(11.5 * scale, center_y + 3 * scale)
-        else:
-            triangle.moveTo(8 * scale, center_y - 4 * scale)
-            triangle.lineTo(8 * scale, center_y + 4 * scale)
-            triangle.lineTo(14 * scale, center_y)
-        triangle.closeSubpath()
-        painter.drawPath(triangle)
-        painter.setPen(ink)
-        painter.setFont(font)
-        painter.drawText(
-            QRectF(24 * scale, 0, max(0, rect.width() - 30 * scale), rect.height()),
-            Qt.AlignVCenter | Qt.AlignLeft,
-            self.title,
-        )
+            painter.drawText(
+                QRectF(24 * scale, 0, max(0, rect.width() - 30 * scale), rect.height()),
+                Qt.AlignVCenter | Qt.AlignLeft,
+                self.title,
+            )
+        finally:
+            painter.end()
 
 
 class CollapsibleGroup(QFrame):
@@ -917,7 +938,10 @@ class FullscreenWindowAdapter(QObject):
 
     # ------------------------------------------------------------ Qt events
     def eventFilter(self, obj, event):  # noqa: N802 - Qt override
-        if obj is self.window:
+        window = getattr(self, "window", None)
+        if window is None:
+            return False
+        if obj is window:
             kind = event.type()
             if kind == QEvent.WindowStateChange:
                 self._sync_fullscreen()

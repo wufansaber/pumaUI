@@ -138,9 +138,12 @@ class EmptyWaferDisk(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        if self.kind in {"empty", "present"}:
-            painter.fillRect(self.rect(), thumbnail_surface_color(self))
-        paint_wafer_thumbnail(painter, self.width(), self.kind, self.orientation)
+        try:
+            if self.kind in {"empty", "present"}:
+                painter.fillRect(self.rect(), thumbnail_surface_color(self))
+            paint_wafer_thumbnail(painter, self.width(), self.kind, self.orientation)
+        finally:
+            painter.end()
 
 
 class OrientationDisk(QWidget):
@@ -151,11 +154,14 @@ class OrientationDisk(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        angle = {"up": 0, "right": 90, "down": 180, "left": 270}.get(self.notch, 180)
-        painter.setBrush(QColor("#242424"))
-        painter.setPen(QPen(QColor("#111111"), 1))
-        painter.drawPath(wafer_disk_with_notch(6, 4, 22, angle))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            angle = {"up": 0, "right": 90, "down": 180, "left": 270}.get(self.notch, 180)
+            painter.setBrush(QColor("#242424"))
+            painter.setPen(QPen(QColor("#111111"), 1))
+            painter.drawPath(wafer_disk_with_notch(6, 4, 22, angle))
+        finally:
+            painter.end()
 
 
 class ShowSlotRow(QWidget):
@@ -188,39 +194,42 @@ class ShowSlotRow(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QColor("#222222"))
-        painter.drawText(0, 0, 18, self.height(), int(Qt.AlignRight | Qt.AlignVCenter), str(self.slot))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QColor("#222222"))
+            painter.drawText(0, 0, 18, self.height(), int(Qt.AlignRight | Qt.AlignVCenter), str(self.slot))
 
-        circle_size = 12
-        circle_x = 22
-        circle_y = (self.height() - circle_size) // 2
-        paint_slot_wafer_symbol(
-            painter, circle_x, circle_y, circle_size, self.wafer_state, self.orientation
-        )
+            circle_size = 12
+            circle_x = 22
+            circle_y = (self.height() - circle_size) // 2
+            paint_slot_wafer_symbol(
+                painter, circle_x, circle_y, circle_size, self.wafer_state, self.orientation
+            )
 
-        bar = self.rect().adjusted(38, 2, -4, -2)
-        painter.setPen(QPen(QColor("#1d4f9c") if self.selected else QColor("#8a8a8a"), 1))
-        painter.setBrush(QColor("#d7e4f8") if self.selected else QColor("#f4f4f4"))
-        painter.drawRoundedRect(bar, 3, 3)
-        captions = {
-            "Loading": "Loading",
-            "Aligning": "Aligning",
-            "Unloading": "Unloading",
-            "Loaded": "Loaded",
-            "Aligned": "Aligned",
-        }
-        if self.wafer_state in captions:
-            painter.setPen(QColor("#111111"))
-            font = painter.font()
-            font.setPixelSize(9)
-            painter.setFont(font)
-            if self.wafer_state in {"Loading", "Aligning", "Unloading"}:
-                painter.setOpacity(0.25 + 0.75 * self.pulse)
-                shift = int((1.0 - self.pulse) * 16)
-                painter.drawText(bar.adjusted(shift, 0, 0, 0), int(Qt.AlignCenter), captions[self.wafer_state])
-            else:
-                painter.drawText(bar, int(Qt.AlignCenter), captions[self.wafer_state])
+            bar = self.rect().adjusted(38, 2, -4, -2)
+            painter.setPen(QPen(QColor("#1d4f9c") if self.selected else QColor("#8a8a8a"), 1))
+            painter.setBrush(QColor("#d7e4f8") if self.selected else QColor("#f4f4f4"))
+            painter.drawRoundedRect(bar, 3, 3)
+            captions = {
+                "Loading": "Loading",
+                "Aligning": "Aligning",
+                "Unloading": "Unloading",
+                "Loaded": "Loaded",
+                "Aligned": "Aligned",
+            }
+            if self.wafer_state in captions:
+                painter.setPen(QColor("#111111"))
+                font = painter.font()
+                font.setPixelSize(9)
+                painter.setFont(font)
+                if self.wafer_state in {"Loading", "Aligning", "Unloading"}:
+                    painter.setOpacity(0.25 + 0.75 * self.pulse)
+                    shift = int((1.0 - self.pulse) * 16)
+                    painter.drawText(bar.adjusted(shift, 0, 0, 0), int(Qt.AlignCenter), captions[self.wafer_state])
+                else:
+                    painter.drawText(bar, int(Qt.AlignCenter), captions[self.wafer_state])
+        finally:
+            painter.end()
 
 
 class ShowWaferPanel(QFrame):

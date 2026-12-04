@@ -834,32 +834,35 @@ class FourierPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#666666"))
-        die_left = int(self.width() * 0.23)
-        die_width = int(self.width() * 0.54)
-        painter.fillRect(die_left, 0, die_width, self.height(), QColor("#f7f7f5"))
-        colors = FourierFilterTrainingDialog.BOX_COLORS
-        for index, box in enumerate(self.state.get("boxes", [])):
-            width = 3 if index == self.selected_box_index else 2
-            self._draw_region(painter, box, QPen(QColor(colors[index % len(colors)]), width))
-        if self.first_corner is not None:
-            x, y = self.first_corner
-            minimum = [x, y, MIN_BOX_SIZE, MIN_BOX_SIZE]
-            maximum = [x, y, min(MAX_BOX_SIZE, MAX_BOX_EDGE - x), min(MAX_BOX_SIZE, MAX_BOX_EDGE - y)]
-            painter.setBrush(QColor(0, 210, 220, 100))
-            painter.setPen(QPen(QColor("#00b9c8"), 1, Qt.DashLine))
-            painter.drawRect(
-                int(x * self.width()),
-                int(y * self.height()),
-                int(minimum[2] * self.width()),
-                int(minimum[3] * self.height()),
-            )
-            self._draw_region(painter, maximum, QPen(QColor("#00b9c8"), 1, Qt.DashLine))
-        sx = int(self.stage_position[0] * self.width())
-        sy = int(self.stage_position[1] * self.height())
-        painter.setPen(QPen(QColor("#164ae8"), 2))
-        painter.drawLine(sx - 10, sy, sx + 10, sy)
-        painter.drawLine(sx, sy - 10, sx, sy + 10)
+        try:
+            painter.fillRect(self.rect(), QColor("#666666"))
+            die_left = int(self.width() * 0.23)
+            die_width = int(self.width() * 0.54)
+            painter.fillRect(die_left, 0, die_width, self.height(), QColor("#f7f7f5"))
+            colors = FourierFilterTrainingDialog.BOX_COLORS
+            for index, box in enumerate(self.state.get("boxes", [])):
+                width = 3 if index == self.selected_box_index else 2
+                self._draw_region(painter, box, QPen(QColor(colors[index % len(colors)]), width))
+            if self.first_corner is not None:
+                x, y = self.first_corner
+                minimum = [x, y, MIN_BOX_SIZE, MIN_BOX_SIZE]
+                maximum = [x, y, min(MAX_BOX_SIZE, MAX_BOX_EDGE - x), min(MAX_BOX_SIZE, MAX_BOX_EDGE - y)]
+                painter.setBrush(QColor(0, 210, 220, 100))
+                painter.setPen(QPen(QColor("#00b9c8"), 1, Qt.DashLine))
+                painter.drawRect(
+                    int(x * self.width()),
+                    int(y * self.height()),
+                    int(minimum[2] * self.width()),
+                    int(minimum[3] * self.height()),
+                )
+                self._draw_region(painter, maximum, QPen(QColor("#00b9c8"), 1, Qt.DashLine))
+            sx = int(self.stage_position[0] * self.width())
+            sy = int(self.stage_position[1] * self.height())
+            painter.setPen(QPen(QColor("#164ae8"), 2))
+            painter.drawLine(sx - 10, sy, sx + 10, sy)
+            painter.drawLine(sx, sy - 10, sx, sy + 10)
+        finally:
+            painter.end()
 
 
 class FourierSamplePlanDialog(QDialog):
@@ -950,31 +953,34 @@ class TrainingDieCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#7c7c7c"))
-        side = min(self.width(), self.height()) - 20
-        x0 = (self.width() - side) // 2
-        y0 = (self.height() - side) // 2
-        cell = side / 17.0
-        radius = side / 2
-        painter.setBrush(QColor("#f7f7f5"))
-        painter.setPen(QPen(QColor("#444444"), 1))
-        painter.drawEllipse(x0, y0, int(side), int(side))
-        for row in range(17):
-            for col in range(17):
-                cx = (col + 0.5) * cell - radius
-                cy = (row + 0.5) * cell - radius
-                if cx * cx + cy * cy > (radius - cell / 2) ** 2:
-                    continue
-                die = (col - 8, row - 8)
-                if die == self.selected_die:
-                    color = QColor("#d84ce5")
-                elif die == self.reference_die:
-                    color = QColor("#20d8de")
-                else:
-                    color = QColor("#d0d0d0")
-                painter.setBrush(color)
-                painter.setPen(QPen(QColor("#b0b0b0"), 1))
-                painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), int(cell - 1), int(cell - 1))
+        try:
+            painter.fillRect(self.rect(), QColor("#7c7c7c"))
+            side = min(self.width(), self.height()) - 20
+            x0 = (self.width() - side) // 2
+            y0 = (self.height() - side) // 2
+            cell = side / 17.0
+            radius = side / 2
+            painter.setBrush(QColor("#f7f7f5"))
+            painter.setPen(QPen(QColor("#444444"), 1))
+            painter.drawEllipse(x0, y0, int(side), int(side))
+            for row in range(17):
+                for col in range(17):
+                    cx = (col + 0.5) * cell - radius
+                    cy = (row + 0.5) * cell - radius
+                    if cx * cx + cy * cy > (radius - cell / 2) ** 2:
+                        continue
+                    die = (col - 8, row - 8)
+                    if die == self.selected_die:
+                        color = QColor("#d84ce5")
+                    elif die == self.reference_die:
+                        color = QColor("#20d8de")
+                    else:
+                        color = QColor("#d0d0d0")
+                    painter.setBrush(color)
+                    painter.setPen(QPen(QColor("#b0b0b0"), 1))
+                    painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), int(cell - 1), int(cell - 1))
+        finally:
+            painter.end()
 
 
 class FourierBoxDialog(QDialog):
@@ -1551,40 +1557,43 @@ class SpectralEnergyChart(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#d3d0c8"))
-        left, top, width, height = self._plot_rect()
-        painter.setPen(QPen(QColor("#333333"), 1))
-        painter.drawLine(left, top + height, left + width, top + height)
-        painter.drawLine(left, top, left, top + height)
-        painter.drawText(8, 20, "Energy")
-        painter.drawText(left + width // 2 - 24, self.height() - 12, "Position")
-        scale = 1.45 if self.zoomed else 1.0
-        previous_green = None
-        previous_red = None
-        for pixel in range(width + 1):
-            normalized = pixel / max(1, width)
-            green, red = spectral_energy_at(self.channel, normalized, self.box_index)
-            x = left + pixel
-            green_point = (x, top + height - int(green * height * 0.92 * scale))
-            red_point = (x, top + height - int(red * height * 0.92 * scale))
-            if previous_green:
-                painter.setPen(QPen(QColor("#00b928"), 1))
-                painter.drawLine(previous_green[0], previous_green[1], green_point[0], green_point[1])
-                painter.setPen(QPen(QColor("#e12b2b"), 1))
-                painter.drawLine(previous_red[0], previous_red[1], red_point[0], red_point[1])
-            previous_green = green_point
-            previous_red = red_point
-        for row, record in enumerate(self.rods):
-            if not record.get("enabled"):
-                continue
-            color = QColor(self.ROD_COLORS[(int(record.get("deck", 1)) - 1) % len(self.ROD_COLORS)])
-            x = left + int(float(record["position"]) * width)
-            painter.setPen(QPen(color, 2))
-            painter.drawLine(x, top, x, top + height)
-        if self.specular and self.channel in (1, 2):
-            x = left + width // 2
-            painter.setPen(QPen(QColor("#1a4aa5"), 3))
-            painter.drawLine(x, top, x, top + height)
+        try:
+            painter.fillRect(self.rect(), QColor("#d3d0c8"))
+            left, top, width, height = self._plot_rect()
+            painter.setPen(QPen(QColor("#333333"), 1))
+            painter.drawLine(left, top + height, left + width, top + height)
+            painter.drawLine(left, top, left, top + height)
+            painter.drawText(8, 20, "Energy")
+            painter.drawText(left + width // 2 - 24, self.height() - 12, "Position")
+            scale = 1.45 if self.zoomed else 1.0
+            previous_green = None
+            previous_red = None
+            for pixel in range(width + 1):
+                normalized = pixel / max(1, width)
+                green, red = spectral_energy_at(self.channel, normalized, self.box_index)
+                x = left + pixel
+                green_point = (x, top + height - int(green * height * 0.92 * scale))
+                red_point = (x, top + height - int(red * height * 0.92 * scale))
+                if previous_green:
+                    painter.setPen(QPen(QColor("#00b928"), 1))
+                    painter.drawLine(previous_green[0], previous_green[1], green_point[0], green_point[1])
+                    painter.setPen(QPen(QColor("#e12b2b"), 1))
+                    painter.drawLine(previous_red[0], previous_red[1], red_point[0], red_point[1])
+                previous_green = green_point
+                previous_red = red_point
+            for row, record in enumerate(self.rods):
+                if not record.get("enabled"):
+                    continue
+                color = QColor(self.ROD_COLORS[(int(record.get("deck", 1)) - 1) % len(self.ROD_COLORS)])
+                x = left + int(float(record["position"]) * width)
+                painter.setPen(QPen(color, 2))
+                painter.drawLine(x, top, x, top + height)
+            if self.specular and self.channel in (1, 2):
+                x = left + width // 2
+                painter.setPen(QPen(QColor("#1a4aa5"), 3))
+                painter.drawLine(x, top, x, top + height)
+        finally:
+            painter.end()
 
 
 class FourierImagesDialog(QDialog):
@@ -1820,34 +1829,37 @@ class FourierPatternPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        grayscale = self.palette == "Grayscale"
-        zoom_scale = max(0.5, self.zoom_percent / 100.0)
-        painter.fillRect(self.rect(), QColor("#343434" if grayscale else "#111b20"))
-        painter.save()
-        painter.translate(self.width() / 2, self.height() / 2)
-        painter.scale(zoom_scale, zoom_scale)
-        painter.translate(-self.width() / 2, -self.height() / 2)
-        paint_simulated_die(
-            painter,
-            self.rect(),
-            channel=self.channel,
-            filtered=self.filtered,
-            grayscale=grayscale,
-        )
-        painter.restore()
-        if self.show_grid:
-            painter.setPen(QPen(QColor(245, 245, 245, 150), 1))
-            for column in range(1, 3):
-                x = self.width() * column // 3
-                painter.drawLine(x, 0, x, self.height())
-            for row in range(1, 3):
-                y = self.height() * row // 3
-                painter.drawLine(0, y, self.width(), y)
-        painter.fillRect(0, 0, self.width(), 25, QColor(10, 15, 18, 185))
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(
-            self.rect(),
-            Qt.AlignTop | Qt.AlignHCenter,
-            f"CH{self.channel} - "
-            + ("With Fourier Filtering" if self.filtered else "Without Fourier Filtering"),
-        )
+        try:
+            grayscale = self.palette == "Grayscale"
+            zoom_scale = max(0.5, self.zoom_percent / 100.0)
+            painter.fillRect(self.rect(), QColor("#343434" if grayscale else "#111b20"))
+            painter.save()
+            painter.translate(self.width() / 2, self.height() / 2)
+            painter.scale(zoom_scale, zoom_scale)
+            painter.translate(-self.width() / 2, -self.height() / 2)
+            paint_simulated_die(
+                painter,
+                self.rect(),
+                channel=self.channel,
+                filtered=self.filtered,
+                grayscale=grayscale,
+            )
+            painter.restore()
+            if self.show_grid:
+                painter.setPen(QPen(QColor(245, 245, 245, 150), 1))
+                for column in range(1, 3):
+                    x = self.width() * column // 3
+                    painter.drawLine(x, 0, x, self.height())
+                for row in range(1, 3):
+                    y = self.height() * row // 3
+                    painter.drawLine(0, y, self.width(), y)
+            painter.fillRect(0, 0, self.width(), 25, QColor(10, 15, 18, 185))
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignTop | Qt.AlignHCenter,
+                f"CH{self.channel} - "
+                + ("With Fourier Filtering" if self.filtered else "Without Fourier Filtering"),
+            )
+        finally:
+            painter.end()

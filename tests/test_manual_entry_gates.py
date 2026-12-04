@@ -84,7 +84,7 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertTrue(self.window.design_registration_action.isEnabled())
         self.assertTrue(self.window.dbc_setup_action.isEnabled())
         self.assertTrue(self.window.dbb_setup_action.isEnabled())
-        self.assertTrue(self.window.snapshot_review_action.isEnabled())
+        self.assertFalse(self.window.snapshot_review_action.isEnabled())
         self.assertTrue(self.window.image_display_action.isEnabled())
 
     def test_tests_entry_stays_open_and_validates_before_navigation(self):
@@ -157,7 +157,9 @@ class ManualEntryGateTests(unittest.TestCase):
             run_setup = self.window.open_run_one_wafer()
             warning.assert_not_called()
         self.assertIsInstance(run_setup, RunOneWaferDialog)
-        close_workspace_page(self.window)
+        self.assertTrue(run_setup.isVisible())
+        self.assertNotIn("setup_run", self.window.workspace_pages)
+        run_setup.reject()
 
         with patch("puma_ui.main_window.QMessageBox.warning") as warning:
             alignment = self.window._navigate_to("alignment")
@@ -382,8 +384,68 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertTrue(self.window.setup_run_button.isEnabled())
         self.assertTrue(self.window.run_wafer_button.isEnabled())
         click(self.window.setup_run_button)
-        self.assertIsInstance(self.window.workspace_stack.currentWidget(), RunOneWaferDialog)
-        close_workspace_page(self.window)
+        process_events()
+        panel = self.window.setup_run_menu_panel
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(panel.isWindow())
+        self.assertIn("setup_run", self.window.workspace_pages)
+        self.assertIs(self.window.workspace_stack.currentWidget(), self.window.workspace_pages["setup_run"])
+        nav_right = self.window.left_navigation.mapTo(self.window, self.window.left_navigation.rect().topRight())
+        panel_left = panel.mapTo(self.window, panel.rect().topLeft())
+        self.assertGreaterEqual(panel_left.x(), nav_right.x() - 2)
+
+        def column_top(widget):
+            return widget.mapTo(panel, widget.rect().topLeft()).y()
+
+        self.assertLess(column_top(self.window.setup_run_run_button), column_top(self.window.setup_run_log_button))
+        self.assertLess(column_top(self.window.setup_run_log_button), column_top(self.window.setup_run_snapshot_button))
+        self.assertEqual(panel.width(), self.window.left_navigation.width())
+        self.assertEqual(self.window.setup_run_run_button.height(), self.window.setup_run_button.height())
+        self.assertEqual(self.window.setup_run_log_button.height(), self.window.setup_run_button.height())
+        self.assertEqual(self.window.setup_run_snapshot_button.height(), self.window.setup_run_button.height())
+        self.assertTrue(self.window.setup_run_canvas.isVisible())
+        self.recipe["tests"][0]["sample_plan"] = {
+            "overrides": {"1,0": "Do Not Inspect"},
+            "grid_pitch": 3,
+        }
+        self.recipe["tests"].append(default_test(2))
+        self.recipe["tests"][1]["sample_plan"] = {"overrides": {"0,1": "Do Not Report"}}
+        self.window._set_current_recipe(self.recipe)
+        self.window._refresh_setup_run_page()
+        self.assertEqual(
+            self.window.setup_run_canvas.sample_plan.get("overrides"),
+            {"1,0": "Do Not Inspect"},
+        )
+        self.assertEqual(self.window.setup_run_canvas.sample_plan.get("grid_pitch"), 3)
+        for row in range(self.window.setup_run_info.defect_table.rowCount()):
+            self.assertEqual(self.window.setup_run_info.defect_table.item(row, 1).text(), "0")
+        wafer_values = [
+            self.window.setup_run_info.wafer_table.item(row, 1).text()
+            for row in range(self.window.setup_run_info.wafer_table.rowCount())
+        ]
+        self.assertEqual(wafer_values, ["0", "0", "0", "1"])
+        for table in (
+            self.window.setup_run_info.defect_table,
+            self.window.setup_run_info.wafer_table,
+        ):
+            self.assertEqual(table.verticalScrollBar().maximum(), 0)
+            self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+            last = table.visualRect(table.model().index(table.rowCount() - 1, 0))
+            self.assertGreaterEqual(last.top(), 0)
+            self.assertLessEqual(last.bottom(), table.viewport().height())
+        self.assertTrue(self.window.setup_run_info.isVisible())
+        self.assertGreater(self.window.setup_run_info.mapTo(self.window, self.window.setup_run_info.rect().topLeft()).x(), panel_left.x())
+        self.assertTrue(self.window.setup_run_status_window.isVisible())
+        self.assertEqual(self.window.setup_run_status_window.windowTitle(), "Run Status")
+        self.assertTrue(self.window.setup_run_lot_summary.isVisible())
+        self.assertEqual(self.window.setup_run_lot_summary.windowTitle(), "Lot Summary")
+        self.assertEqual(self.window.setup_run_lot_summary.tally_value.text(), "Pass/Fail/Left:  0 / 0 / 1")
+        click(self.window.setup_run_run_button)
+        dialog = self.window.run_one_wafer_dialog
+        self.assertIsInstance(dialog, RunOneWaferDialog)
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.windowTitle(), "Run One Wafer Lot Plan")
+        dialog.reject()
 
         self.recipe["test_setup_valid"] = False
         self.recipe["status"] = "Incomplete"

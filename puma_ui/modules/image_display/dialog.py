@@ -1258,34 +1258,37 @@ class OpticsIcon(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        if self.kind == "magnifier":
-            painter.setBrush(QColor("#4859dc"))
-            painter.setPen(QPen(QColor("#111111"), 1))
-            painter.drawEllipse(4, 3, 11, 11)
-            painter.drawLine(13, 13, 20, 20)
-            painter.setPen(QPen(QColor("#ffffff"), 1))
-            painter.drawEllipse(6, 5, 6, 6)
-        elif self.kind == "rate":
-            painter.setPen(QPen(QColor("#111111"), 1))
-            for x in [5, 10, 15, 20]:
-                painter.drawLine(x, 5, x, 17)
-            painter.drawLine(3, 11, 22, 11)
-        elif self.kind == "beam":
-            painter.setPen(QPen(QColor("#1d42d2"), 2))
-            painter.drawLine(4, 7, 13, 16)
-            painter.setPen(QPen(QColor("#d4bd00"), 3))
-            painter.drawLine(12, 15, 20, 15)
-        elif self.kind == "polar":
-            painter.setPen(QPen(QColor("#111111"), 1))
-            for x in [5, 9, 13, 17, 21]:
-                painter.drawArc(x - 2, 6, 4, 10, 90 * 16, 180 * 16)
-        elif self.kind == "focus":
-            painter.setPen(QPen(QColor("#111111"), 1))
-            painter.drawLine(12, 2, 12, 20)
-            painter.drawLine(4, 11, 20, 11)
-            painter.setBrush(QColor("#0b8f24"))
-            painter.drawEllipse(9, 8, 6, 6)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            if self.kind == "magnifier":
+                painter.setBrush(QColor("#4859dc"))
+                painter.setPen(QPen(QColor("#111111"), 1))
+                painter.drawEllipse(4, 3, 11, 11)
+                painter.drawLine(13, 13, 20, 20)
+                painter.setPen(QPen(QColor("#ffffff"), 1))
+                painter.drawEllipse(6, 5, 6, 6)
+            elif self.kind == "rate":
+                painter.setPen(QPen(QColor("#111111"), 1))
+                for x in [5, 10, 15, 20]:
+                    painter.drawLine(x, 5, x, 17)
+                painter.drawLine(3, 11, 22, 11)
+            elif self.kind == "beam":
+                painter.setPen(QPen(QColor("#1d42d2"), 2))
+                painter.drawLine(4, 7, 13, 16)
+                painter.setPen(QPen(QColor("#d4bd00"), 3))
+                painter.drawLine(12, 15, 20, 15)
+            elif self.kind == "polar":
+                painter.setPen(QPen(QColor("#111111"), 1))
+                for x in [5, 9, 13, 17, 21]:
+                    painter.drawArc(x - 2, 6, 4, 10, 90 * 16, 180 * 16)
+            elif self.kind == "focus":
+                painter.setPen(QPen(QColor("#111111"), 1))
+                painter.drawLine(12, 2, 12, 20)
+                painter.drawLine(4, 11, 20, 11)
+                painter.setBrush(QColor("#0b8f24"))
+                painter.drawEllipse(9, 8, 6, 6)
+        finally:
+            painter.end()
 
 
 class StagePositionWidget(QWidget):
@@ -1295,14 +1298,17 @@ class StagePositionWidget(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(QColor("#c224ca"))
-        painter.setPen(QPen(QColor("#c224ca"), 1))
-        painter.drawEllipse(5, 6, 23, 23)
-        painter.setPen(QPen(QColor("#0000cc"), 4))
-        painter.drawLine(31, 18, 74, 18)
-        painter.drawLine(74, 11, 84, 18)
-        painter.drawLine(84, 18, 74, 25)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setBrush(QColor("#c224ca"))
+            painter.setPen(QPen(QColor("#c224ca"), 1))
+            painter.drawEllipse(5, 6, 23, 23)
+            painter.setPen(QPen(QColor("#0000cc"), 4))
+            painter.drawLine(31, 18, 74, 18)
+            painter.drawLine(74, 11, 84, 18)
+            painter.drawLine(84, 18, 74, 25)
+        finally:
+            painter.end()
 
 
 class ImageViewport(QWidget):
@@ -1332,45 +1338,48 @@ class ImageViewport(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#c9c5bb"))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#c9c5bb"))
 
-        base_rect = self.rect().adjusted(34, 30, -24, -26)
-        scale = self.zoom_percent / 100.0
-        extra_x = int(base_rect.width() * (scale - 1.0) / 2)
-        extra_y = int(base_rect.height() * (scale - 1.0) / 2)
-        rect = base_rect.adjusted(-extra_x, -extra_y, extra_x, extra_y)
-        painter.fillRect(rect, self._background_for_image())
-        if self.simulated_pixmap is not None and not self.simulated_pixmap.isNull():
-            self._paint_simulated_photo(painter, rect)
-        elif self._is_simulated_alignment_image():
-            self._paint_simulated_alignment_image(painter, rect)
-        painter.setPen(QPen(QColor("#1e28b8"), 1))
-        painter.drawRect(rect)
+            base_rect = self.rect().adjusted(34, 30, -24, -26)
+            scale = self.zoom_percent / 100.0
+            extra_x = int(base_rect.width() * (scale - 1.0) / 2)
+            extra_y = int(base_rect.height() * (scale - 1.0) / 2)
+            rect = base_rect.adjusted(-extra_x, -extra_y, extra_x, extra_y)
+            painter.fillRect(rect, self._background_for_image())
+            if self.simulated_pixmap is not None and not self.simulated_pixmap.isNull():
+                self._paint_simulated_photo(painter, rect)
+            elif self._is_simulated_alignment_image():
+                self._paint_simulated_alignment_image(painter, rect)
+            painter.setPen(QPen(QColor("#1e28b8"), 1))
+            painter.drawRect(rect)
 
-        for index in range(0, 11):
-            value = index * 50
-            x = rect.left() + int(rect.width() * index / 10)
-            y = rect.top() + int(rect.height() * index / 10)
-            painter.drawLine(x, rect.top() - 5, x, rect.top())
-            painter.drawLine(x, rect.bottom(), x, rect.bottom() + 5)
-            painter.drawText(x - 8, rect.top() - 10, str(value))
-            painter.drawLine(rect.left() - 5, y, rect.left(), y)
-            painter.drawLine(rect.right(), y, rect.right() + 5, y)
-            painter.drawText(rect.left() - 28, y + 4, str(value))
-            painter.drawText(rect.right() + 8, y + 4, str(value))
+            for index in range(0, 11):
+                value = index * 50
+                x = rect.left() + int(rect.width() * index / 10)
+                y = rect.top() + int(rect.height() * index / 10)
+                painter.drawLine(x, rect.top() - 5, x, rect.top())
+                painter.drawLine(x, rect.bottom(), x, rect.bottom() + 5)
+                painter.drawText(x - 8, rect.top() - 10, str(value))
+                painter.drawLine(rect.left() - 5, y, rect.left(), y)
+                painter.drawLine(rect.right(), y, rect.right() + 5, y)
+                painter.drawText(rect.left() - 28, y + 4, str(value))
+                painter.drawText(rect.right() + 8, y + 4, str(value))
 
-        center_x = rect.left() + int(rect.width() * 0.53)
-        center_y = rect.top() + int(rect.height() * 0.52)
-        painter.setPen(QPen(QColor("#2530d4"), 1))
-        painter.drawLine(center_x - 42, center_y, center_x + 42, center_y)
-        painter.drawLine(center_x, center_y - 42, center_x, center_y + 42)
-        if self.highlight:
-            painter.setPen(QPen(QColor("#8a8a8a"), 1))
-            painter.drawEllipse(center_x - 5, center_y - 5, 10, 10)
-        if self.current_image_name:
-            painter.setPen(QPen(QColor("#333333"), 1))
-            painter.drawText(rect.left() + 12, rect.top() + 20, self.current_image_name)
+            center_x = rect.left() + int(rect.width() * 0.53)
+            center_y = rect.top() + int(rect.height() * 0.52)
+            painter.setPen(QPen(QColor("#2530d4"), 1))
+            painter.drawLine(center_x - 42, center_y, center_x + 42, center_y)
+            painter.drawLine(center_x, center_y - 42, center_x, center_y + 42)
+            if self.highlight:
+                painter.setPen(QPen(QColor("#8a8a8a"), 1))
+                painter.drawEllipse(center_x - 5, center_y - 5, 10, 10)
+            if self.current_image_name:
+                painter.setPen(QPen(QColor("#333333"), 1))
+                painter.drawText(rect.left() + 12, rect.top() + 20, self.current_image_name)
+        finally:
+            painter.end()
 
     def _paint_simulated_photo(self, painter: QPainter, rect):
         scaled = self.simulated_pixmap.scaled(
@@ -1487,22 +1496,25 @@ class IntensityScale(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#c9c5bb"))
-        painter.setPen(QPen(QColor("#111111"), 1))
-        painter.drawText(7, 18, "4095")
-        top = 36
-        left = 14
-        height = self.height() - 110
-        width = 18
-        for offset in range(height):
-            ratio = offset / max(1, height - 1)
-            color = self._color_at(ratio)
-            painter.fillRect(left, top + offset, width, 1, color)
-        painter.setPen(QPen(QColor("#77736b"), 1))
-        painter.drawRect(left, top, width, height)
-        painter.fillRect(left, top + height + 10, width + 15, 20, QColor("#ffffff"))
-        painter.drawRect(left, top + height + 10, width + 15, 20)
-        painter.drawText(left + 3, top + height + 25, "0")
+        try:
+            painter.fillRect(self.rect(), QColor("#c9c5bb"))
+            painter.setPen(QPen(QColor("#111111"), 1))
+            painter.drawText(7, 18, "4095")
+            top = 36
+            left = 14
+            height = self.height() - 110
+            width = 18
+            for offset in range(height):
+                ratio = offset / max(1, height - 1)
+                color = self._color_at(ratio)
+                painter.fillRect(left, top + offset, width, 1, color)
+            painter.setPen(QPen(QColor("#77736b"), 1))
+            painter.drawRect(left, top, width, height)
+            painter.fillRect(left, top + height + 10, width + 15, 20, QColor("#ffffff"))
+            painter.drawRect(left, top + height + 10, width + 15, 20)
+            painter.drawText(left + 3, top + height + 25, "0")
+        finally:
+            painter.end()
 
     @staticmethod
     def _color_at(ratio: float) -> QColor:

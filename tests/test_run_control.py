@@ -6,16 +6,18 @@ from puma_ui.modules.run_control import (
     apply_sample_plans,
     apply_sensitivity_settings,
     apply_high_defect_abort,
+    inspection_abort_settings,
     apply_wafer_post_processing,
     default_run_setup,
     effective_wafer_defect_limit,
     generate_inspection_result,
+    repeated_wafer_id,
     job_execution_plan,
     matching_result_ids,
     transfer_prerequisite_errors,
     validate_run_setup,
 )
-from puma_ui.modules.results_review import result_matches_recipe
+from puma_ui.modules.results_review import result_matches_recipe, version_match_errors
 
 
 def _recipe():
@@ -61,9 +63,25 @@ class RunControlTests(unittest.TestCase):
             {"lot_id": "VERSION-1", "selected_tests": ["Test 1"]},
         )
         self.assertEqual(result["feature_vector_versions"], {"Test 1": "3.0A"})
+        self.assertTrue(result["path"].endswith(r"Results300\VERSION-1"))
         self.assertTrue(result_matches_recipe(result, recipe))
         recipe["tests"][0]["feature_vector_version"] = "2.0"
         self.assertFalse(result_matches_recipe(result, recipe))
+        errors = version_match_errors(result, recipe)
+        self.assertTrue(any("Feature vector version ID 3.0A" in item for item in errors))
+        self.assertTrue(any("Reselect" in item for item in errors))
+        recipe["tests"][0]["feature_vector_version"] = "3.0A"
+        recipe["tests"][0]["nef"] = {"classifiers": [{
+            "name": "Nuisance",
+            "type": "ST-NEF",
+            "feature_vector_version": "3.0A",
+        }]}
+        recipe["tests"][0]["run_nef"] = True
+        matched = generate_inspection_result(recipe, {"lot_id": "VERSION-1", "selected_tests": ["Test 1"]})
+        self.assertEqual(version_match_errors(matched, recipe), [])
+        matched["classifier_version_ids"][0]["feature_vector_version"] = "1.0"
+        classifier_errors = version_match_errors(matched, recipe)
+        self.assertTrue(any("Nuisance Filter" in item for item in classifier_errors))
 
     def test_sample_plan_modes_and_coverage_affect_reported_defects(self):
         defects = [
@@ -229,6 +247,30 @@ class RunControlTests(unittest.TestCase):
         recipe["wafer_post_processing"]["operations"][0]["enabled"] = False
         self.assertEqual(effective_wafer_defect_limit(recipe), 250000)
 
+    def test_repeat_number_is_appended_to_the_wafer_id(self):
+        recipe = _recipe()
+        setup = default_run_setup(recipe)
+        setup.update({
+            "lot_id": "LOT-1",
+            "wafer_id": "W01",
+            "repeat_test": True,
+            "repeat_count": 2,
+        })
+        first = generate_inspection_result(recipe, setup, repeat_index=1)
+        second = generate_inspection_result(recipe, setup, repeat_index=2)
+        self.assertEqual(first["wafer_id"], "W01_1")
+        self.assertEqual(second["wafer_id"], "W01_2")
+        self.assertIn("Repeat 2 wafer ID is W01_2", second["run_log"][2]["message"])
+        recipe["_inspection_config"] = {
+            "config_xml": {"DATA_TRANSFER": {"IS_WAFER_ID_SAME_FOR_REPEATS": "1"}}
+        }
+        same = generate_inspection_result(recipe, setup, repeat_index=2)
+        self.assertEqual(same["wafer_id"], "W01")
+        once = default_run_setup(recipe)
+        once.update({"lot_id": "LOT-1", "wafer_id": "W01"})
+        self.assertEqual(generate_inspection_result(recipe, once)["wafer_id"], "W01")
+        self.assertEqual(repeated_wafer_id(setup, 2), "W01_2")
+
     def test_high_defect_abort_truncates_and_logs_result(self):
         recipe = _recipe()
         setup = default_run_setup(recipe)
@@ -243,6 +285,59 @@ class RunControlTests(unittest.TestCase):
         result = {"defect_count": 2, "defects": [{}, {}], "status": "Complete"}
         self.assertIs(apply_high_defect_abort(result, 10), result)
         self.assertEqual(result["status"], "Complete")
+
+    def test_wafer_limit_aborts_current_and_remaining_tests(self):
+        result = {
+            "status": "Complete",
+            "selected_tests": ["Test 1", "Test 2", "Test 3"],
+            "defects": [
+                {"id": 1, "test": "Test 1"},
+                {"id": 2, "test": "Test 1"},
+                {"id": 3, "test": "Test 2"},
+                {"id": 4, "test": "Test 2"},
+                {"id": 5, "test": "Test 3"},
+            ],
+            "defect_count": 5,
+            "run_log": [],
+        }
+        aborted = apply_high_defect_abort(result, 3)
+        self.assertEqual([item["id"] for item in aborted["defects"]], [1, 2, 3])
+        self.assertEqual(aborted["aborted_tests"], ["Test 2", "Test 3"])
+        self.assertEqual(aborted["status"], "High Defect Abort")
+        self.assertIn("current and remaining tests aborted", aborted["run_log"][-1]["message"])
+
+    def test_die_swath_limit_drops_the_rest_of_the_swath(self):
+        settings = inspection_abort_settings({})
+        self.assertEqual(settings["wafer_max_defect_count"], 250000)
+        self.assertFalse(settings["die_swath_limit_enabled"])
+        enabled = inspection_abort_settings({
+            "config_xml": {
+                "WAFER_MAX_DEFECT_COUNT": "100",
+                "DIE_SWATH_DEFECT_COUNT_LIMIT": "2",
+            }
+        })
+        self.assertEqual(enabled["wafer_max_defect_count"], 100)
+        self.assertEqual(enabled["die_swath_defect_count_limit"], 2)
+        result = {
+            "status": "Complete",
+            "selected_tests": ["Test 1"],
+            "defects": [
+                {"id": 1, "test": "Test 1", "swath": 1, "swath_time": 1},
+                {"id": 2, "test": "Test 1", "swath": 1, "swath_time": 2},
+                {"id": 3, "test": "Test 1", "swath": 1, "swath_time": 3},
+                {"id": 4, "test": "Test 1", "swath": 2, "swath_time": 1},
+            ],
+            "defect_count": 4,
+            "run_log": [],
+        }
+        limited = apply_high_defect_abort(
+            result,
+            enabled["wafer_max_defect_count"],
+            swath_limit=enabled["die_swath_defect_count_limit"],
+        )
+        self.assertEqual([item["id"] for item in limited["defects"]], [1, 2, 4])
+        self.assertEqual(limited["status"], "Complete")
+        self.assertIn("remaining portion of the swath dropped", limited["run_log"][-1]["message"])
 
     def test_vnc_bandwidth_collection_reports_no_defects_and_jobdumps(self):
         recipe = _recipe()

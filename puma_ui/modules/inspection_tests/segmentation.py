@@ -246,19 +246,22 @@ class SegmentationSummary(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#657a82"))
-        painter.setPen(QPen(QColor("#87999f"), 1))
-        for offset in range(0, self.width(), 24):
-            painter.drawLine(offset, 0, offset, self.height())
-        for offset in range(0, self.height(), 24):
-            painter.drawLine(0, offset, self.width(), offset)
-        for index, site in enumerate(self.state.get("sites", [])):
-            x = int(site["x"] * self.width())
-            y = int(site["y"] * self.height())
-            painter.setBrush(QColor("#42d5eb" if site.get("grabbed") else "#ffdf00"))
-            painter.setPen(QPen(QColor("#111111"), 1))
-            painter.drawEllipse(x - 8, y - 8, 16, 16)
-            painter.drawText(x + 10, y + 4, str(index + 1))
+        try:
+            painter.fillRect(self.rect(), QColor("#657a82"))
+            painter.setPen(QPen(QColor("#87999f"), 1))
+            for offset in range(0, self.width(), 24):
+                painter.drawLine(offset, 0, offset, self.height())
+            for offset in range(0, self.height(), 24):
+                painter.drawLine(0, offset, self.width(), offset)
+            for index, site in enumerate(self.state.get("sites", [])):
+                x = int(site["x"] * self.width())
+                y = int(site["y"] * self.height())
+                painter.setBrush(QColor("#42d5eb" if site.get("grabbed") else "#ffdf00"))
+                painter.setPen(QPen(QColor("#111111"), 1))
+                painter.drawEllipse(x - 8, y - 8, 16, 16)
+                painter.drawText(x + 10, y + 4, str(index + 1))
+        finally:
+            painter.end()
 
 
 class SegmentationImageGrabDialog(QDialog):
@@ -462,24 +465,27 @@ class SiteCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#6b8088"))
-        painter.setPen(QPen(QColor("#8ea0a6"), 1))
-        for offset in range(0, self.width(), 24):
-            painter.drawLine(offset, 0, offset, self.height())
-        for offset in range(0, self.height(), 24):
-            painter.drawLine(0, offset, self.width(), offset)
-        for index, site in enumerate(self.sites):
-            x = int(site["x"] * self.width())
-            y = int(site["y"] * self.height())
-            painter.setPen(QPen(QColor("#ffdf00"), 2))
-            painter.drawLine(x - 8, y, x + 8, y)
-            painter.drawLine(x, y - 8, x, y + 8)
-            painter.drawText(x + 10, y + 4, str(index + 1))
-        x = int(self.position[0] * self.width())
-        y = int(self.position[1] * self.height())
-        painter.setPen(QPen(QColor("#ff3030"), 2))
-        painter.drawLine(x - 12, y, x + 12, y)
-        painter.drawLine(x, y - 12, x, y + 12)
+        try:
+            painter.fillRect(self.rect(), QColor("#6b8088"))
+            painter.setPen(QPen(QColor("#8ea0a6"), 1))
+            for offset in range(0, self.width(), 24):
+                painter.drawLine(offset, 0, offset, self.height())
+            for offset in range(0, self.height(), 24):
+                painter.drawLine(0, offset, self.width(), offset)
+            for index, site in enumerate(self.sites):
+                x = int(site["x"] * self.width())
+                y = int(site["y"] * self.height())
+                painter.setPen(QPen(QColor("#ffdf00"), 2))
+                painter.drawLine(x - 8, y, x + 8, y)
+                painter.drawLine(x, y - 8, x, y + 8)
+                painter.drawText(x + 10, y + 4, str(index + 1))
+            x = int(self.position[0] * self.width())
+            y = int(self.position[1] * self.height())
+            painter.setPen(QPen(QColor("#ff3030"), 2))
+            painter.drawLine(x - 12, y, x + 12, y)
+            painter.drawLine(x, y - 12, x, y + 12)
+        finally:
+            painter.end()
 
 
 class SegmentationSetupDialog(QDialog):
@@ -810,35 +816,38 @@ class SegmentationPlot(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#20272a"))
-        margin = 38
-        painter.setPen(QPen(QColor("#aeb9bd"), 1))
-        painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
-        painter.drawLine(margin, 20, margin, self.height() - margin)
-        width = self.width() - margin - 24
-        height = self.height() - 70
-        painter.setPen(QPen(QColor("#72cee8"), 2))
-        previous = None
-        for index in range(max(1, width)):
-            x = index / max(1, width - 1)
-            if "Projection" in self.segmentation_type:
-                value = 0.30 + 0.18 * (1 if int(x * 10) % 2 else 0)
-            else:
-                value = 0.18 + 0.72 * (1.0 - abs(2 * x - 1.0))
-            point = (margin + index, self.height() - margin - int(value * height))
-            if previous:
-                painter.drawLine(previous[0], previous[1], point[0], point[1])
-            previous = point
-        colors = ["#ffdf00", "#ff5252", "#65df65", "#c987ff", "#48d7dc", "#ff9c45"]
-        for index, item in enumerate(self.breaks):
-            painter.setPen(QPen(QColor(colors[item.get("group", index) % len(colors)]), 3))
-            position = float(item.get("position", 0.5))
-            if item.get("axis") == "Y":
-                y = int(20 + position * height)
-                painter.drawLine(margin, y, self.width() - 20, y)
-            else:
-                x = int(margin + position * width)
-                painter.drawLine(x, 20, x, self.height() - margin)
+        try:
+            painter.fillRect(self.rect(), QColor("#20272a"))
+            margin = 38
+            painter.setPen(QPen(QColor("#aeb9bd"), 1))
+            painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
+            painter.drawLine(margin, 20, margin, self.height() - margin)
+            width = self.width() - margin - 24
+            height = self.height() - 70
+            painter.setPen(QPen(QColor("#72cee8"), 2))
+            previous = None
+            for index in range(max(1, width)):
+                x = index / max(1, width - 1)
+                if "Projection" in self.segmentation_type:
+                    value = 0.30 + 0.18 * (1 if int(x * 10) % 2 else 0)
+                else:
+                    value = 0.18 + 0.72 * (1.0 - abs(2 * x - 1.0))
+                point = (margin + index, self.height() - margin - int(value * height))
+                if previous:
+                    painter.drawLine(previous[0], previous[1], point[0], point[1])
+                previous = point
+            colors = ["#ffdf00", "#ff5252", "#65df65", "#c987ff", "#48d7dc", "#ff9c45"]
+            for index, item in enumerate(self.breaks):
+                painter.setPen(QPen(QColor(colors[item.get("group", index) % len(colors)]), 3))
+                position = float(item.get("position", 0.5))
+                if item.get("axis") == "Y":
+                    y = int(20 + position * height)
+                    painter.drawLine(margin, y, self.width() - 20, y)
+                else:
+                    x = int(margin + position * width)
+                    painter.drawLine(x, 20, x, self.height() - margin)
+        finally:
+            painter.end()
 
 
 class SingleDieInspectionDialog(QDialog):
@@ -1181,64 +1190,67 @@ class SDIPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#26383e"))
-        painter.save()
-        painter.translate(self.width() / 2, self.height() / 2)
-        painter.scale(self.zoom, self.zoom)
-        painter.translate(-self.width() / 2, -self.height() / 2)
-        paint_simulated_die(
-            painter,
-            self.rect(),
-            channel=self.channel,
-            filtered=self.image_mode == "Processed Image",
-            brightfield=self.false_color,
-        )
-        x, y, width, height = self.state.get("image_box", [0.2, 0.2, 0.35, 0.35])
-        if self.show_segmentation:
-            painter.fillRect(
-                int(0.52 * self.width()), 0, int(0.18 * self.width()), self.height(),
-                QColor(88, 180, 102, 80),
-            )
-        if self.show_care_areas:
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffdf00"), 3))
-            painter.drawRect(
-                int(x * self.width()),
-                int(y * self.height()),
-                int(width * self.width()),
-                int(height * self.height()),
-            )
-        if self.image_mode == "Graph with Peaks":
-            painter.setPen(QPen(QColor("#63e3ff"), 2))
-            points = [(0.08, 0.75), (0.22, 0.62), (0.34, 0.28), (0.48, 0.70), (0.64, 0.36), (0.84, 0.68)]
-            for first, second in zip(points, points[1:]):
-                painter.drawLine(
-                    int(first[0] * self.width()), int(first[1] * self.height()),
-                    int(second[0] * self.width()), int(second[1] * self.height()),
-                )
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawText(14, 24, f"Channel {self.channel} | {self.image_mode}")
-        painter.restore()
-        if self.magnifier:
-            size = min(150, max(90, self.width() // 3))
-            box_x = self.width() - size - 12
-            box_y = 12
-            magnifier_rect = self.rect()
-            magnifier_rect.setRect(box_x, box_y, size, size)
+        try:
+            painter.fillRect(self.rect(), QColor("#26383e"))
+            painter.save()
+            painter.translate(self.width() / 2, self.height() / 2)
+            painter.scale(self.zoom, self.zoom)
+            painter.translate(-self.width() / 2, -self.height() / 2)
             paint_simulated_die(
                 painter,
-                magnifier_rect,
+                self.rect(),
                 channel=self.channel,
                 filtered=self.image_mode == "Processed Image",
                 brightfield=self.false_color,
             )
-            painter.setPen(QPen(QColor("#f3f3f1"), 2))
-            painter.drawRect(box_x, box_y, size, size)
-            if self.magnifier_grid:
-                painter.setPen(QPen(QColor("#b8c5c9"), 1))
-                for offset in range(12, size, 12):
-                    painter.drawLine(box_x + offset, box_y, box_x + offset, box_y + size)
-                    painter.drawLine(box_x, box_y + offset, box_x + size, box_y + offset)
+            x, y, width, height = self.state.get("image_box", [0.2, 0.2, 0.35, 0.35])
+            if self.show_segmentation:
+                painter.fillRect(
+                    int(0.52 * self.width()), 0, int(0.18 * self.width()), self.height(),
+                    QColor(88, 180, 102, 80),
+                )
+            if self.show_care_areas:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ffdf00"), 3))
+                painter.drawRect(
+                    int(x * self.width()),
+                    int(y * self.height()),
+                    int(width * self.width()),
+                    int(height * self.height()),
+                )
+            if self.image_mode == "Graph with Peaks":
+                painter.setPen(QPen(QColor("#63e3ff"), 2))
+                points = [(0.08, 0.75), (0.22, 0.62), (0.34, 0.28), (0.48, 0.70), (0.64, 0.36), (0.84, 0.68)]
+                for first, second in zip(points, points[1:]):
+                    painter.drawLine(
+                        int(first[0] * self.width()), int(first[1] * self.height()),
+                        int(second[0] * self.width()), int(second[1] * self.height()),
+                    )
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.drawText(14, 24, f"Channel {self.channel} | {self.image_mode}")
+            painter.restore()
+            if self.magnifier:
+                size = min(150, max(90, self.width() // 3))
+                box_x = self.width() - size - 12
+                box_y = 12
+                magnifier_rect = self.rect()
+                magnifier_rect.setRect(box_x, box_y, size, size)
+                paint_simulated_die(
+                    painter,
+                    magnifier_rect,
+                    channel=self.channel,
+                    filtered=self.image_mode == "Processed Image",
+                    brightfield=self.false_color,
+                )
+                painter.setPen(QPen(QColor("#f3f3f1"), 2))
+                painter.drawRect(box_x, box_y, size, size)
+                if self.magnifier_grid:
+                    painter.setPen(QPen(QColor("#b8c5c9"), 1))
+                    for offset in range(12, size, 12):
+                        painter.drawLine(box_x + offset, box_y, box_x + offset, box_y + size)
+                        painter.drawLine(box_x, box_y + offset, box_x + size, box_y + offset)
+        finally:
+            painter.end()
 
 
 class SDIImageBoxDialog(QDialog):

@@ -6,7 +6,11 @@ import random
 import re
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from uuid import uuid4
+
+RESULTS300_ROOT = r"e:\Data\KTINSPTR\Usr\Results300"
+RESULTS300_BACKUP_ROOT = r"e:\Data\KTINSPTR\Usr\Results300Backup"
 
 
 def _now() -> str:
@@ -76,6 +80,134 @@ def default_run_setup(recipe: dict) -> dict:
     }
 
 
+def config_tag(preferences, name: str, default: str = "0", config_path=None) -> str:
+    """Read one config.xml tag. A file on disk overrides the stored preferences."""
+    value = str(default)
+    config = {}
+    if isinstance(preferences, dict):
+        raw = preferences.get("config_xml", preferences)
+        if isinstance(raw, dict) and name in raw:
+            config = raw
+        elif name in preferences:
+            config = preferences
+    if name in config:
+        value = str(config.get(name)).strip()
+    path = Path(config_path) if config_path else None
+    if path is not None and path.is_file():
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        match = re.search(
+            rf"<{re.escape(name)}\b[^>]*>(.*?)</{re.escape(name)}>",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match:
+            value = match.group(1).strip()
+    return value
+
+
+def backup_more_lot_results_enabled(preferences=None, config_path=None) -> bool:
+    """Return whether lot-result backup is on.
+
+    BACKUP_MORE_LOT_RESULTS in config.xml is the runtime switch. 0 and a
+    missing tag leave the feature off. 1 turns it on. That value overrides
+    the Backup Lot Result checkbox stored on the recipe.
+    """
+    return config_tag(preferences, "BACKUP_MORE_LOT_RESULTS", "0", config_path) == "1"
+
+
+def inspection_abort_settings(preferences=None, config_path=None) -> dict:
+    """Wafer and die-swath defect abort settings from config.xml.
+
+    WAFER_MAX_DEFECT_COUNT defaults to 250000. DIE_SWATH_DEFECT_COUNT_LIMIT
+    is off unless the tag is set. 0 disables it. 1 enables it. A larger
+    integer enables it and is the maximum defects kept in one die swath.
+    """
+    wafer_text = config_tag(preferences, "WAFER_MAX_DEFECT_COUNT", "250000", config_path)
+    try:
+        wafer_max = max(1, int(float(wafer_text)))
+    except (TypeError, ValueError):
+        wafer_max = 250000
+    swath_text = config_tag(preferences, "DIE_SWATH_DEFECT_COUNT_LIMIT", "0", config_path)
+    enabled = swath_text.lower() not in ("", "0", "false")
+    swath_limit = None
+    if enabled and swath_text.isdigit() and int(swath_text) > 1:
+        swath_limit = int(swath_text)
+    elif enabled:
+        extra = config_tag(preferences, "DIE_SWATH_MAX_DEFECT_COUNT", "", config_path)
+        if extra.isdigit() and int(extra) > 0:
+            swath_limit = int(extra)
+    time_text = config_tag(preferences, "DIE_SWATH_TIME_LIMIT", "", config_path)
+    time_limit = None
+    if enabled and time_text not in ("", "0"):
+        try:
+            time_limit = float(time_text)
+        except (TypeError, ValueError):
+            time_limit = None
+    return {
+        "wafer_max_defect_count": wafer_max,
+        "die_swath_limit_enabled": enabled,
+        "die_swath_defect_count_limit": swath_limit,
+        "die_swath_time_limit": time_limit,
+    }
+
+
+def manual_alignment_enabled(preferences=None, config_path=None) -> bool:
+    """DO_MANUAL_ALIGNMENT in config.xml.
+
+    Missing or 0 leaves the run prompt off. 1 asks the operator to perform
+    manual alignment or registration when automatic alignment fails.
+    """
+    return config_tag(preferences, "DO_MANUAL_ALIGNMENT", "0", config_path) == "1"
+
+
+def wafer_id_same_for_repeats(preferences=None, config_path=None) -> bool:
+    """IS_WAFER_ID_SAME_FOR_REPEATS in the DATA_TRANSFER section.
+
+    Missing or 0 appends the repeat number to the Wafer ID. 1 keeps the
+    same Wafer ID for every repeat.
+    """
+    if config_tag(preferences, "IS_WAFER_ID_SAME_FOR_REPEATS", "0", config_path) == "1":
+        return True
+    if isinstance(preferences, dict):
+        section = preferences.get("data_transfer")
+        if isinstance(section, dict) and str(section.get("IS_WAFER_ID_SAME_FOR_REPEATS", "0")).strip() == "1":
+            return True
+        config = preferences.get("config_xml")
+        if isinstance(config, dict):
+            nested = config.get("DATA_TRANSFER")
+            if isinstance(nested, dict) and str(nested.get("IS_WAFER_ID_SAME_FOR_REPEATS", "0")).strip() == "1":
+                return True
+    return False
+
+
+def repeated_wafer_id(setup: dict, repeat_index: int, preferences=None, config_path=None) -> str:
+    """Wafer ID used for one repeat of a Run One Wafer inspection."""
+    base = str((setup or {}).get("wafer_id", "")).strip()
+    index = max(1, int(repeat_index or 1))
+    repeating = bool((setup or {}).get("repeat_test")) and int((setup or {}).get("repeat_count") or 1) > 1
+    if not repeating:
+        return base or f"W{index:02d}"
+    if wafer_id_same_for_repeats(preferences, config_path):
+        return base or "W01"
+    if not base:
+        return f"W{index:02d}"
+    return f"{base}_{index}"
+
+
+def result_backup_path(result: dict) -> str:
+    parts = [RESULTS300_BACKUP_ROOT]
+    device = str((result or {}).get("device") or "").strip()
+    step = str((result or {}).get("step") or "").strip()
+    if device:
+        parts.append(device)
+    if step:
+        parts.append(step)
+    return "\\".join(parts)
+
+
 def matching_result_ids(results: list[dict], lot_id: str) -> list[str]:
     target = str(lot_id).strip().lower()
     if not target:
@@ -141,18 +273,121 @@ def transfer_prerequisite_errors(
     return errors
 
 
-def apply_high_defect_abort(result: dict, limit: int) -> dict:
-    if result.get("defect_count", 0) <= limit:
+def _swath_key(defect: dict):
+    if defect.get("swath") not in (None, ""):
+        return defect.get("swath")
+    return defect.get("die_y", 0)
+
+
+def _limit_die_swaths(defects: list[dict], swath_limit, swath_time_limit):
+    if swath_limit is None and swath_time_limit is None:
+        return list(defects), []
+    grouped = {}
+    order = []
+    for defect in defects:
+        key = _swath_key(defect)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(defect)
+    kept = []
+    logs = []
+    for key in order:
+        accepted = []
+        dropped_for_count = False
+        dropped_for_time = False
+        for defect in grouped[key]:
+            if swath_time_limit is not None and float(defect.get("swath_time") or 0) > swath_time_limit:
+                dropped_for_time = True
+                break
+            if swath_limit is not None and len(accepted) >= int(swath_limit):
+                dropped_for_count = True
+                break
+            accepted.append(defect)
+        kept.extend(accepted)
+        if dropped_for_count:
+            logs.append({
+                "time": _now(),
+                "level": "Warning",
+                "message": (
+                    f"Die swath defect count limit reached on swath {key}; "
+                    "remaining portion of the swath dropped"
+                ),
+            })
+        if dropped_for_time:
+            logs.append({
+                "time": _now(),
+                "level": "Warning",
+                "message": (
+                    f"Die swath time limit exceeded on swath {key}; "
+                    "remaining portion of the swath dropped"
+                ),
+            })
+    return kept, logs
+
+
+def apply_high_defect_abort(result: dict, limit: int, *, swath_limit=None, swath_time_limit=None) -> dict:
+    """Apply wafer and optional die-swath defect limits.
+
+    The current test may keep only WAFER_MAX_DEFECT_COUNT minus defects
+    already captured. Once that wafer limit is reached, the current test
+    and every later test on this wafer are aborted. The caller continues
+    with the next wafer. When DIE_SWATH_DEFECT_COUNT_LIMIT is enabled,
+    the rest of the current swath is dropped and a Run Log event is posted.
+    """
+    defects = list(result.get("defects") or [])
+    ordered = []
+    seen = set()
+    for name in result.get("selected_tests") or []:
+        if name not in seen:
+            ordered.append(name)
+            seen.add(name)
+    for defect in defects:
+        name = defect.get("test")
+        if name not in seen:
+            ordered.append(name)
+            seen.add(name)
+    by_test = {name: [] for name in ordered}
+    for defect in defects:
+        by_test.setdefault(defect.get("test"), []).append(defect)
+    kept = []
+    logs = []
+    aborted_tests = []
+    wafer_hit = False
+    for index, name in enumerate(ordered):
+        if wafer_hit:
+            aborted_tests.append(name)
+            continue
+        test_defects, swath_logs = _limit_die_swaths(
+            by_test.get(name, []),
+            swath_limit,
+            swath_time_limit,
+        )
+        logs.extend(swath_logs)
+        remaining = max(0, int(limit) - len(kept))
+        if len(test_defects) > remaining:
+            kept.extend(test_defects[:remaining])
+            wafer_hit = True
+            aborted_tests.extend(ordered[index:])
+            break
+        kept.extend(test_defects)
+    if not wafer_hit and not logs:
         return result
-    result["defects"] = list(result.get("defects", []))[:limit]
-    result["defect_count"] = len(result["defects"])
-    result["status"] = "High Defect Abort"
-    result["completed"] = _now()
-    result.setdefault("run_log", []).append({
-        "time": _now(),
-        "level": "Warning",
-        "message": f"Wafer maximum defect count {limit} reached; remaining tests aborted",
-    })
+    result["defects"] = kept
+    result["defect_count"] = len(kept)
+    if wafer_hit:
+        result["status"] = "High Defect Abort"
+        result["aborted_tests"] = aborted_tests
+        result["completed"] = _now()
+        logs.append({
+            "time": _now(),
+            "level": "Warning",
+            "message": (
+                f"Wafer maximum defect count {limit} reached; "
+                "current and remaining tests aborted"
+            ),
+        })
+    result.setdefault("run_log", []).extend(logs)
     return result
 
 
@@ -1526,13 +1761,19 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
             "clips": clip_count,
             "server": "Simulated",
         }
+    resolved_wafer_id = repeated_wafer_id(
+        setup,
+        repeat_index,
+        recipe.get("_inspection_config"),
+        recipe.get("_config_path"),
+    )
     defects, wpp_execution = apply_wafer_post_processing(
         defects,
         recipe,
         previous_results=recipe.get("_previous_results"),
         context={
             **setup,
-            "wafer_id": str(setup.get("wafer_id", "")).strip() or f"W{repeat_index:02d}",
+            "wafer_id": resolved_wafer_id,
         },
     )
     sizing = recipe.get("sizing") if isinstance(recipe.get("sizing"), dict) else {}
@@ -1571,7 +1812,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         "created": started,
         "completed": _now() if status == "Complete" else "",
         "lot_id": str(setup.get("lot_id", "")).strip(),
-        "wafer_id": str(setup.get("wafer_id", "")).strip() or f"W{repeat_index:02d}",
+        "wafer_id": resolved_wafer_id,
         "scribe_id": str(setup.get("scribe_id", "")).strip(),
         "repeat_index": repeat_index,
         "inspection": recipe.get("inspection", ""),
@@ -1588,11 +1829,23 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                 "test": execution.get("test", ""),
                 "name": classifier.get("name", ""),
                 "type": classifier.get("type", ""),
-                "feature_vector_version": classifier.get("feature_vector_version", ""),
+                "feature_vector_version": (
+                    classifier.get("feature_vector_version")
+                    or next(
+                        (
+                            test.get("feature_vector_version", "3.0A")
+                            for test in selected_test_states
+                            if test.get("name", "Test 1") == execution.get("test", "")
+                        ),
+                        "3.0A",
+                    )
+                ),
             }
             for execution in classifier_execution
             for classifier in execution.get("classifiers", [])
         ],
+        "path": str(setup.get("results_path") or "").strip()
+        or (f"{RESULTS300_ROOT}\\{str(setup.get('lot_id', '')).strip()}" if str(setup.get("lot_id", "")).strip() else ""),
         "wafer_orientation": recipe.get(
             "wafer_orientation",
             (recipe.get("wafer_properties") or {}).get(
@@ -1654,6 +1907,15 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         "run_log": [
             {"time": started, "level": "Info", "message": "Inspection run started"},
             {"time": _now(), "level": "Info", "message": f"{len(tests)} inspection test(s) executed"},
+            *(
+                [{
+                    "time": _now(),
+                    "level": "Info",
+                    "message": f"Repeat {repeat_index} wafer ID is {resolved_wafer_id}",
+                }]
+                if bool(setup.get("repeat_test")) and int(setup.get("repeat_count") or 1) > 1
+                else []
+            ),
             *(
                 [{
                     "time": _now(),
@@ -1728,7 +1990,16 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
             {"time": _now(), "level": "Info", "message": f"Inspection {status.lower()}; {len(defects)} defects detected"},
         ],
     }
-    return result
+    settings = inspection_abort_settings(
+        recipe.get("_inspection_config"),
+        recipe.get("_config_path"),
+    )
+    return apply_high_defect_abort(
+        result,
+        effective_wafer_defect_limit(recipe, settings["wafer_max_defect_count"]),
+        swath_limit=settings["die_swath_defect_count_limit"] if settings["die_swath_limit_enabled"] else None,
+        swath_time_limit=settings["die_swath_time_limit"] if settings["die_swath_limit_enabled"] else None,
+    )
 
 
 def default_job(recipe: dict) -> dict:

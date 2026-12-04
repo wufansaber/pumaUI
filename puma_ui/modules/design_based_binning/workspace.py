@@ -270,8 +270,11 @@ class DesignOverviewWidget(QWidget):
     def set_data(self, defects, current_id=None): self.defects=list(defects); self.current_id=current_id; self.update()
     def paintEvent(self, event):
         p=QPainter(self); p.fillRect(self.rect(), QColor("#eef0ed")); margin=18; box=self.rect().adjusted(margin,margin,-margin,-margin); p.setPen(QPen(QColor("#5f686b"),1)); p.drawRect(box)
-        for d in self.defects:
-            x=box.left()+int((float(d.get("design_x",d.get("x",0)))%1000)/1000*box.width()); y=box.top()+int((float(d.get("design_y",d.get("y",0)))%1000)/1000*box.height()); p.setPen(QPen(QColor("#d43b3b") if d.get("id")==self.current_id else QColor("#167c80"),4)); p.drawPoint(x,y)
+        try:
+            for d in self.defects:
+                x=box.left()+int((float(d.get("design_x",d.get("x",0)))%1000)/1000*box.width()); y=box.top()+int((float(d.get("design_y",d.get("y",0)))%1000)/1000*box.height()); p.setPen(QPen(QColor("#d43b3b") if d.get("id")==self.current_id else QColor("#167c80"),4)); p.drawPoint(x,y)
+        finally:
+            p.end()
 
 
 class DBBAnalysisToolboxDialog(QDialog):

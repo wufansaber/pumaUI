@@ -17,6 +17,7 @@ from .models import (
     merge_result,
     normalized_filter_analysis_state,
     result_matches_recipe,
+    version_match_errors,
     review_summary,
     select_wafer_transfer_defects,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "merge_result",
     "normalized_filter_analysis_state",
     "result_matches_recipe",
+    "version_match_errors",
     "review_summary",
     "select_wafer_transfer_defects",
     "DefectFilterDialog",

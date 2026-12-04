@@ -205,47 +205,75 @@ def default_filter_state() -> dict:
     }
 
 
+def _recipe_feature_versions(recipe: dict) -> dict:
+    return {
+        test.get("name", "Test 1"): test.get("feature_vector_version", "3.0A")
+        for test in recipe.get("tests", [])
+        if isinstance(test, dict) and test.get("mode") != "No Test"
+    }
+
+
+def version_match_errors(result: dict | None, recipe: dict | None) -> list[str]:
+    """Feature-vector and classifier version IDs that do not match the recipe.
+
+    Lot results carry the feature vector version ID from the inspection that
+    created them. iDO classifiers and Nuisance Filter recipes carry their own
+    version IDs. A mismatch must be resolved by selecting another file.
+    """
+    if not result or not recipe:
+        return []
+    errors = []
+    recipe_versions = _recipe_feature_versions(recipe)
+    for test_name, version in (result.get("feature_vector_versions") or {}).items():
+        recipe_version = recipe_versions.get(test_name)
+        if recipe_version != version:
+            errors.append(
+                f"Feature vector version ID {version} for {test_name} does not match "
+                f"the inspection recipe ({recipe_version or 'missing'}). "
+                "Reselect a lot results file with a matching version ID."
+            )
+    recipe_classifiers = {}
+    for test in recipe.get("tests", []):
+        if not isinstance(test, dict):
+            continue
+        test_name = test.get("name", "Test 1")
+        classifiers = list((test.get("nef") or {}).get("classifiers") or [])
+        if test.get("ido_classifier"):
+            classifiers.append(test["ido_classifier"])
+        for classifier in classifiers:
+            if not isinstance(classifier, dict):
+                continue
+            kind = classifier.get("type") or ("iDO" if classifier is test.get("ido_classifier") else "ST-NEF")
+            key = (test_name, classifier.get("name", ""), kind)
+            recipe_classifiers[key] = classifier.get("feature_vector_version") or recipe_versions.get(test_name, "")
+    for classifier in result.get("classifier_version_ids") or []:
+        key = (
+            classifier.get("test", ""),
+            classifier.get("name", ""),
+            classifier.get("type", ""),
+        )
+        result_version = classifier.get("feature_vector_version") or recipe_versions.get(key[0], "")
+        label = "iDO classifier" if key[2] == "iDO" else "Nuisance Filter"
+        if key not in recipe_classifiers:
+            errors.append(
+                f"{label} {key[1] or key[0]} version ID {result_version or '(none)'} "
+                "does not match the recipe. Reselect a classifier or results file with a matching version ID."
+            )
+            continue
+        if result_version and recipe_classifiers[key] and recipe_classifiers[key] != result_version:
+            errors.append(
+                f"{label} {key[1] or key[0]} version ID {result_version} does not match "
+                f"the recipe version ID {recipe_classifiers[key]}. "
+                "Reselect a file with a matching version ID."
+            )
+    return errors
+
+
 def result_matches_recipe(result: dict, recipe: dict | None) -> bool:
     if not recipe:
         return False
-    result_versions = result.get("feature_vector_versions") or {}
-    if result_versions:
-        recipe_versions = {
-            test.get("name", "Test 1"): test.get("feature_vector_version", "3.0A")
-            for test in recipe.get("tests", [])
-            if test.get("mode") != "No Test"
-        }
-        if any(
-            recipe_versions.get(test_name) != version
-            for test_name, version in result_versions.items()
-        ):
-            return False
-    result_classifiers = result.get("classifier_version_ids") or []
-    if result_classifiers:
-        recipe_classifiers = {}
-        for test in recipe.get("tests", []):
-            test_name = test.get("name", "Test 1")
-            classifiers = list((test.get("nef") or {}).get("classifiers") or [])
-            if test.get("ido_classifier"):
-                classifiers.append(test["ido_classifier"])
-            for classifier in classifiers:
-                key = (
-                    test_name,
-                    classifier.get("name", ""),
-                    classifier.get("type", "iDO" if classifier is test.get("ido_classifier") else ""),
-                )
-                recipe_classifiers[key] = classifier.get("feature_vector_version", "")
-        for classifier in result_classifiers:
-            key = (
-                classifier.get("test", ""),
-                classifier.get("name", ""),
-                classifier.get("type", ""),
-            )
-            if key not in recipe_classifiers or (
-                classifier.get("feature_vector_version", "")
-                and recipe_classifiers[key] != classifier.get("feature_vector_version", "")
-            ):
-                return False
+    if version_match_errors(result, recipe):
+        return False
     if result.get("recipe_id") and recipe.get("id"):
         return result["recipe_id"] == recipe["id"]
     return (

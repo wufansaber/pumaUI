@@ -255,7 +255,11 @@ def normalized_data_transfer(value=None):
 
 def normalized_communication_status(value=None):
     result = {**DEFAULT_COMMUNICATION_STATUS, **(value if isinstance(value, dict) else {})}
-    result["control_mode"] = "Remote" if result.get("control_mode") == "Remote" else "Local"
+    result["control_mode"] = (
+        result.get("control_mode")
+        if result.get("control_mode") in {"Remote", "Local", "Offline"}
+        else "Local"
+    )
     result["secs_enabled"] = bool(result.get("secs_enabled"))
     result["ilink_enabled"] = bool(result.get("ilink_enabled"))
     result["secs_connected"] = bool(result.get("secs_connected", True))
@@ -283,7 +287,7 @@ class CommunicationStatusDialog(QDialog):
         root.addWidget(note)
         form = QGridLayout()
         self.control_mode = QComboBox()
-        self.control_mode.addItems(["Local", "Remote"])
+        self.control_mode.addItems(["Offline", "Local", "Remote"])
         self.control_mode.setCurrentText(self.state["control_mode"])
         self.secs_enabled = QCheckBox("Enable ISECS host communication")
         self.secs_enabled.setChecked(self.state["secs_enabled"])

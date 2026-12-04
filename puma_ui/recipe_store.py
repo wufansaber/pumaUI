@@ -188,7 +188,11 @@ class RecipeStore:
         self.path = Path(path)
         self.recipes_root = self.path.parent / "Recipes"
         self._default_recipes = [deepcopy(recipe) for recipe in (default_recipes or [])]
+        self._results_loaded = False
+        self._results: list[dict] = []
+        self._result_backups: list[dict] = []
         self._data = self._load()
+        self._separate_result_storage()
 
     def _empty_data(self) -> dict:
         recipes = []
@@ -276,7 +280,11 @@ class RecipeStore:
         if not isinstance(communication, dict):
             communication = {}
         data["preferences"]["communication"] = {
-            "control_mode": "Remote" if communication.get("control_mode") == "Remote" else "Local",
+            "control_mode": (
+                communication.get("control_mode")
+                if communication.get("control_mode") in {"Remote", "Local", "Offline"}
+                else "Local"
+            ),
             "secs_enabled": bool(communication.get("secs_enabled", True)),
             "secs_host": str(communication.get("secs_host", "127.0.0.1")),
             "secs_port": _bounded_port(communication.get("secs_port", 5000), 5000),
@@ -308,7 +316,111 @@ class RecipeStore:
         if not isinstance(data["preferences"].get("xp_offline"), dict):
             data["preferences"]["xp_offline"] = {}
         data["recipes"] = [self._normalize_recipe(recipe) for recipe in data["recipes"]]
+        if not isinstance(data.get("result_index"), list):
+            data["result_index"] = []
         return data
+
+    def _results_path(self) -> Path:
+        return self.path.with_name("results.json")
+
+    def _result_summary(self, item: dict) -> dict:
+        return {
+            "id": item.get("id", ""),
+            "lot_id": item.get("lot_id", ""),
+            "wafer_id": item.get("wafer_id", ""),
+            "inspection": item.get("inspection", ""),
+            "status": item.get("status", ""),
+            "defect_count": item.get("defect_count", 0),
+            "created": item.get("created", ""),
+        }
+
+    def _separate_result_storage(self):
+        """Keep defect results out of the recipe file so opening the UI does not parse them."""
+        legacy_results = self._data.get("results") if isinstance(self._data.get("results"), list) else []
+        legacy_backups = self._data.get("result_backups") if isinstance(self._data.get("result_backups"), list) else []
+        side = self._results_path()
+        if side.exists():
+            if not self._data.get("result_index"):
+                self._ensure_results()
+                self._sync_result_index()
+                if self.path.exists():
+                    self.flush()
+            else:
+                self._results_loaded = False
+            if legacy_results or legacy_backups:
+                self._data["results"] = []
+                self._data["result_backups"] = []
+                if self.path.exists():
+                    self.flush()
+            return
+        if legacy_results or legacy_backups:
+            self._results = legacy_results
+            self._result_backups = legacy_backups
+            self._results_loaded = True
+            self._sync_result_index()
+            self._write_results_file()
+            if self.path.exists():
+                self.flush()
+            return
+        self._results = []
+        self._result_backups = []
+        self._results_loaded = True
+
+    def _ensure_results(self):
+        if self._results_loaded:
+            return
+        results: list[dict] = []
+        backups: list[dict] = []
+        path = self._results_path()
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    payload = json.load(stream)
+            except (OSError, ValueError, TypeError):
+                payload = {}
+            if isinstance(payload, dict):
+                if isinstance(payload.get("results"), list):
+                    results = payload["results"]
+                if isinstance(payload.get("result_backups"), list):
+                    backups = payload["result_backups"]
+        self._results = results
+        self._result_backups = backups
+        self._results_loaded = True
+
+    def _sync_result_index(self):
+        self._ensure_results()
+        self._data["result_index"] = [self._result_summary(item) for item in self._results]
+        self._data["results"] = []
+        self._data["result_backups"] = []
+
+    def _write_results_file(self):
+        self._ensure_results()
+        path = self._results_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        payload = {"results": self._results, "result_backups": self._result_backups}
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+        temporary.replace(path)
+
+    def _persist_results(self):
+        self._sync_result_index()
+        self._write_results_file()
+        self.flush()
+
+    def result_count(self) -> int:
+        if self._results_loaded:
+            return len(self._results)
+        return len(self._data.get("result_index") or [])
+
+    def result_summaries(self, inspection: str = "") -> list[dict]:
+        if self._results_loaded:
+            items = [self._result_summary(item) for item in self._results]
+        else:
+            items = [dict(item) for item in (self._data.get("result_index") or []) if isinstance(item, dict)]
+        if inspection:
+            items = [item for item in items if item.get("inspection") == inspection]
+        return items
 
     def _backup_corrupt_store(self):
         if not self.path.exists():
@@ -566,79 +678,95 @@ class RecipeStore:
         return deepcopy(entries)
 
     def list_results(self) -> list[dict]:
-        return deepcopy(self._data["results"])
+        self._ensure_results()
+        return deepcopy(self._results)
 
     def get_result(self, result_id: str) -> Optional[dict]:
+        self._ensure_results()
         result = next(
-            (item for item in self._data["results"] if item.get("id") == result_id),
+            (item for item in self._results if item.get("id") == result_id),
             None,
         )
         return deepcopy(result) if result else None
 
     def save_result(self, result: dict) -> dict:
+        self._ensure_results()
         saved = deepcopy(result)
         saved.setdefault("id", uuid4().hex)
         saved.setdefault("created", _now())
         existing = next(
-            (item for item in self._data["results"] if item.get("id") == saved["id"]),
+            (item for item in self._results if item.get("id") == saved["id"]),
             None,
         )
         if existing is None:
-            self._data["results"].append(saved)
+            self._results.append(saved)
         else:
             existing.clear()
             existing.update(saved)
-        self.flush()
+        self._persist_results()
         return deepcopy(saved)
 
     def delete_result(self, result_id: str) -> bool:
+        self._ensure_results()
         result = next(
-            (item for item in self._data["results"] if item.get("id") == result_id),
+            (item for item in self._results if item.get("id") == result_id),
             None,
         )
         if result is None:
             return False
-        self._data["results"].remove(result)
-        self.flush()
+        self._results.remove(result)
+        self._persist_results()
         return True
 
     def overwrite_results(self, result_ids: Iterable[str], new_results: Iterable[dict], *, backup=False) -> list[dict]:
+        self._ensure_results()
         identifiers = set(result_ids)
-        replaced = [item for item in self._data["results"] if item.get("id") in identifiers]
+        replaced = [item for item in self._results if item.get("id") in identifiers]
         if backup:
             timestamp = _now()
             for item in replaced:
                 archived = deepcopy(item)
                 archived["backup_created"] = timestamp
                 archived["backup_of"] = item.get("id", "")
-                self._data["result_backups"].append(archived)
-        self._data["results"] = [item for item in self._data["results"] if item.get("id") not in identifiers]
+                archived["backup_root"] = r"e:\Data\KTINSPTR\Usr\Results300Backup"
+                device = str(archived.get("device") or "").strip()
+                step = str(archived.get("step") or "").strip()
+                path_parts = [archived["backup_root"]]
+                if device:
+                    path_parts.append(device)
+                if step:
+                    path_parts.append(step)
+                archived["backup_path"] = "\\".join(path_parts)
+                self._result_backups.append(archived)
+        self._results = [item for item in self._results if item.get("id") not in identifiers]
         saved = []
         for result in new_results:
             item = deepcopy(result)
             item.setdefault("id", uuid4().hex)
             item.setdefault("created", _now())
-            self._data["results"].append(item)
+            self._results.append(item)
             saved.append(deepcopy(item))
-        self.flush()
+        self._persist_results()
         return saved
 
     def list_result_backups(self) -> list[dict]:
-        return deepcopy(self._data["result_backups"])
+        self._ensure_results()
+        return deepcopy(self._result_backups)
 
     def rename_lot(self, old_name: str, new_name: str) -> int:
         old_name = str(old_name).strip()
         new_name = str(new_name).strip()
         if not old_name or not new_name:
             return 0
+        self._ensure_results()
         changed = 0
-        for collection in (self._data["results"], self._data["result_backups"], self._data["job_queue"], self._data["transfer_queue"]):
+        for collection in (self._results, self._result_backups, self._data["job_queue"], self._data["transfer_queue"]):
             for item in collection:
                 if item.get("lot_id") == old_name:
                     item["lot_id"] = new_name
                     changed += 1
         if changed:
-            self.flush()
+            self._persist_results()
         return changed
 
     def get_preferences(self) -> dict:

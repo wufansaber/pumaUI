@@ -929,33 +929,36 @@ class SamplePlanCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#7d7d7d"))
-        x0, y0, side, cell = self._geometry()
-        center = (self.GRID - 1) / 2
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                if not self._inside_wafer(col, row):
-                    continue
-                key = self._key(col, row)
-                mode = self.state["overrides"].get(key, "Primary Threshold")
-                painter.setBrush(QColor(self.state.get("colors", MODE_COLORS).get(mode, MODE_COLORS[mode])))
-                painter.setPen(QPen(QColor("#f5f5f5"), 1))
-                painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), max(1, int(cell - 1)), max(1, int(cell - 1)))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#ffffff"), 2))
-        painter.drawEllipse(int(x0), int(y0), int(side), int(side))
-        if self.state.get("edge_exclusion_enabled"):
-            fraction = edge_boundary_fraction(self.state)
-            inset = side * (1.0 - fraction) / 2
-            painter.setPen(QPen(QColor("#ff3030"), 2, Qt.DotLine))
-            painter.drawEllipse(int(x0 + inset), int(y0 + inset), int(side * fraction), int(side * fraction))
-        pitch = max(1, int(self.state.get("grid_pitch", 1)))
-        offset = int(self.state.get("grid_offset", 0)) % pitch
-        if pitch > 1:
-            painter.setPen(QPen(QColor("#202020"), 2, Qt.DashLine))
-            for index in range(offset, self.GRID, pitch):
-                coordinate = int(x0 + index * cell)
-                painter.drawLine(coordinate, int(y0), coordinate, int(y0 + side))
+        try:
+            painter.fillRect(self.rect(), QColor("#7d7d7d"))
+            x0, y0, side, cell = self._geometry()
+            center = (self.GRID - 1) / 2
+            for row in range(self.GRID):
+                for col in range(self.GRID):
+                    if not self._inside_wafer(col, row):
+                        continue
+                    key = self._key(col, row)
+                    mode = self.state["overrides"].get(key, "Primary Threshold")
+                    painter.setBrush(QColor(self.state.get("colors", MODE_COLORS).get(mode, MODE_COLORS[mode])))
+                    painter.setPen(QPen(QColor("#f5f5f5"), 1))
+                    painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), max(1, int(cell - 1)), max(1, int(cell - 1)))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawEllipse(int(x0), int(y0), int(side), int(side))
+            if self.state.get("edge_exclusion_enabled"):
+                fraction = edge_boundary_fraction(self.state)
+                inset = side * (1.0 - fraction) / 2
+                painter.setPen(QPen(QColor("#ff3030"), 2, Qt.DotLine))
+                painter.drawEllipse(int(x0 + inset), int(y0 + inset), int(side * fraction), int(side * fraction))
+            pitch = max(1, int(self.state.get("grid_pitch", 1)))
+            offset = int(self.state.get("grid_offset", 0)) % pitch
+            if pitch > 1:
+                painter.setPen(QPen(QColor("#202020"), 2, Qt.DashLine))
+                for index in range(offset, self.GRID, pitch):
+                    coordinate = int(x0 + index * cell)
+                    painter.drawLine(coordinate, int(y0), coordinate, int(y0 + side))
+        finally:
+            painter.end()
 
 
 class RowPatternDialog(QDialog):

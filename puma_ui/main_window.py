@@ -27,7 +27,7 @@ from .modules.results_review import (
     import_klarf_text,
     recipe_from_klarf,
 )
-from .modules.results_review.models import upgrade_sensitivity_recipe
+from .modules.results_review.models import upgrade_sensitivity_recipe, version_match_errors
 from .modules.run_control import (
     InspectionJobQueueDialog,
     OpenLotResultRunLogDialog,
@@ -35,7 +35,16 @@ from .modules.run_control import (
     RunLogDialog,
     RunOneWaferDialog,
     RunStatusDialog,
+    backup_more_lot_results_enabled,
+    config_tag,
     job_execution_plan,
+    wafer_presence_from_runtime,
+)
+from .modules.run_control.setup_view import (
+    RunCommandPage,
+    SetupRunLotSummary,
+    SetupRunPage,
+    SetupRunStatusWindow,
 )
 from .modules.sizing import SizingRecipeDialog, SizingSetupTool
 from .modules.system_status import (
@@ -158,6 +167,12 @@ from .widgets import (
 )
 
 
+def _label_defect_count(label) -> int:
+    text = label.text() if label is not None and hasattr(label, "text") else ""
+    digits = [part for part in text.replace(",", "").split() if part.isdigit()]
+    return int(digits[-1]) if digits else 0
+
+
 class DieCornerImage(QWidget):
     def __init__(self, size: int, parent=None):
         super().__init__(parent)
@@ -165,25 +180,28 @@ class DieCornerImage(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#5f8790"))
-        painter.setPen(QPen(QColor("#527780"), 1))
-        for offset in range(0, self.width(), 7):
-            painter.drawLine(offset, 0, offset + self.height(), self.height())
-        corner_x = int(self.width() * 0.48)
-        corner_y = int(self.height() * 0.49)
-        painter.setBrush(QColor("#c8c2e8"))
-        painter.setPen(QPen(QColor("#8d85bb"), 2))
-        painter.drawRect(corner_x, corner_y, self.width(), self.height())
-        painter.setPen(QPen(QColor("#42505f"), 3))
-        painter.drawLine(corner_x, corner_y, corner_x, self.height())
-        painter.drawLine(corner_x, corner_y, self.width(), corner_y)
-        painter.setPen(QPen(QColor("#00a040"), 2))
-        painter.drawLine(corner_x - 28, corner_y, corner_x + 28, corner_y)
-        painter.drawLine(corner_x, corner_y - 28, corner_x, corner_y + 28)
-        painter.setPen(QPen(QColor("#b8b8b8"), 2))
-        painter.drawEllipse(self.width() - 18, self.height() - 18, 8, 8)
-        painter.drawLine(self.width() - 12, self.height() - 12, self.width() - 6, self.height() - 6)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#5f8790"))
+            painter.setPen(QPen(QColor("#527780"), 1))
+            for offset in range(0, self.width(), 7):
+                painter.drawLine(offset, 0, offset + self.height(), self.height())
+            corner_x = int(self.width() * 0.48)
+            corner_y = int(self.height() * 0.49)
+            painter.setBrush(QColor("#c8c2e8"))
+            painter.setPen(QPen(QColor("#8d85bb"), 2))
+            painter.drawRect(corner_x, corner_y, self.width(), self.height())
+            painter.setPen(QPen(QColor("#42505f"), 3))
+            painter.drawLine(corner_x, corner_y, corner_x, self.height())
+            painter.drawLine(corner_x, corner_y, self.width(), corner_y)
+            painter.setPen(QPen(QColor("#00a040"), 2))
+            painter.drawLine(corner_x - 28, corner_y, corner_x + 28, corner_y)
+            painter.drawLine(corner_x, corner_y - 28, corner_x, corner_y + 28)
+            painter.setPen(QPen(QColor("#b8b8b8"), 2))
+            painter.drawEllipse(self.width() - 18, self.height() - 18, 8, 8)
+            painter.drawLine(self.width() - 12, self.height() - 12, self.width() - 6, self.height() - 6)
+        finally:
+            painter.end()
 
 
 class DieCornerZoomDialog(QDialog):
@@ -257,39 +275,42 @@ class WaferMapImage(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#ffffff"))
-        rect = self.rect().adjusted(16, 16, -26, -26)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
-        painter.setBrush(QColor("#ffffff" if self.blank else "#f7f7f7"))
-        painter.setPen(QPen(QColor("#c8c8c8" if self.blank else "#b0b0b0"), 2))
-        painter.drawEllipse(x, y, side, side)
-        if self.blank:
-            return
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#ffffff"))
+            rect = self.rect().adjusted(16, 16, -26, -26)
+            side = min(rect.width(), rect.height())
+            x = rect.center().x() - side // 2
+            y = rect.center().y() - side // 2
+            painter.setBrush(QColor("#ffffff" if self.blank else "#f7f7f7"))
+            painter.setPen(QPen(QColor("#c8c8c8" if self.blank else "#b0b0b0"), 2))
+            painter.drawEllipse(x, y, side, side)
+            if self.blank:
+                return
 
-        center_x = x + side / 2
-        center_y = y + side / 2
-        radius = side / 2
-        step = max(4, side // 48)
-        painter.setPen(QPen(QColor("#c5c5c5"), 1))
-        for offset in range(step, side, step):
-            x_line = x + offset
-            dx = x_line - center_x
-            y_extent = int((radius * radius - dx * dx) ** 0.5) if abs(dx) <= radius else 0
-            painter.drawLine(x_line, int(center_y - y_extent), x_line, int(center_y + y_extent))
-            y_line = y + offset
-            dy = y_line - center_y
-            x_extent = int((radius * radius - dy * dy) ** 0.5) if abs(dy) <= radius else 0
-            painter.drawLine(int(center_x - x_extent), y_line, int(center_x + x_extent), y_line)
+            center_x = x + side / 2
+            center_y = y + side / 2
+            radius = side / 2
+            step = max(4, side // 48)
+            painter.setPen(QPen(QColor("#c5c5c5"), 1))
+            for offset in range(step, side, step):
+                x_line = x + offset
+                dx = x_line - center_x
+                y_extent = int((radius * radius - dx * dx) ** 0.5) if abs(dx) <= radius else 0
+                painter.drawLine(x_line, int(center_y - y_extent), x_line, int(center_y + y_extent))
+                y_line = y + offset
+                dy = y_line - center_y
+                x_extent = int((radius * radius - dy * dy) ** 0.5) if abs(dy) <= radius else 0
+                painter.drawLine(int(center_x - x_extent), y_line, int(center_x + x_extent), y_line)
 
-        painter.setPen(QPen(QColor("#00a040"), 3))
-        painter.drawLine(int(center_x), int(center_y - 10), int(center_x), int(center_y + 10))
-        painter.drawLine(int(center_x - 10), int(center_y), int(center_x + 10), int(center_y))
-        painter.setPen(QPen(QColor("#b8b8b8"), 3))
-        painter.drawEllipse(self.width() - 34, self.height() - 34, 13, 13)
-        painter.drawLine(self.width() - 24, self.height() - 24, self.width() - 14, self.height() - 14)
+            painter.setPen(QPen(QColor("#00a040"), 3))
+            painter.drawLine(int(center_x), int(center_y - 10), int(center_x), int(center_y + 10))
+            painter.drawLine(int(center_x - 10), int(center_y), int(center_x + 10), int(center_y))
+            painter.setPen(QPen(QColor("#b8b8b8"), 3))
+            painter.drawEllipse(self.width() - 34, self.height() - 34, 13, 13)
+            painter.drawLine(self.width() - 24, self.height() - 24, self.width() - 14, self.height() - 14)
+        finally:
+            painter.end()
 
 
 class WaferMapZoomDialog(QDialog):
@@ -344,48 +365,51 @@ class CareAreasPreview(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        magnifier_gap = 28 if self.show_magnifier else 8
-        card_width = max(36, int(self.width() * 0.30))
-        card_height = max(48, self.height() - 8)
-        card_x = max(4, (self.width() - magnifier_gap - card_width) // 2)
-        card = self.rect().__class__(card_x, 2, card_width, card_height)
-        painter.fillRect(card, QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#d0d0d0"), 1))
-        painter.drawRect(card)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            magnifier_gap = 28 if self.show_magnifier else 8
+            card_width = max(36, int(self.width() * 0.30))
+            card_height = max(48, self.height() - 8)
+            card_x = max(4, (self.width() - magnifier_gap - card_width) // 2)
+            card = self.rect().__class__(card_x, 2, card_width, card_height)
+            painter.fillRect(card, QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#d0d0d0"), 1))
+            painter.drawRect(card)
 
-        def place(x_ratio, y_ratio, w_ratio, h_ratio):
-            return (
-                card.left() + int(card.width() * x_ratio),
-                card.top() + int(card.height() * y_ratio),
-                max(6, int(card.width() * w_ratio)),
-                max(6, int(card.height() * h_ratio)),
-            )
+            def place(x_ratio, y_ratio, w_ratio, h_ratio):
+                return (
+                    card.left() + int(card.width() * x_ratio),
+                    card.top() + int(card.height() * y_ratio),
+                    max(6, int(card.width() * w_ratio)),
+                    max(6, int(card.height() * h_ratio)),
+                )
 
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#00c000"))
-        painter.drawRect(*place(0.22, 0.05, 0.46, 0.13))
-        painter.setBrush(QColor("#c48a12"))
-        painter.drawRect(*place(0.16, 0.40, 0.42, 0.16))
-        hatch_x, hatch_y, hatch_w, hatch_h = place(0.52, 0.66, 0.30, 0.11)
-        painter.setBrush(QColor("#8d9a22"))
-        painter.drawRect(hatch_x, hatch_y, hatch_w, hatch_h)
-        painter.save()
-        painter.setClipRect(hatch_x, hatch_y, hatch_w, hatch_h)
-        painter.setPen(QPen(QColor("#5c6810"), 1))
-        step = max(3, min(hatch_w, hatch_h) // 4)
-        for line_x in range(hatch_x, hatch_x + hatch_w, step):
-            painter.drawLine(line_x, hatch_y, line_x, hatch_y + hatch_h)
-        for line_y in range(hatch_y, hatch_y + hatch_h, step):
-            painter.drawLine(hatch_x, line_y, hatch_x + hatch_w, line_y)
-        painter.restore()
-        if self.show_magnifier:
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
-            glass_x = self.width() - 20
-            glass_y = self.height() - 22
-            painter.drawEllipse(glass_x, glass_y, 10, 10)
-            painter.drawLine(glass_x + 8, glass_y + 8, glass_x + 14, glass_y + 14)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#00c000"))
+            painter.drawRect(*place(0.22, 0.05, 0.46, 0.13))
+            painter.setBrush(QColor("#c48a12"))
+            painter.drawRect(*place(0.16, 0.40, 0.42, 0.16))
+            hatch_x, hatch_y, hatch_w, hatch_h = place(0.52, 0.66, 0.30, 0.11)
+            painter.setBrush(QColor("#8d9a22"))
+            painter.drawRect(hatch_x, hatch_y, hatch_w, hatch_h)
+            painter.save()
+            painter.setClipRect(hatch_x, hatch_y, hatch_w, hatch_h)
+            painter.setPen(QPen(QColor("#5c6810"), 1))
+            step = max(3, min(hatch_w, hatch_h) // 4)
+            for line_x in range(hatch_x, hatch_x + hatch_w, step):
+                painter.drawLine(line_x, hatch_y, line_x, hatch_y + hatch_h)
+            for line_y in range(hatch_y, hatch_y + hatch_h, step):
+                painter.drawLine(hatch_x, line_y, hatch_x + hatch_w, line_y)
+            painter.restore()
+            if self.show_magnifier:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
+                glass_x = self.width() - 20
+                glass_y = self.height() - 22
+                painter.drawEllipse(glass_x, glass_y, 10, 10)
+                painter.drawLine(glass_x + 8, glass_y + 8, glass_x + 14, glass_y + 14)
+        finally:
+            painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if self.zoom_callback:
@@ -405,45 +429,48 @@ class SamplePlanPreview(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        right_margin = 28 if self.show_magnifier else 8
-        bottom_margin = 22 if self.show_magnifier else 8
-        rect = self.rect().adjusted(4, 2, -right_margin, -bottom_margin)
-        side = min(rect.width(), rect.height())
-        x = rect.left() + max(0, (rect.width() - side) // 2)
-        y = rect.top()
-        center_x = x + side / 2
-        center_y = y + side / 2
-        radius = side / 2
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(180, 180, 180, 40))
-        painter.drawEllipse(int(x) + 3, int(y) + 3, side, side)
-        clip = QPainterPath()
-        clip.addEllipse(x, y, side, side)
-        painter.setClipPath(clip)
-        painter.fillRect(int(x), int(y), side, side, QColor("#e6e9f0"))
-        cell = max(4, side // 26)
-        for row in range(int(y), int(y + side), cell):
-            for col in range(int(x), int(x + side), cell):
-                tone = QColor("#b7bfce") if ((row // cell + col // cell) % 2 == 0) else QColor("#d5dbe6")
-                painter.fillRect(col, row, cell, cell, tone)
-        painter.setPen(QPen(QColor("#9aa3b5"), 1))
-        for row in range(int(y), int(y + side) + cell, cell):
-            painter.drawLine(int(x), row, int(x + side), row)
-        for col in range(int(x), int(x + side) + cell, cell):
-            painter.drawLine(col, int(y), col, int(y + side))
-        painter.setClipping(False)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#d5d5d5"), 3))
-        painter.drawEllipse(int(x), int(y), side, side)
-        painter.setPen(QPen(QColor("#b7b7b7"), 1))
-        painter.drawEllipse(int(x), int(y), side, side)
-        if self.show_magnifier:
-            painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
-            glass_x = self.width() - 20
-            glass_y = self.height() - 20
-            painter.drawEllipse(glass_x, glass_y, 10, 10)
-            painter.drawLine(glass_x + 8, glass_y + 8, glass_x + 14, glass_y + 14)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            right_margin = 28 if self.show_magnifier else 8
+            bottom_margin = 22 if self.show_magnifier else 8
+            rect = self.rect().adjusted(4, 2, -right_margin, -bottom_margin)
+            side = min(rect.width(), rect.height())
+            x = rect.left() + max(0, (rect.width() - side) // 2)
+            y = rect.top()
+            center_x = x + side / 2
+            center_y = y + side / 2
+            radius = side / 2
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(180, 180, 180, 40))
+            painter.drawEllipse(int(x) + 3, int(y) + 3, side, side)
+            clip = QPainterPath()
+            clip.addEllipse(x, y, side, side)
+            painter.setClipPath(clip)
+            painter.fillRect(int(x), int(y), side, side, QColor("#e6e9f0"))
+            cell = max(4, side // 26)
+            for row in range(int(y), int(y + side), cell):
+                for col in range(int(x), int(x + side), cell):
+                    tone = QColor("#b7bfce") if ((row // cell + col // cell) % 2 == 0) else QColor("#d5dbe6")
+                    painter.fillRect(col, row, cell, cell, tone)
+            painter.setPen(QPen(QColor("#9aa3b5"), 1))
+            for row in range(int(y), int(y + side) + cell, cell):
+                painter.drawLine(int(x), row, int(x + side), row)
+            for col in range(int(x), int(x + side) + cell, cell):
+                painter.drawLine(col, int(y), col, int(y + side))
+            painter.setClipping(False)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#d5d5d5"), 3))
+            painter.drawEllipse(int(x), int(y), side, side)
+            painter.setPen(QPen(QColor("#b7b7b7"), 1))
+            painter.drawEllipse(int(x), int(y), side, side)
+            if self.show_magnifier:
+                painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
+                glass_x = self.width() - 20
+                glass_y = self.height() - 20
+                painter.drawEllipse(glass_x, glass_y, 10, 10)
+                painter.drawLine(glass_x + 8, glass_y + 8, glass_x + 14, glass_y + 14)
+        finally:
+            painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if self.zoom_callback:
@@ -484,14 +511,17 @@ class _HistoryLogIcon(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#2f5fbf"), 1))
-        painter.setBrush(QColor("#f7f8ff"))
-        painter.drawRect(2, 1, 10, 13)
-        painter.setPen(QPen(QColor("#2f5fbf"), 1))
-        painter.drawLine(4, 5, 10, 5)
-        painter.drawLine(4, 8, 10, 8)
-        painter.drawLine(4, 11, 8, 11)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(QColor("#2f5fbf"), 1))
+            painter.setBrush(QColor("#f7f8ff"))
+            painter.drawRect(2, 1, 10, 13)
+            painter.setPen(QPen(QColor("#2f5fbf"), 1))
+            painter.drawLine(4, 5, 10, 5)
+            painter.drawLine(4, 8, 10, 8)
+            painter.drawLine(4, 11, 8, 11)
+        finally:
+            painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if self.callback:
@@ -751,8 +781,9 @@ class PumaMainWindow(QMainWindow):
         run_one = QAction("Run One Wafer", self)
         run_one.triggered.connect(self.open_run_one_wafer)
         setup_run_menu.addAction(run_one)
+        setup_run_menu.addAction("View Current Run Log", self.open_current_run_log)
         self.snapshot_review_action = QAction("Snapshot Review", self)
-        self.snapshot_review_action.setEnabled(True)
+        self.snapshot_review_action.setEnabled(False)
         self.snapshot_review_action.triggered.connect(self.open_latest_snapshot)
         setup_run_menu.addAction(self.snapshot_review_action)
         setup_menu.addAction(save_inspection)
@@ -764,7 +795,10 @@ class PumaMainWindow(QMainWindow):
         self.run_lot_plan_action = QAction("Lot Plan", self)
         self.run_lot_plan_action.triggered.connect(self.open_run_lot_plan)
         run_menu.addAction(self.run_lot_plan_action)
-        run_menu.addAction("Snapshot Review", self.open_latest_snapshot)
+        self.run_snapshot_review_action = QAction("Snapshot Review", self)
+        self.run_snapshot_review_action.setEnabled(False)
+        self.run_snapshot_review_action.triggered.connect(self.open_latest_snapshot)
+        run_menu.addAction(self.run_snapshot_review_action)
         run_menu.addAction("View Run Log", lambda: self.open_system_log("run"))
         review_result = QAction("Review Wafer", self)
         review_result.triggered.connect(self.open_review_results)
@@ -967,29 +1001,49 @@ class PumaMainWindow(QMainWindow):
         self.transfer_service_action.triggered.connect(self.toggle_transfer_service)
         data_transfer.addAction(self.transfer_service_action)
         secs_menu = tools_menu.addMenu("SECS")
-        self.secs_communication_action = QAction("Disable Communication", self)
-        self.secs_communication_action.triggered.connect(self.toggle_secs_communication)
-        secs_menu.addAction(self.secs_communication_action)
-        secs_menu.addAction("Online / Remote Mode", lambda: self.set_secs_control_mode("Remote"))
-        secs_menu.addAction("Online / Local Mode", lambda: self.set_secs_control_mode("Local"))
+        self.secs_enable_action = QAction("Enable Communication", self)
+        self.secs_enable_action.triggered.connect(lambda: self.set_secs_communication(True))
+        secs_menu.addAction(self.secs_enable_action)
+        self.secs_disable_action = QAction("Disable Communication", self)
+        self.secs_disable_action.triggered.connect(lambda: self.set_secs_communication(False))
+        secs_menu.addAction(self.secs_disable_action)
         secs_menu.addSeparator()
-        communication = QAction("SECS / ILink Status and Configuration...", self)
-        communication.triggered.connect(self.open_communication_status)
-        secs_menu.addAction(communication)
-        set_e10 = QAction("Set E10 States...", self)
-        set_e10.setShortcut("Ctrl+Shift+F")
-        set_e10.triggered.connect(lambda: self.open_secs_operations(initial_tab=0))
-        secs_menu.addAction(set_e10)
+        self.secs_offline_action = QAction("Offline Equipment", self)
+        self.secs_offline_action.triggered.connect(lambda: self.set_secs_control_mode("Offline"))
+        secs_menu.addAction(self.secs_offline_action)
+        self.secs_remote_action = QAction("Online/Remote Mode", self)
+        self.secs_remote_action.triggered.connect(lambda: self.set_secs_control_mode("Remote"))
+        secs_menu.addAction(self.secs_remote_action)
+        self.secs_local_action = QAction("Online/Local Mode", self)
+        self.secs_local_action.triggered.connect(lambda: self.set_secs_control_mode("Local"))
+        secs_menu.addAction(self.secs_local_action)
+        secs_menu.addSeparator()
+        self.secs_e10_action = QAction("Set E10 States...", self)
+        self.secs_e10_action.setShortcut("Ctrl+Shift+F")
+        self.secs_e10_action.triggered.connect(
+            lambda: self.open_secs_operations(initial_tab=0, require_communication=False)
+        )
+        secs_menu.addAction(self.secs_e10_action)
         secs_menu.addAction("Set Equipment Constants...", self.open_equipment_constants)
-        secs_menu.addAction(
-            "Send Message To Host...",
-            lambda: self.open_secs_operations(initial_tab=1),
+        self.secs_host_message_action = QAction("Send Message To Host...", self)
+        self.secs_host_message_action.triggered.connect(
+            lambda: self.open_secs_operations(initial_tab=1)
         )
-        secs_menu.addAction("Synchronize Clock", self.synchronize_host_clock)
-        secs_menu.addAction(
-            "Process Program Upload / Download...",
-            lambda: self.open_secs_operations(initial_tab=2),
+        secs_menu.addAction(self.secs_host_message_action)
+        self.secs_sync_clock_action = QAction("Synchronize Clock", self)
+        self.secs_sync_clock_action.triggered.connect(self.synchronize_host_clock)
+        secs_menu.addAction(self.secs_sync_clock_action)
+        secs_menu.addSeparator()
+        self.secs_upload_action = QAction("ProcessProgram Upload", self)
+        self.secs_upload_action.triggered.connect(
+            lambda: self.open_secs_operations(initial_tab=2, program_direction="Upload to Host")
         )
+        secs_menu.addAction(self.secs_upload_action)
+        self.secs_download_action = QAction("ProcessProgram Download", self)
+        self.secs_download_action.triggered.connect(
+            lambda: self.open_secs_operations(initial_tab=2, program_direction="Download from Host")
+        )
+        secs_menu.addAction(self.secs_download_action)
         preferences = tools_menu.addMenu("Preferences")
         user_preferences = QAction("Change User Preferences...", self)
         user_preferences.triggered.connect(self.open_user_preferences)
@@ -1684,7 +1738,7 @@ class PumaMainWindow(QMainWindow):
             "wafer_post_processing": (
                 "Wafer Post Processing", "setup", self.open_wafer_post_processing,
             ),
-            "setup_run": ("Setup Run", "setup", self.open_run_one_wafer),
+            "setup_run": ("Setup Run", "setup", self._show_setup_run_page),
             "recipe_generation": (
                 "Recipe Generation", "setup", self.open_recipe_generation,
             ),
@@ -1743,9 +1797,16 @@ class PumaMainWindow(QMainWindow):
         page.show()
         self._active_route_key = route_key
         if hasattr(self, "left_navigation"):
-            self.left_navigation.setVisible(route_key != "home")
-        self._set_setup_toolbar_visible(route_key != "home")
+            self.left_navigation.setVisible(route_key not in {"home", "run_commands"})
+        self._set_setup_toolbar_visible(route_key not in {"home", "run_commands"})
         self._update_wafer_drawer_selection(route_key)
+        if route_key == "setup_run":
+            self._refresh_setup_run_page()
+            self._show_setup_run_overlays()
+        else:
+            self._hide_setup_run_overlays()
+            if route_key == "run_commands":
+                self._refresh_run_command_page()
         return True
 
     def _show_workspace_dialog(
@@ -2409,6 +2470,8 @@ class PumaMainWindow(QMainWindow):
             if route_key == "wafer":
                 button.clicked.connect(self.open_wafer_menu)
                 self.wafer_button = button
+            elif route_key == "setup_run":
+                button.clicked.connect(self.open_setup_run_menu)
             elif route_key == "recipe_generation":
                 button.clicked.connect(self.open_recipe_generation)
             elif route_key:
@@ -2649,8 +2712,8 @@ class PumaMainWindow(QMainWindow):
         run = QPushButton("Run")
         run.setProperty("homeCommand", True)
         run.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-        run.setToolTip("Open the inspection job queue")
-        run.clicked.connect(self.open_job_queue)
+        run.setToolTip("Inspection Queue, View Run Log, and Snapshot Review")
+        run.clicked.connect(self.show_run_command_column)
         command_layout.addWidget(run)
 
         review = QPushButton("Review")
@@ -3786,6 +3849,10 @@ class PumaMainWindow(QMainWindow):
             painter.setPen(QPen(green, 1.6))
             painter.setBrush(QColor("#ffffff"))
             painter.drawPath(self._secs_hook_path())
+        elif state == "offline":
+            painter.setPen(QPen(QColor("#6d6a62"), 1.6))
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawPath(self._secs_hook_path())
         elif state == "disabled":
             painter.setPen(QPen(QColor("#1d3f86"), 1))
             painter.setBrush(QColor("#2f5fbf"))
@@ -4537,7 +4604,7 @@ class PumaMainWindow(QMainWindow):
             "step": recipe.get("step") or "-",
             "recipe_status": recipe.get("status") or "Incomplete",
             "wafer_state": wafer_state,
-            "results": str(len(self.recipe_store.list_results())),
+            "results": str(self.recipe_store.result_count()),
         }
         for key, value in values.items():
             self.home_status_labels[key].setText(str(value))
@@ -4801,36 +4868,281 @@ class PumaMainWindow(QMainWindow):
             message="Wafer Post Processing updated; save required",
         )
 
-    def open_run_one_wafer(self):
+    def _setup_run_blocked_reason(self):
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
         if communication["control_mode"] == "Remote":
-            QMessageBox.warning(
-                self,
-                "Run One Wafer",
-                "Setup Run is available only in Local control mode. Switch to Online/Local in Tools > SECS.",
+            return (
+                "Setup Run is available only in Local control mode. "
+                "Switch to Online/Local in Tools > SECS."
             )
-            return False
         if not getattr(self, "_run_setup_ready", False):
-            QMessageBox.warning(
-                self,
-                "Run One Wafer",
-                "Complete wafer alignment, wafer map, and inspection test validation before running.",
-            )
+            return "Complete wafer alignment, wafer map, and inspection test validation before running."
+        return ""
+
+    def open_setup_run_menu(self):
+        if self._setup_run_blocked_reason():
+            return self._show_setup_run_page()
+        if self._active_route_key != "setup_run":
+            self._navigation_history = self._navigation_history[: self._navigation_index + 1]
+            if not self._navigation_history or self._navigation_history[-1] != "setup_run":
+                self._navigation_history.append("setup_run")
+                self._navigation_index = len(self._navigation_history) - 1
+        return self._show_setup_run_page()
+
+    def _show_setup_run_page(self):
+        reason = self._setup_run_blocked_reason()
+        if reason:
+            QMessageBox.warning(self, "Run One Wafer", reason)
             return False
+        if getattr(self, "_wafer_drawer_open", False):
+            self._set_wafer_drawer_expanded(False)
+        self._ensure_setup_run_page()
+        self._activate_workspace_page("setup_run")
+        self._update_navigation_strip("setup_run")
+        return self.workspace_pages["setup_run"]
+
+    def _ensure_setup_run_page(self):
+        page = self.workspace_pages.get("setup_run")
+        if isinstance(page, SetupRunPage):
+            return page
+        page = SetupRunPage(
+            self.open_run_one_wafer,
+            self.open_current_run_log,
+            self.open_latest_snapshot,
+            self.workspace_stack,
+        )
+        self.setup_run_menu_panel = page.menu_panel
+        self.setup_run_run_button = page.run_button
+        self.setup_run_log_button = page.log_button
+        self.setup_run_snapshot_button = page.snapshot_button
+        self.setup_run_canvas = page.canvas
+        self.setup_run_info = page.info_panel
+        self.workspace_pages["setup_run"] = page
+        self.workspace_stack.addWidget(page)
+        return page
+
+    def _refresh_setup_run_page(self):
+        page = self.workspace_pages.get("setup_run") if hasattr(self, "workspace_pages") else None
+        if not isinstance(page, SetupRunPage):
+            return
+        recipe = getattr(self, "current_recipe", {}) or {}
+        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        summary = self._setup_run_live_summary(recipe)
+        page.info_panel.apply_context(recipe, runtime, summary)
+        page.canvas.set_sample_plan(self._setup_run_sample_plan(recipe))
+        status = getattr(self, "setup_run_status_window", None)
+        if status is not None:
+            status.apply_progress(summary.get("progress_message", "Ready."))
+            active = getattr(self, "active_run_dialog", None)
+            if active is not None and hasattr(active, "pause_button"):
+                status.pause_button.setText(active.pause_button.text())
+        lot_summary = getattr(self, "setup_run_lot_summary", None)
+        if lot_summary is not None:
+            lot_summary.apply_context(recipe, runtime, summary)
+
+    def _setup_run_live_summary(self, recipe):
+        summary = {
+            "lot": 0,
+            "wafer": 0,
+            "merged": 0,
+            "test": 0,
+            "passed": 0,
+            "failed": 0,
+            "inspected": 0,
+            "total": 1,
+            "slot_defects": 0,
+            "progress_message": "Ready.",
+        }
+        active = getattr(self, "active_run_dialog", None)
+        if active is not None and not getattr(active, "finished", True):
+            count = _label_defect_count(getattr(active, "defects", None))
+            progress = int(getattr(active, "progress_value", 0) or 0)
+            swath = min(31, max(1, int(round(progress * 31 / 100)) or 1))
+            summary.update(
+                lot=count,
+                wafer=count,
+                test=count,
+                slot_defects=count,
+                progress_message=f"Inspecting...Swath {swath} of 31.",
+            )
+            if getattr(active, "pending_pause", False) or getattr(active, "pending_abort", "") or getattr(active, "paused", False):
+                summary["progress_message"] = active.message.text()
+            return summary
+        result = self._latest_setup_run_result(recipe)
+        if not result:
+            return summary
+        count = int(result.get("defect_count") or 0)
+        status = str(result.get("status") or "")
+        failed = status in {"Failed", "Aborted", "High Defect Abort"}
+        summary.update(
+            lot=count,
+            wafer=count,
+            test=count,
+            slot_defects=count,
+            inspected=1,
+            failed=1 if failed else 0,
+            passed=0 if failed else 1,
+            wafer_status="Fail" if failed else "Pass",
+            failure_reason=(
+                (
+                    str(result.get("failure_reason") or "Inspection run failed.").rstrip(".")
+                    + ". Correct the problem and run the inspection again."
+                )
+                if status == "Failed" and "run the inspection again" not in str(result.get("failure_reason") or "")
+                else (result.get("failure_reason") or "Run aborted.")
+            ) if failed else "",
+            progress_message="Inspection complete.",
+        )
+        return summary
+
+    def _latest_setup_run_result(self, recipe):
+        lot_id = str((recipe.get("run_setup") or {}).get("lot_id") or "").strip()
+        if not lot_id or not hasattr(self, "recipe_store"):
+            return None
+        matches = [
+            item for item in self.recipe_store.result_summaries()
+            if str(item.get("lot_id") or "").strip() == lot_id
+        ]
+        return matches[-1] if matches else None
+
+    def _show_setup_run_overlays(self):
+        if not hasattr(self, "setup_run_status_window"):
+            self.setup_run_status_window = SetupRunStatusWindow(self)
+            self.setup_run_status_window.pause_button.clicked.connect(self._pause_setup_run)
+            self.setup_run_status_window.cancel_button.clicked.connect(self._cancel_setup_run)
+            self.setup_run_lot_summary = SetupRunLotSummary(self)
+            self._setup_run_overlay_timer = QTimer(self)
+            self._setup_run_overlay_timer.setInterval(200)
+            self._setup_run_overlay_timer.timeout.connect(self._refresh_setup_run_page)
+        self.setup_run_status_window.show()
+        self.setup_run_status_window.raise_()
+        self.setup_run_lot_summary.show()
+        self.setup_run_lot_summary.raise_()
+        self._position_setup_run_overlays()
+        if not self._setup_run_overlay_timer.isActive():
+            self._setup_run_overlay_timer.start()
+
+    def _hide_setup_run_overlays(self):
+        timer = getattr(self, "_setup_run_overlay_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        for name in ("setup_run_status_window", "setup_run_lot_summary"):
+            window = getattr(self, name, None)
+            if window is not None:
+                window.hide()
+
+    def _position_setup_run_overlays(self):
+        canvas = getattr(self, "setup_run_canvas", None)
+        status = getattr(self, "setup_run_status_window", None)
+        summary = getattr(self, "setup_run_lot_summary", None)
+        if canvas is None or status is None or summary is None or not canvas.isVisible():
+            return
+        origin = canvas.mapToGlobal(canvas.rect().topLeft())
+        status.move(origin.x() + max(0, (canvas.width() - status.width()) // 2), origin.y() + 16)
+        summary.move(origin.x() + 8, origin.y() + max(24, canvas.height() - summary.height() - 8))
+
+    def _pause_setup_run(self):
+        dialog = getattr(self, "active_run_dialog", None)
+        if dialog is None or getattr(dialog, "finished", True):
+            return
+        dialog._toggle_pause()
+        self.setup_run_status_window.pause_button.setText(dialog.pause_button.text())
+
+    def _cancel_setup_run(self):
+        dialog = getattr(self, "active_run_dialog", None)
+        if dialog is None or getattr(dialog, "finished", True):
+            return
+        dialog._abort()
+
+    def _setup_run_sample_plan(self, recipe):
+        tests = [
+            test for test in (recipe or {}).get("tests") or []
+            if isinstance(test, dict) and test.get("mode") != "No Test"
+        ]
+        selected = next(
+            (
+                test for test in tests
+                if str(test.get("name") or "").replace(" ", "").lower() == "test1"
+            ),
+            tests[0] if tests else None,
+        )
+        plan = (selected or {}).get("sample_plan")
+        return plan if isinstance(plan, dict) else None
+
+    def open_current_run_log(self):
+        active = getattr(self, "active_run_dialog", None)
+        if active is not None and getattr(active, "log", None) is not None and not active.finished:
+            entries = []
+            for row in range(active.log.rowCount()):
+                progress = active.log.item(row, 0)
+                message = active.log.item(row, 1)
+                entries.append({
+                    "time": progress.text() if progress else "",
+                    "level": "Info",
+                    "message": message.text() if message else "",
+                })
+            log = RunLogDialog("Current Run Log", entries, self)
+            log.exec() if hasattr(log, "exec") else log.exec_()
+            return log
+        inspection = str(self.current_recipe.get("inspection") or "")
+        results = list(self.recipe_store.list_results())
+        selected = next(
+            (
+                item for item in reversed(results)
+                if item.get("run_log") and (not inspection or item.get("inspection") == inspection)
+            ),
+            None,
+        )
+        if selected is None:
+            selected = next((item for item in reversed(results) if item.get("run_log")), None)
+        if selected is None:
+            QMessageBox.information(
+                self,
+                "View Current Run Log",
+                "No current run log is available.",
+            )
+            return None
+        title = f"Current Log - {selected.get('lot_id', 'Inspection Run')}"
+        log = RunLogDialog(title, selected.get("run_log", []), self)
+        log.exec() if hasattr(log, "exec") else log.exec_()
+        return log
+
+    def open_run_one_wafer(self):
+        reason = self._setup_run_blocked_reason()
+        if reason:
+            QMessageBox.warning(self, "Run One Wafer", reason)
+            return False
+        existing = getattr(self, "run_one_wafer_dialog", None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return existing
+        run_recipe = deepcopy(self.current_recipe)
+        run_recipe["_inspection_config"] = self.recipe_store.get_preferences()
+        run_recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
         dialog = RunOneWaferDialog(
-            self.current_recipe,
+            run_recipe,
             self.current_recipe.get("run_setup"),
             self.recipe_store.list_results(),
             self,
         )
-        return self._show_workspace_dialog(
-            "setup_run",
-            dialog,
-            on_accept=self._apply_run_setup,
-            return_route="setup",
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.finished.connect(
+            lambda result, current=dialog: self._complete_run_one_wafer(current, result)
         )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        self.run_one_wafer_dialog = dialog
+        return dialog
+
+    def _complete_run_one_wafer(self, dialog, result):
+        if getattr(self, "run_one_wafer_dialog", None) is dialog:
+            self.run_one_wafer_dialog = None
+        if result == QDialog.Accepted:
+            self._apply_run_setup(dialog)
 
     def _apply_run_setup(self, dialog):
         if dialog.result_setup is None:
@@ -4840,6 +5152,8 @@ class PumaMainWindow(QMainWindow):
         self._set_current_recipe(self.current_recipe, message="Run plan accepted; inspection starting")
         run_recipe = deepcopy(self.current_recipe)
         run_recipe["_previous_results"] = self.recipe_store.list_results()
+        run_recipe["_inspection_config"] = self.recipe_store.get_preferences()
+        run_recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
         status = RunStatusDialog(
             run_recipe,
             dialog.result_setup,
@@ -4856,10 +5170,14 @@ class PumaMainWindow(QMainWindow):
             return
         overwrite_ids = dialog.result_setup.get("overwrite_result_ids", [])
         if overwrite_ids:
+            preferences = self.recipe_store.get_preferences()
+            config_path = self.recipe_store.path.with_name("config.xml")
+            backup = backup_more_lot_results_enabled(preferences, config_path)
+            dialog.result_setup["backup_lot_result"] = backup
             saved_results = self.recipe_store.overwrite_results(
                 overwrite_ids,
                 status.results,
-                backup=dialog.result_setup.get("backup_lot_result", False),
+                backup=backup,
             )
         else:
             saved_results = [self.recipe_store.save_result(item) for item in status.results]
@@ -4871,8 +5189,10 @@ class PumaMainWindow(QMainWindow):
                 f"{sum(item['defect_count'] for item in saved_results)} defects detected."
             )
             self._set_current_recipe(self.current_recipe, message="Inspection results saved")
+            if getattr(self, "_active_route_key", "") == "setup_run":
+                self._refresh_setup_run_page()
             if dialog.result_setup.get("instant_review") and saved_results[-1].get("status") == "Complete":
-                self.open_review_results(result=saved_results[-1])
+                self.open_review_results(result=saved_results[-1], instant=True)
 
     def _queue_unavailable_auto_transfers(self, results, setup):
         if not setup.get("auto_transfer"):
@@ -4936,10 +5256,29 @@ class PumaMainWindow(QMainWindow):
             "Snapshot Review is available while an inspection run is in progress.",
         )
 
+    def _snapshot_review_available(self) -> bool:
+        active = getattr(self, "active_run_dialog", None)
+        running = active is not None and not getattr(active, "finished", True)
+        if not running or not hasattr(self, "recipe_store"):
+            return False
+        communication = normalized_communication_status(
+            self.recipe_store.get_preferences().get("communication")
+        )
+        return communication.get("control_mode") != "Remote"
+
     def _refresh_snapshot_review_action(self):
-        if not hasattr(self, "snapshot_review_action"):
-            return
-        self.snapshot_review_action.setEnabled(True)
+        enabled = self._snapshot_review_available()
+        if hasattr(self, "snapshot_review_action"):
+            self.snapshot_review_action.setEnabled(enabled)
+        run_snapshot = getattr(self, "run_snapshot_review_action", None)
+        if run_snapshot is not None:
+            run_snapshot.setEnabled(enabled)
+        run_column_snapshot = getattr(self, "run_command_snapshot_button", None)
+        if run_column_snapshot is not None:
+            run_column_snapshot.setEnabled(enabled)
+        button = getattr(self, "setup_run_snapshot_button", None)
+        if button is not None:
+            button.setEnabled(enabled)
 
     def open_review_results(
         self,
@@ -4949,8 +5288,13 @@ class PumaMainWindow(QMainWindow):
         snapshot_mode=False,
         snapshot_update_callback=None,
         initial_action=None,
+        instant=False,
     ):
-        if result is None and not snapshot_mode:
+        if result is not None and not snapshot_mode:
+            result = self._result_with_matching_versions(result)
+            if result is None:
+                return None
+        elif result is None and not snapshot_mode:
             ensure_demo_review_results(self.recipe_store)
         workspace = ReviewWorkspace(
             result,
@@ -4962,9 +5306,25 @@ class PumaMainWindow(QMainWindow):
         )
         workspace.set_review_toolbar_visible(self.review_toolbar_visible)
         workspace.set_review_image_toolbar_visible(self.review_image_toolbar_visible)
+        if instant:
+            workspace.setWindowTitle("Setup Review")
         if initial_action:
             QTimer.singleShot(0, lambda: workspace.open_manual_tool(initial_action))
         workspace.exec() if hasattr(workspace, "exec") else workspace.exec_()
+        return workspace
+
+    def _result_with_matching_versions(self, result):
+        while result is not None:
+            errors = version_match_errors(result, self.current_recipe)
+            if not errors:
+                return result
+            QMessageBox.warning(self, "Version ID Mismatch", "\n".join(errors))
+            dialog = SelectLotResultsDialog(self.recipe_store, self.current_recipe, self)
+            accepted = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+            if accepted != QDialog.Accepted or dialog.selected_result is None:
+                return None
+            result = dialog.selected_result
+        return None
 
     def open_dbb_view(self, checked=False, *, result=None):
         if result is None:
@@ -5095,9 +5455,14 @@ class PumaMainWindow(QMainWindow):
             recipes.append(self.current_recipe)
         by_id = {recipe.get("id"): recipe for recipe in recipes}
         results = []
-        for item in job_execution_plan(job, recipes):
+        plan = job_execution_plan(job, recipes)
+        if job.get("chuck_wafer_only"):
+            plan = plan[:1]
+        for index, item in enumerate(plan):
             recipe = deepcopy(by_id.get(item["recipe_id"], self.current_recipe))
             recipe["_previous_results"] = self.recipe_store.list_results()
+            recipe["_inspection_config"] = self.recipe_store.get_preferences()
+            recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
             setup = deepcopy(job.get("setup", {}))
             setup.update({
                 "lot_id": item["lot_id"],
@@ -5105,6 +5470,7 @@ class PumaMainWindow(QMainWindow):
                 "selected_tests": item["selected_tests"],
                 "repeat_test": item["repeat_count"] > 1,
                 "repeat_count": item["repeat_count"],
+                "unload_wafer_in_repeat_mode": False if job.get("unload_when_complete") is False else setup.get("unload_wafer_in_repeat_mode", False),
             })
             status = RunStatusDialog(
                 recipe,
@@ -5115,21 +5481,110 @@ class PumaMainWindow(QMainWindow):
             )
             self.active_run_dialog = status
             self._refresh_snapshot_review_action()
-            status.exec() if hasattr(status, "exec") else status.exec_()
-            results.extend(self.recipe_store.save_result(result) for result in status.results)
-            self.active_run_dialog = None
-            self._refresh_snapshot_review_action()
+            try:
+                status.exec() if hasattr(status, "exec") else status.exec_()
+                wafer_results = list(status.results)
+            except Exception as exc:
+                wafer_results = [{
+                    "lot_id": setup.get("lot_id", ""),
+                    "wafer_id": setup.get("wafer_id", ""),
+                    "status": "Failed",
+                    "defect_count": 0,
+                    "defects": [],
+                    "run_log": [{
+                        "time": "",
+                        "level": "Error",
+                        "message": f"Wafer inspection failed: {exc}",
+                    }],
+                }]
+            finally:
+                self.active_run_dialog = None
+                self._refresh_snapshot_review_action()
+            if job.get("chuck_wafer_only"):
+                for result in wafer_results:
+                    result.setdefault("run_log", []).append({
+                        "time": result.get("completed", ""),
+                        "level": "Info",
+                        "message": (
+                            "Inspection finished on the wafer already loaded on the chuck. "
+                            "The wafer was not unloaded."
+                        ),
+                    })
+            if index < len(plan) - 1:
+                for result in wafer_results:
+                    if result.get("status") in ("Failed", "Aborted", "High Defect Abort"):
+                        result.setdefault("run_log", []).append({
+                            "time": result.get("completed", ""),
+                            "level": "Warning",
+                            "message": "Inspection error recorded. Continuing with the next wafer.",
+                        })
+            results.extend(self.recipe_store.save_result(result) for result in wafer_results)
         return results
+
+    def show_run_command_column(self):
+        page = self._ensure_run_command_page()
+        self._activate_workspace_page("run_commands")
+        self._update_navigation_strip("run_commands")
+        self._refresh_snapshot_review_action()
+        self._refresh_run_command_page()
+        return page
+
+    def _refresh_run_command_page(self):
+        page = self.workspace_pages.get("run_commands") if hasattr(self, "workspace_pages") else None
+        if not isinstance(page, RunCommandPage):
+            return
+        recipe = getattr(self, "current_recipe", {}) or {}
+        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        page.info_panel.apply_context(recipe, runtime, self._setup_run_live_summary(recipe))
+        page.canvas.set_sample_plan(self._setup_run_sample_plan(recipe))
+
+    def _ensure_run_command_page(self):
+        page = self.workspace_pages.get("run_commands") if hasattr(self, "workspace_pages") else None
+        if isinstance(page, RunCommandPage):
+            return page
+        page = RunCommandPage(
+            self.open_job_queue,
+            lambda: self.open_system_log("run"),
+            self.open_latest_snapshot,
+            self.workspace_stack,
+        )
+        self.run_command_snapshot_button = page.snapshot_button
+        self.workspace_pages["run_commands"] = page
+        self.workspace_stack.addWidget(page)
+        return page
 
     def open_job_queue(self):
         recipes = self.recipe_store.list_recipes()
         if not any(item.get("id") == self.current_recipe.get("id") for item in recipes):
             recipes.append(self.current_recipe)
+        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        preferences = self.recipe_store.get_preferences()
+        config_path = self.recipe_store.path.with_name("config.xml")
+        material_system = config_tag(preferences, "MATERIAL_ID_SYSTEM", "0", config_path) == "1"
+        loaded = bool(runtime.get("wafer_loaded") or runtime.get("carrier_loaded"))
+        present_slots, loaded_slot, _wafer_on_chuck = wafer_presence_from_runtime(runtime)
         dialog = InspectionJobQueueDialog(
             self.recipe_store,
             recipes,
             run_callback=self._run_queued_job,
             parent=self,
+            material_id_system=material_system,
+            wafer_on_chuck=bool(runtime.get("wafer_loaded")),
+            alarm=bool(runtime.get("alarm")),
+            check_cassette_map=config_tag(preferences, "CheckCassetteMap", "1", config_path) == "1",
+            wafer_id_system=config_tag(preferences, "WAFER_ID_SYSTEM", "0", config_path) == "1",
+            wafer_id_read_enable=config_tag(preferences, "WaferIdReadEnable", "0", config_path) == "1",
+            job_run_order=config_tag(preferences, "JOB_RUN_ORDER", "BOTTOM_UP", config_path),
+            present_slots=present_slots,
+            loaded_slot=loaded_slot,
+            ports=[
+                {
+                    "name": "Port 1",
+                    "material_id": str(runtime.get("material_id") or ""),
+                    "loaded": loaded,
+                },
+                {"name": "Port 2", "material_id": "", "loaded": False},
+            ],
         )
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self._set_current_recipe(self.current_recipe)
@@ -5588,54 +6043,99 @@ class PumaMainWindow(QMainWindow):
             self._save_system_admin_state(dialog.result_state, "Remote Tool List updated")
 
     def _refresh_secs_communication_action(self):
-        if not hasattr(self, "secs_communication_action"):
+        if not hasattr(self, "secs_enable_action"):
             return
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
-        self.secs_communication_action.setText(
-            "Disable Communication" if communication["secs_enabled"] else "Enable Communication"
+        enabled = bool(communication["secs_enabled"])
+        mode = communication["control_mode"]
+        remote = enabled and mode == "Remote"
+        self.secs_enable_action.setEnabled(not enabled)
+        self.secs_disable_action.setEnabled(enabled and not remote)
+        self.secs_offline_action.setEnabled(enabled and not remote and mode != "Offline")
+        self.secs_remote_action.setEnabled(enabled and not remote and mode != "Remote")
+        self.secs_local_action.setEnabled(enabled and mode != "Local")
+        self.secs_e10_action.setEnabled(True)
+        for action in (
+            self.secs_host_message_action,
+            self.secs_sync_clock_action,
+            self.secs_upload_action,
+            self.secs_download_action,
+        ):
+            action.setEnabled(enabled)
+
+    def set_secs_communication(self, enabled):
+        communication = normalized_communication_status(
+            self.recipe_store.get_preferences().get("communication")
         )
+        enabled = bool(enabled)
+        if communication["secs_enabled"] == enabled:
+            return False
+        if not enabled and communication["control_mode"] == "Remote":
+            self.statusBar().showMessage(
+                "Switch to Online/Local Mode before disabling SECS communication",
+                5000,
+            )
+            return False
+        communication["secs_enabled"] = enabled
+        if not enabled:
+            communication["control_mode"] = "Local"
+        self.recipe_store.update_preferences({"communication": communication})
+        state = "enabled" if enabled else "disabled"
+        self.recipe_store.record_utility_event("SECS", f"Communication {state}")
+        self._refresh_secs_communication_action()
+        self._refresh_communication_status()
+        self.statusBar().showMessage(f"SECS communication {state} (simulated)", 5000)
+        return True
 
     def toggle_secs_communication(self):
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
-        communication["secs_enabled"] = not communication["secs_enabled"]
-        if not communication["secs_enabled"]:
-            communication["control_mode"] = "Local"
-        self.recipe_store.update_preferences({"communication": communication})
-        state = "enabled" if communication["secs_enabled"] else "disabled"
-        self.recipe_store.record_utility_event("SECS", f"Communication {state}")
-        self._refresh_secs_communication_action()
-        self._refresh_communication_status()
-        self.statusBar().showMessage(f"SECS communication {state} (simulated)", 5000)
+        return self.set_secs_communication(not communication["secs_enabled"])
+
+    def enable_optics_for_manual_alignment(self):
+        """Remote manual alignment may change optics for this wafer only."""
+        action = getattr(self, "optics_toolbar_action", None)
+        if action is not None:
+            action.setChecked(True)
+        for widget in getattr(self, "optics_toolbar_widgets", []):
+            widget.setEnabled(True)
 
     def set_secs_control_mode(self, mode):
-        requested_mode = "Remote" if mode == "Remote" else "Local"
+        requested_mode = {"Remote": "Remote", "Offline": "Offline"}.get(mode, "Local")
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
-        communication["secs_enabled"] = True
+        if not communication["secs_enabled"]:
+            self.statusBar().showMessage(
+                "Enable SECS communication before changing the control mode",
+                5000,
+            )
+            return False
+        if communication["control_mode"] == "Remote" and requested_mode != "Local":
+            self.statusBar().showMessage(
+                "Remote SECS control can only be switched to Online/Local Mode",
+                5000,
+            )
+            return False
+        if communication["control_mode"] == requested_mode:
+            self._refresh_secs_communication_action()
+            return True
         communication["control_mode"] = requested_mode
         self.recipe_store.update_preferences({"communication": communication})
-        self.recipe_store.record_utility_event(
-            "SECS", f"Control mode changed to Online / {requested_mode}"
-        )
+        label = {
+            "Remote": "Online/Remote",
+            "Offline": "Offline",
+        }.get(requested_mode, "Online/Local")
+        self.recipe_store.record_utility_event("SECS", f"Control mode changed to {label}")
         self._refresh_secs_communication_action()
         self._refresh_communication_status()
-        self.statusBar().showMessage(f"SECS Online / {requested_mode} (simulated)", 5000)
+        self.statusBar().showMessage(f"SECS {label} (simulated)", 5000)
         return True
 
     def synchronize_host_clock(self):
-        state = self._system_admin_state()
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        state.setdefault("host_messages", []).append(
-            {"time": timestamp, "message": "Clock synchronized with simulated host"}
-        )
-        self._save_system_admin_state(state, f"SECS host clock synchronized at {timestamp}")
-
-    def open_secs_operations(self, initial_tab=None):
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
@@ -5643,13 +6143,32 @@ class PumaMainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "SECS Operations",
-                "Enable SECS communication before sending E10 states, host messages, or process programs.",
+                "Enable SECS communication before synchronizing the host clock.",
+            )
+            return
+        state = self._system_admin_state()
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        state.setdefault("host_messages", []).append(
+            {"time": timestamp, "message": "Clock synchronized with simulated host"}
+        )
+        self._save_system_admin_state(state, f"SECS host clock synchronized at {timestamp}")
+
+    def open_secs_operations(self, initial_tab=None, require_communication=True, program_direction=None):
+        communication = normalized_communication_status(
+            self.recipe_store.get_preferences().get("communication")
+        )
+        if require_communication and not communication["secs_enabled"]:
+            QMessageBox.information(
+                self,
+                "SECS Operations",
+                "Enable SECS communication before sending host messages or process programs.",
             )
             return
         dialog = SecsOperationsDialog(
             self._system_admin_state(),
             recipes=self.recipe_store.list_recipes(),
             parent=self,
+            program_direction=program_direction,
         )
         if initial_tab is not None:
             dialog.tabs.setCurrentIndex(max(0, min(dialog.tabs.count() - 1, int(initial_tab))))
@@ -5796,7 +6315,10 @@ class PumaMainWindow(QMainWindow):
             secs_tip = "ISECS: SECS disconnected."
         elif state["control_mode"] == "Remote":
             secs_state, secs_text = "remote", "SECS REMOTE"
-            secs_tip = "ISECS: SECS Online Remote."
+            secs_tip = "ISECS: SECS Online Remote. Switch to Online/Local Mode from Tools > SECS."
+        elif state["control_mode"] == "Offline":
+            secs_state, secs_text = "offline", "SECS OFFLINE"
+            secs_tip = "ISECS: SECS communication is enabled and the equipment is offline."
         else:
             secs_state, secs_text = "local", "SECS LOCAL"
             secs_tip = "ISECS: SECS Online Local."

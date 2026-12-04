@@ -1341,136 +1341,139 @@ class NanoPointPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        image_type = self.forced_image_type or self.state.get("image_type", "Test")
-        painter.fillRect(self.rect(), QColor("#090b0c"))
-        zoom = max(0.25, float(self.state.get("zoom", 100)) / 100)
-        left, top, view_width, view_height = self._view_rect()
-        if image_type == "SEM":
-            painter.fillRect(
-                int(left), int(top), int(view_width), int(view_height), QColor("#55585b")
-            )
-            spacing = max(3, int(30 * zoom))
-            painter.setPen(QPen(QColor("#8e9495"), 1))
-            x = left
-            while x <= left + view_width:
-                painter.drawLine(int(x), int(top), int(x), int(top + view_height))
-                x += spacing
-            y = top
-            while y <= top + view_height:
-                painter.drawLine(int(left), int(y), int(left + view_width), int(y))
-                y += spacing
-        else:
-            band = max(6, int(view_height / 5))
-            tile = max(6, int(10 * zoom))
-            for band_top in (top, top + view_height - band):
-                y = band_top
-                while y < band_top + band:
-                    x = left
-                    while x < left + view_width:
-                        parity = (int((x - left) / tile) + int((y - band_top) / tile)) % 2
-                        painter.fillRect(
-                            int(x),
-                            int(y),
-                            tile,
-                            tile,
-                            QColor("#f2f2f0" if parity else "#c7c7c3"),
-                        )
-                        x += tile
-                    y += tile
-            center_x = left + view_width / 2
-            center_y = top + view_height / 2
-            painter.setPen(QPen(QColor("#f5f5f3"), 2))
-            painter.drawLine(
-                int(left + view_width / 12),
-                int(center_y),
-                int(left + view_width * 11 / 12),
-                int(center_y),
-            )
-            painter.drawRect(
-                int(left + view_width / 3),
-                int(center_y - 8 * zoom),
-                int(view_width / 3),
-                max(1, int(16 * zoom)),
-            )
-            painter.drawLine(
-                int(center_x),
-                int(center_y - 16 * zoom),
-                int(center_x),
-                int(center_y + 16 * zoom),
-            )
-            painter.setPen(QPen(QColor("#626665"), 1))
-            for offset in (-24, -12, 12, 24):
+        try:
+            image_type = self.forced_image_type or self.state.get("image_type", "Test")
+            painter.fillRect(self.rect(), QColor("#090b0c"))
+            zoom = max(0.25, float(self.state.get("zoom", 100)) / 100)
+            left, top, view_width, view_height = self._view_rect()
+            if image_type == "SEM":
+                painter.fillRect(
+                    int(left), int(top), int(view_width), int(view_height), QColor("#55585b")
+                )
+                spacing = max(3, int(30 * zoom))
+                painter.setPen(QPen(QColor("#8e9495"), 1))
+                x = left
+                while x <= left + view_width:
+                    painter.drawLine(int(x), int(top), int(x), int(top + view_height))
+                    x += spacing
+                y = top
+                while y <= top + view_height:
+                    painter.drawLine(int(left), int(y), int(left + view_width), int(y))
+                    y += spacing
+            else:
+                band = max(6, int(view_height / 5))
+                tile = max(6, int(10 * zoom))
+                for band_top in (top, top + view_height - band):
+                    y = band_top
+                    while y < band_top + band:
+                        x = left
+                        while x < left + view_width:
+                            parity = (int((x - left) / tile) + int((y - band_top) / tile)) % 2
+                            painter.fillRect(
+                                int(x),
+                                int(y),
+                                tile,
+                                tile,
+                                QColor("#f2f2f0" if parity else "#c7c7c3"),
+                            )
+                            x += tile
+                        y += tile
+                center_x = left + view_width / 2
+                center_y = top + view_height / 2
+                painter.setPen(QPen(QColor("#f5f5f3"), 2))
                 painter.drawLine(
-                    int(center_x + offset * zoom),
-                    int(center_y - 12 * zoom),
-                    int(center_x + offset * zoom),
-                    int(center_y + 12 * zoom),
+                    int(left + view_width / 12),
+                    int(center_y),
+                    int(left + view_width * 11 / 12),
+                    int(center_y),
                 )
-        template = (
-            self.state.get("templates", [])[self.selected]
-            if 0 <= self.selected < len(self.state.get("templates", []))
-            else {}
-        )
-        boxes = {
-            "noise_box": template.get("noise_box", [0.15, 0.15, 0.70, 0.62]),
-            "care_area": template.get("care_area", [0.30, 0.34, 0.40, 0.24]),
-            "poi_box": template.get("poi_box", [0.47, 0.45, 0.06, 0.08]),
-        }
-        if self.state.get("show_noise"):
-            painter.setBrush(QColor(110, 105, 35, 70))
-            painter.setPen(QPen(QColor("#b7aa35"), 1))
-            self._draw_normalized_box(painter, boxes["noise_box"])
-        if self.state.get("show_ca"):
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffe000"), 3))
-            self._draw_normalized_box(painter, boxes["care_area"])
-        if self.state.get("show_poi"):
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ff3030"), 2))
-            self._draw_normalized_box(painter, boxes["poi_box"])
-        if self.state.get("magnifier"):
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffffff"), 2))
-            size = min(self.width(), self.height()) // 3
-            painter.drawRect(self.width() // 2 - size // 2, self.height() // 2 - size // 2, size, size)
-        if self.state.get("magnifier_grid"):
-            painter.setPen(QPen(QColor("#ffffff"), 1))
-            size = min(self.width(), self.height()) // 3
-            left = self.width() // 2 - size // 2
-            top = self.height() // 2 - size // 2
-            for index in range(1, 4):
-                painter.drawLine(left + index * size // 4, top, left + index * size // 4, top + size)
-                painter.drawLine(left, top + index * size // 4, left + size, top + index * size // 4)
-        if image_type == "SEM" and 0 <= self.selected < len(self.state.get("templates", [])):
-            template = self.state["templates"][self.selected]
-            sem = template.get("sem") or {}
-            matches = sem.get("matches") or []
-            for index, match in enumerate(matches):
-                x, y, width, height = match.get("area", [0, 0, 0, 0])
-                color = "#00ff66" if index == int(sem.get("selected_match", -1)) else "#ffcc00"
-                painter.setPen(QPen(QColor(color), 2))
-                painter.drawRect(*self._region_view_rect([x, y, width, height]))
-            if self.state.get("show_sem_bounding_box"):
-                bounding = QColor("#ff3030")
-                bounding.setAlpha(max(20, int(255 * int(self.state.get("sem_opacity", 60)) / 100)))
-                painter.setPen(QPen(bounding, 2))
                 painter.drawRect(
-                    int(left + 55 * zoom),
-                    int(top + 55 * zoom),
-                    max(1, int(view_width - 110 * zoom)),
-                    max(1, int(view_height - 110 * zoom)),
+                    int(left + view_width / 3),
+                    int(center_y - 8 * zoom),
+                    int(view_width / 3),
+                    max(1, int(16 * zoom)),
                 )
-        if self.drag_start and self.drag_current:
-            x1, y1 = self.drag_start
-            x2, y2 = self.drag_current
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffffff"), 2, Qt.DashLine))
-            painter.drawRect(
-                int(min(x1, x2)),
-                int(min(y1, y2)),
-                int(abs(x2 - x1)),
-                int(abs(y2 - y1)),
+                painter.drawLine(
+                    int(center_x),
+                    int(center_y - 16 * zoom),
+                    int(center_x),
+                    int(center_y + 16 * zoom),
+                )
+                painter.setPen(QPen(QColor("#626665"), 1))
+                for offset in (-24, -12, 12, 24):
+                    painter.drawLine(
+                        int(center_x + offset * zoom),
+                        int(center_y - 12 * zoom),
+                        int(center_x + offset * zoom),
+                        int(center_y + 12 * zoom),
+                    )
+            template = (
+                self.state.get("templates", [])[self.selected]
+                if 0 <= self.selected < len(self.state.get("templates", []))
+                else {}
             )
+            boxes = {
+                "noise_box": template.get("noise_box", [0.15, 0.15, 0.70, 0.62]),
+                "care_area": template.get("care_area", [0.30, 0.34, 0.40, 0.24]),
+                "poi_box": template.get("poi_box", [0.47, 0.45, 0.06, 0.08]),
+            }
+            if self.state.get("show_noise"):
+                painter.setBrush(QColor(110, 105, 35, 70))
+                painter.setPen(QPen(QColor("#b7aa35"), 1))
+                self._draw_normalized_box(painter, boxes["noise_box"])
+            if self.state.get("show_ca"):
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ffe000"), 3))
+                self._draw_normalized_box(painter, boxes["care_area"])
+            if self.state.get("show_poi"):
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ff3030"), 2))
+                self._draw_normalized_box(painter, boxes["poi_box"])
+            if self.state.get("magnifier"):
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ffffff"), 2))
+                size = min(self.width(), self.height()) // 3
+                painter.drawRect(self.width() // 2 - size // 2, self.height() // 2 - size // 2, size, size)
+            if self.state.get("magnifier_grid"):
+                painter.setPen(QPen(QColor("#ffffff"), 1))
+                size = min(self.width(), self.height()) // 3
+                left = self.width() // 2 - size // 2
+                top = self.height() // 2 - size // 2
+                for index in range(1, 4):
+                    painter.drawLine(left + index * size // 4, top, left + index * size // 4, top + size)
+                    painter.drawLine(left, top + index * size // 4, left + size, top + index * size // 4)
+            if image_type == "SEM" and 0 <= self.selected < len(self.state.get("templates", [])):
+                template = self.state["templates"][self.selected]
+                sem = template.get("sem") or {}
+                matches = sem.get("matches") or []
+                for index, match in enumerate(matches):
+                    x, y, width, height = match.get("area", [0, 0, 0, 0])
+                    color = "#00ff66" if index == int(sem.get("selected_match", -1)) else "#ffcc00"
+                    painter.setPen(QPen(QColor(color), 2))
+                    painter.drawRect(*self._region_view_rect([x, y, width, height]))
+                if self.state.get("show_sem_bounding_box"):
+                    bounding = QColor("#ff3030")
+                    bounding.setAlpha(max(20, int(255 * int(self.state.get("sem_opacity", 60)) / 100)))
+                    painter.setPen(QPen(bounding, 2))
+                    painter.drawRect(
+                        int(left + 55 * zoom),
+                        int(top + 55 * zoom),
+                        max(1, int(view_width - 110 * zoom)),
+                        max(1, int(view_height - 110 * zoom)),
+                    )
+            if self.drag_start and self.drag_current:
+                x1, y1 = self.drag_start
+                x2, y2 = self.drag_current
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ffffff"), 2, Qt.DashLine))
+                painter.drawRect(
+                    int(min(x1, x2)),
+                    int(min(y1, y2)),
+                    int(abs(x2 - x1)),
+                    int(abs(y2 - y1)),
+                )
+        finally:
+            painter.end()
 
     def _draw_normalized_box(self, painter, region):
         painter.drawRect(*self._region_view_rect(region))

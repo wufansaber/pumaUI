@@ -137,6 +137,12 @@ class ManualAuxiliaryDialogTests(unittest.TestCase):
 
     def test_print_and_abort_run_options_are_operable_and_persisted(self):
         print_dialog = self.show_dialog(PrintOnRunDialog())
+        self.assertEqual(print_dialog.wafer_map.text(), "Print wafer map after each test")
+        self.assertEqual(print_dialog.run_log.text(), "Print log file after the whole run")
+        self.assertFalse(print_dialog.wafer_map.isChecked())
+        self.assertFalse(print_dialog.run_log.isChecked())
+        self.assertGreater(print_dialog.ok.geometry().x(), print_dialog.wafer_map.geometry().x())
+        self.assertGreater(print_dialog.cancel.geometry().y(), print_dialog.ok.geometry().y())
         click(print_dialog.wafer_map)
         click(print_dialog.run_log)
         click(visible_button(print_dialog, "OK"))
@@ -146,9 +152,28 @@ class ManualAuxiliaryDialogTests(unittest.TestCase):
         )
 
         abort_dialog = self.show_dialog(AbortRunDialog())
+        self.assertEqual(
+            [radio.text() for radio in abort_dialog.radios],
+            [
+                "Abort entire run",
+                "Abort this Wafer/Repeat and continue with next Wafer/Repeat",
+                "Abort this Inspection and continue with next Inspection",
+            ],
+        )
+        self.assertTrue(abort_dialog.radios[0].isChecked())
+        self.assertTrue(abort_dialog.hi_res.isChecked())
+        self.assertFalse(abort_dialog.complete_tests.isChecked())
+        self.assertFalse(abort_dialog.hrdc.isChecked())
         click(abort_dialog.radios[2])
-        click(visible_button(abort_dialog, "OK"))
-        self.assertEqual(abort_dialog.selection, "Abort Current Inspection and Continue")
+        click(visible_button(abort_dialog, "Cancel"))
+        self.assertEqual(abort_dialog.selection, "")
+
+        confirmed = self.show_dialog(AbortRunDialog())
+        click(confirmed.radios[2])
+        click(confirmed.hi_res)
+        click(visible_button(confirmed, "OK"))
+        self.assertEqual(confirmed.selection, "Abort this Inspection and continue with next Inspection")
+        self.assertFalse(confirmed.abort_hi_res)
 
     def test_wafer_menu_and_layer_setting_invalid_valid_cancel_paths(self):
         menu = self.show_dialog(WaferMenuDialog())

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from puma_ui.qt_compat import QApplication, QMessageBox, Qt
+from puma_ui.qt_compat import QApplication, QDialog, QLabel, QMessageBox, Qt, QWidget
 from puma_ui.modules.lot_plan import (
     LotPlanAdvancedOptionsDialog,
     LotPlanDialog,
@@ -24,8 +24,13 @@ from puma_ui.modules.run_control import (
     RunLogDialog,
     RunOneWaferDialog,
     RunStatusDialog,
+    backup_more_lot_results_enabled,
     default_run_setup,
+    manual_alignment_enabled,
+    wafer_presence_from_runtime,
 )
+from puma_ui.modules.run_control.dialogs import AlignmentFailedDialog, RunLotResultsDialog
+from puma_ui.modules.run_control.setup_view import RunCommandPage
 from puma_ui.modules.results_review import ReviewWorkspace
 from puma_ui.modules.system_status import CommunicationStatusDialog, normalized_communication_status
 
@@ -261,6 +266,39 @@ class LotPlanTests(unittest.TestCase):
         dialog._finish()
         self.assertEqual(dialog.selected_result["lot_id"], "SAMPLE-01")
 
+    def test_run_one_wafer_lot_plan_uses_the_setup_run_layout(self):
+        recipe = {
+            "inspection": "Setup Run",
+            "tests": [{
+                "name": "Test 1",
+                "mode": "Array",
+                "orientation": "Down (180 deg.)",
+            }],
+        }
+        dialog = RunOneWaferDialog(recipe)
+        self.assertEqual(dialog.windowTitle(), "Run One Wafer Lot Plan")
+        self.assertEqual(dialog.test_checks["Test 1"].text(), "Test 1 (Down)")
+        self.assertTrue(dialog.test_checks["Test 1"].isChecked())
+        self.assertEqual(dialog.repeat_test.text(), "Repeat Runs")
+        self.assertFalse(dialog.repeat_count.isEnabled())
+        dialog.show()
+        self.assertFalse(dialog.repeat_wafer_note.isVisible())
+        dialog.repeat_test.setChecked(True)
+        self.assertTrue(dialog.repeat_wafer_note.isVisible())
+        self.assertIn("appended to the Wafer ID", dialog.repeat_wafer_note.text())
+        dialog.repeat_test.setChecked(False)
+        self.assertFalse(dialog.sensitivity_tuner_data.isEnabled())
+        self.assertFalse(dialog.osts_data.isEnabled())
+        self.assertTrue(dialog.instant_review.isChecked())
+        dialog._set_tests_checked(False)
+        self.assertFalse(dialog.test_checks["Test 1"].isChecked())
+        dialog._set_tests_checked(True)
+        self.assertTrue(dialog.test_checks["Test 1"].isChecked())
+        dialog.collect_sensitivity.setChecked(True)
+        self.assertTrue(dialog.sensitivity_tuner_data.isEnabled())
+        self.assertTrue(dialog.sensitivity_tuner_data.isChecked())
+        dialog.close()
+
     def test_run_one_wafer_disables_image_transfer_until_recipe_is_ready(self):
         recipe = {
             "inspection": "Transfer Check",
@@ -316,6 +354,384 @@ class LotPlanTests(unittest.TestCase):
             dialog._start()
         warning.assert_called_once()
 
+    def test_queue_keeps_running_after_a_job_error(self):
+        class QueueStore:
+            def __init__(self, jobs):
+                self.jobs = jobs
+
+            def list_jobs(self):
+                return self.jobs
+
+            def save_job(self, job):
+                return job
+
+        jobs = [
+            {"id": "1", "inspection": "A", "material_id": "MAT-A", "status": "Waiting for Start", "setup": {}},
+            {"id": "2", "inspection": "B", "material_id": "MAT-B", "status": "Ready to Run", "setup": {}},
+        ]
+        visited = []
+
+        def run(job):
+            visited.append(job["id"])
+            if job["id"] == "1":
+                raise RuntimeError("alignment failed")
+            return [{"status": "Complete", "run_log": []}]
+
+        dialog = InspectionJobQueueDialog(QueueStore(jobs), [], run_callback=run)
+        dialog.table.selectRow(0)
+        dialog._start()
+        self.assertEqual(visited, ["1", "2"])
+        self.assertEqual(jobs[0]["status"], "Failed")
+        self.assertEqual(jobs[1]["status"], "Complete")
+        self.assertTrue(any("next job" in item["message"] for item in jobs[0]["run_log"]))
+
+    def test_job_queue_ports_material_association_and_chuck_wafer(self):
+        class QueueStore:
+            def __init__(self, jobs):
+                self.jobs = jobs
+
+            def list_jobs(self):
+                return self.jobs
+
+            def save_job(self, job):
+                return job
+
+        headers = [
+            dialog.table.horizontalHeaderItem(index).text()
+            for index in range(5)
+            for dialog in [InspectionJobQueueDialog(QueueStore([]), [])]
+        ]
+        self.assertEqual(headers, ["Status", "Inspection", "Device ID", "Step ID", "Lot ID"])
+
+        idle = InspectionJobQueueDialog(
+            QueueStore([]),
+            [],
+            ports=[
+                {"name": "Port 1", "material_id": "", "loaded": True},
+                {"name": "Port 2", "material_id": "", "loaded": False},
+            ],
+        )
+        self.assertGreaterEqual(idle.table.rowCount(), 6)
+        self.assertIn("NotInUse", idle.port_panels[0].inspection_state.text())
+        self.assertIn("CarrierPresentAndUnclamped", idle.port_panels[0].port_state.text())
+        self.assertIn("#f6e27a", idle.port_panels[0].styleSheet())
+        self.assertIn("ReadyToLoad", idle.port_panels[1].port_state.text())
+        blocked = InspectionJobQueueDialog(QueueStore([]), [])
+        with patch("puma_ui.modules.run_control.dialogs.QMessageBox.warning") as warning:
+            blocked._add()
+        warning.assert_called_once()
+
+        allowed = InspectionJobQueueDialog(QueueStore([]), [], material_id_system=True)
+        with patch("puma_ui.modules.run_control.dialogs.JobSetupDialog") as wizard:
+            wizard.return_value.exec.return_value = QDialog.Rejected
+            wizard.return_value.result_job = None
+            allowed._add()
+        wizard.assert_called_once()
+
+        running_jobs = [{
+            "id": "run",
+            "inspection": "New2",
+            "device": "9.4.102",
+            "step": "RLT",
+            "cassette": "Port 1",
+            "status": "Running",
+            "material_id": "POD-1",
+            "setup": {"lot_id": "lot1"},
+        }]
+        running = InspectionJobQueueDialog(QueueStore(running_jobs), [])
+        self.assertEqual(running.table.item(0, 0).text(), "Running")
+        self.assertEqual(running.table.item(0, 1).text(), "New2")
+        self.assertEqual(running.table.item(0, 4).text(), "lot1")
+        self.assertEqual(running.table.item(0, 0).background().color().name(), "#000000")
+        self.assertFalse(running.start_button.isEnabled())
+        self.assertFalse(running.purge_button.isEnabled())
+        self.assertIn("Inspecting", running.port_panels[0].inspection_state.text())
+        self.assertIn("New2", running.port_panels[0].inspection.text())
+        self.assertIn("NotInUse", running.port_panels[1].inspection_state.text())
+
+        matched = [{
+            "id": "m1",
+            "inspection": "New2",
+            "material_id": "POD-9",
+            "status": "Waiting for Material",
+            "material_associated": False,
+            "cassette": "",
+            "setup": {"lot_id": "lot1"},
+        }]
+        visited = []
+
+        def run_matched(job):
+            visited.append(job["id"])
+            self.assertTrue(job["material_associated"])
+            self.assertEqual(job["cassette"], "Port 1")
+            return [{"status": "Complete", "run_log": []}]
+
+        InspectionJobQueueDialog(
+            QueueStore(matched),
+            [],
+            run_callback=run_matched,
+            material_id_system=True,
+            ports=[
+                {"name": "Port 1", "material_id": "POD-9", "loaded": True},
+                {"name": "Port 2", "material_id": "", "loaded": False},
+            ],
+        )
+        self.assertEqual(visited, ["m1"])
+        self.assertEqual(matched[0]["status"], "Complete")
+
+        chuck_jobs = [{
+            "id": "c1",
+            "inspection": "New2",
+            "material_id": "POD-1",
+            "status": "Waiting for Start",
+            "setup": {},
+        }]
+
+        def run_chuck(job):
+            self.assertTrue(job["chuck_wafer_only"])
+            self.assertFalse(job["unload_when_complete"])
+            return [{"status": "Complete", "run_log": []}]
+
+        chuck = InspectionJobQueueDialog(
+            QueueStore(chuck_jobs),
+            [],
+            run_callback=run_chuck,
+            wafer_on_chuck=True,
+        )
+        chuck.table.selectRow(0)
+        chuck._start()
+        self.assertEqual(chuck_jobs[0]["status"], "Complete")
+
+        locked = [{
+            "id": "lock",
+            "inspection": "New2",
+            "material_id": "POD-1",
+            "status": "Ready to Run",
+            "material_associated": True,
+            "remote": False,
+            "setup": {},
+        }]
+        locked_dialog = InspectionJobQueueDialog(QueueStore(locked), [])
+        locked_dialog.table.selectRow(0)
+        with patch("puma_ui.modules.run_control.dialogs.QMessageBox.information") as info, patch(
+            "puma_ui.modules.run_control.dialogs.JobSetupDialog"
+        ) as wizard:
+            wizard.return_value.exec.return_value = QDialog.Rejected
+            locked_dialog._edit()
+        info.assert_called_once()
+        self.assertTrue(wizard.call_args.kwargs.get("view_only") or wizard.call_args.args[-1] is True)
+
+        column = RunCommandPage(lambda: None, lambda: None, lambda: None)
+        self.assertEqual(column.queue_button.text().replace("\n", " "), "Inspection Queue")
+        self.assertEqual(column.log_button.text().replace("\n", " "), "View Run Log")
+        self.assertEqual(column.snapshot_button.text().replace("\n", " "), "Snapshot Review")
+        self.assertFalse(column.snapshot_button.isEnabled())
+        self.assertEqual(column.menu_panel.width(), 148)
+        self.assertIsNotNone(column.canvas)
+        self.assertIsNotNone(column.info_panel)
+        self.assertEqual(column.info_panel.maximumWidth(), 196)
+
+    def test_job_setup_wizard_pages_match_the_manual(self):
+        JobSetupDialog._inspection_cache_ids = []
+        recipes = [
+            {
+                "id": "primary", "inspection": "New2", "device": "9.4.102", "step": "RLT", "status": "Valid",
+                "tests": [{"name": "T1", "mode": "Random"}, {"name": "T2", "mode": "Random"}],
+            },
+            {
+                "id": "secondary", "inspection": "Other", "device": "9.4.102", "step": "RLT", "status": "Valid",
+                "tests": [{"name": "T1", "mode": "Random"}],
+            },
+        ]
+        dialog = JobSetupDialog(recipes)
+        self.assertEqual(dialog.windowTitle(), "Job Setup Wizard - Select Inspection.")
+        self.assertGreaterEqual(dialog.inspection_table.rowCount(), 10)
+        self.assertEqual(
+            [dialog.inspection_table.horizontalHeaderItem(index).text() for index in range(3)],
+            ["Inspection", "Device ID", "Step ID"],
+        )
+        self.assertEqual(dialog.inspection_table.item(0, 0).text(), "New2")
+        self.assertEqual(dialog.inspection_name.text(), r"9.4.102\RLT\New2")
+        self.assertFalse(dialog.add_button.isEnabled())
+        plan_headers = [
+            dialog.plan_table.horizontalHeaderItem(index).text()
+            for index in range(dialog.plan_table.columnCount())
+        ]
+        self.assertEqual(plan_headers[:5], ["Slot", "", "Wafer Id", "Run Order", "Inspection"])
+        self.assertEqual(plan_headers[5:7], ["1", "2"])
+        dialog.plan_visible_tests[1][0].setChecked(False)
+        self.assertFalse(dialog.plan_test_checks[(1, "primary", "T1")].isChecked())
+        self.assertTrue(dialog.plan_visible_tests[1][1].isEnabled())
+        dialog.inspection_name.setText("Other")
+        self.assertTrue(dialog.add_button.isEnabled())
+        dialog._add_inspection()
+        self.assertIn("secondary", JobSetupDialog._inspection_cache_ids)
+        again = JobSetupDialog(recipes)
+        listed = {
+            again.inspection_list.item(row).data(Qt.UserRole)
+            for row in range(again.inspection_list.count())
+            if again.inspection_list.item(row).checkState() == Qt.Checked
+        }
+        self.assertIn("secondary", listed)
+        again._reset_inspections()
+        self.assertEqual(JobSetupDialog._inspection_cache_ids, [])
+
+        dialog._next()
+        self.assertEqual(dialog.windowTitle(), "Job Setup Wizard - Cassette Data Specification.")
+        self.assertEqual(dialog.cassette_mode.currentText(), "Use Material ID")
+        self.assertFalse(dialog.use_map.isChecked())
+        self.assertNotEqual(dialog.use_map.parent(), dialog.map_table.horizontalHeader())
+        dialog.use_map.setChecked(True)
+        self.assertEqual(dialog.map_table.cellWidget(0, 0), dialog.use_map)
+        dialog._map_cell_clicked(1, 1)
+        self.assertTrue(dialog.map_checks[25].isChecked())
+
+        skipped = JobSetupDialog(recipes, check_cassette_map=False, material_id_system=False)
+        self.assertTrue(skipped.skip_cassette)
+        skipped._next()
+        self.assertEqual(skipped.tabs.currentIndex(), 2)
+        self.assertIn("Lot Plan", skipped.windowTitle())
+
+        loaded = JobSetupDialog(recipes, wafer_loaded=True, loaded_slot=4, present_slots=[4, 12])
+        self.assertTrue(loaded.skip_cassette)
+        self.assertTrue(loaded.plan_checks[4].isChecked())
+        self.assertFalse(loaded.plan_checks[1].isEnabled())
+        self.assertFalse(loaded.plan_checks[1].isChecked())
+        loaded_icon = loaded.plan_table.cellWidget(21, 1).pixmap()
+        mapped_icon = loaded.plan_table.cellWidget(13, 1).pixmap()
+        empty_icon = loaded.plan_table.cellWidget(0, 1).pixmap()
+        self.assertIsNotNone(loaded_icon)
+        self.assertFalse(loaded_icon.isNull())
+        self.assertIsNotNone(mapped_icon)
+        self.assertFalse(mapped_icon.isNull())
+        self.assertTrue(empty_icon is None or empty_icon.isNull())
+        present, source, on_chuck = wafer_presence_from_runtime({
+            "selected_port": 1,
+            "wafer_loaded": True,
+            "wafer_source_slot": 7,
+            "slot_states": {1: {7: "Aligned", 3: "Present", 2: "Absent"}},
+        })
+        self.assertEqual(present, [3, 7])
+        self.assertEqual(source, 7)
+        self.assertTrue(on_chuck)
+
+        ordered = JobSetupDialog(recipes, job_run_order="TOP_DOWN")
+        ordered.plan_checks[1].setChecked(False)
+        ordered.plan_checks[5].setChecked(True)
+        ordered.plan_checks[9].setChecked(True)
+        self.assertEqual(ordered.plan_run_orders[9].text(), "1")
+        self.assertEqual(ordered.plan_run_orders[5].text(), "2")
+        ordered.slot_order_edit.setText("9,11,5")
+        ordered._apply_slot_order_text()
+        self.assertEqual(ordered.slot_order.currentText(), "Random")
+        self.assertEqual(ordered.plan_run_orders[9].text(), "1")
+        self.assertEqual(ordered.plan_run_orders[11].text(), "2")
+        self.assertEqual(ordered.plan_run_orders[5].text(), "3")
+
+        self.assertTrue(JobSetupDialog(recipes).read_wafer_id.isHidden())
+        shown = JobSetupDialog(recipes, wafer_id_system=True, wafer_id_read_enable=True)
+        self.assertFalse(shown.read_wafer_id.isHidden())
+        self.assertEqual(shown.read_wafer_id.text(), "Read Wafer ID")
+
+    def test_pause_and_cancel_wait_until_alignment_finishes(self):
+        recipe = {
+            "id": "abort-recipe",
+            "inspection": "Abort",
+            "tests": [{"name": "Test 1", "mode": "Random"}],
+        }
+        setup = default_run_setup(recipe)
+        dialog = RunStatusDialog(recipe, setup, auto_start=False)
+        dialog.progress_value = 4
+        dialog._toggle_pause()
+        self.assertTrue(dialog.pending_pause)
+        self.assertEqual(dialog.pause_button.text(), "Pause Pending")
+        self.assertIn("alignment will complete first", dialog.message.text())
+        dialog._advance()
+        dialog._advance()
+        dialog._advance()
+        self.assertFalse(dialog.pending_pause)
+        self.assertTrue(dialog.paused)
+        self.assertEqual(dialog.pause_button.text(), "Continue")
+        dialog._toggle_pause()
+        self.assertFalse(dialog.paused)
+        self.assertEqual(dialog.pause_button.text(), "Pause")
+
+        held = RunStatusDialog(recipe, setup, auto_start=False)
+        held.progress_value = 8
+        held.pending_abort = "Abort entire run"
+        held._advance()
+        held._advance()
+        self.assertTrue(held.finished)
+        self.assertEqual(held.results[-1]["status"], "Aborted")
+        self.assertIn("aborted", held.message.text().lower())
+        dialog.finished = True
+        dialog.close()
+        held.close()
+
+    def test_lot_summary_marks_the_failed_wafer(self):
+        from puma_ui.modules.run_control.setup_view import SetupRunLotSummary
+
+        summary = SetupRunLotSummary()
+        summary.apply_context(
+            {"inspection": "FailLot", "run_setup": {"lot_id": "FAIL-1", "wafer_id": "W03"}},
+            {"wafer_source_slot": 3},
+            {
+                "passed": 0,
+                "failed": 1,
+                "inspected": 1,
+                "total": 1,
+                "slot_defects": 4,
+                "wafer_status": "Fail",
+                "failure_reason": "Automatic wafer alignment failed. Correct the problem and run the inspection again.",
+            },
+        )
+        self.assertIn("0 / 1 / 0", summary.tally_value.text())
+        self.assertIn("#d31212", summary.status_mark.styleSheet())
+        self.assertIn("run the inspection again", summary.failure_note.text())
+        failed_row = next(
+            row for row in range(summary.slot_table.rowCount())
+            if summary.slot_table.item(row, 0).text() == "3"
+        )
+        self.assertEqual(summary.slot_table.item(failed_row, 1).text(), "W03")
+        self.assertEqual(summary.slot_table.item(failed_row, 1).foreground().color().name(), "#9d1c1c")
+        summary.close()
+
+    def test_print_on_run_notices_do_not_block_later_print_jobs(self):
+        recipe = {
+            "id": "print-recipe",
+            "inspection": "Print",
+            "tests": [
+                {"name": "Test 1", "mode": "Random"},
+                {"name": "Test 2", "mode": "Random"},
+            ],
+        }
+        setup = default_run_setup(recipe)
+        setup.update({"lot_id": "PRINT-1", "wafer_id": "W01"})
+        dialog = RunStatusDialog(
+            recipe,
+            setup,
+            auto_start=False,
+            print_settings={
+                "wafer_map_after_each_test": True,
+                "run_log_after_run": True,
+            },
+        )
+        dialog.show()
+        while dialog.progress_value < 100 and not dialog.finished:
+            dialog._advance()
+        self.assertTrue(dialog.finished)
+        wafer_jobs = [job for job in dialog.print_jobs if job["kind"] == "wafer_map"]
+        log_jobs = [job for job in dialog.print_jobs if job["kind"] == "run_log"]
+        self.assertEqual([job["title"] for job in wafer_jobs], ["Wafer map after Test 1", "Wafer map after Test 2"])
+        self.assertEqual(len(log_jobs), 1)
+        self.assertGreaterEqual(len(dialog.print_notices), 3)
+        self.assertTrue(all(not notice.isModal() for notice in dialog.print_notices))
+        self.assertTrue(dialog.print_notices[0].isVisible())
+        self.assertIn("Test 2", dialog.print_notices[1].text())
+        for notice in dialog.print_notices:
+            notice.close()
+        dialog.close()
+
     def test_snapshot_updates_live_data_and_holds_the_next_repeat(self):
         recipe = {
             "id": "snapshot-recipe",
@@ -345,7 +761,10 @@ class LotPlanTests(unittest.TestCase):
             auto_start=False,
         )
         dialog.progress_value = 20
-        dialog._snapshot()
+        with patch("puma_ui.modules.run_control.dialogs.QMessageBox.information") as notice:
+            dialog._snapshot()
+        notice.assert_called_once()
+        self.assertIn("cannot proceed to the next lot", dialog.message.text())
         self.assertTrue(observed["mode"])
         self.assertGreater(observed["second"], observed["first"])
         self.assertTrue(observed["held"])
@@ -380,6 +799,199 @@ class LotPlanTests(unittest.TestCase):
         self.assertEqual(workspace.result["defect_count"], 2)
         self.assertFalse(workspace.update_snapshot.isEnabled())
 
+    def test_snapshot_review_splits_complete_data_from_machine_free(self):
+        from puma_ui.modules.results_review.dialogs import DefectFilterDialog
+
+        recipe = {
+            "id": "snapshot-gates",
+            "inspection": "Snapshot",
+            "tests": [{"name": "Test 1", "mode": "Random"}],
+        }
+        dialog = RunStatusDialog(recipe, default_run_setup(recipe), auto_start=False)
+        dialog.progress_value = 20
+        early = dialog._snapshot_result()
+        self.assertFalse(early["snapshot_complete"])
+        self.assertFalse(early["machine_free"])
+        dialog.progress_value = 90
+        swathed = dialog._snapshot_result()
+        self.assertFalse(swathed["snapshot_complete"])
+        self.assertTrue(swathed["machine_free"])
+        dialog.finished = True
+        dialog.results = [swathed]
+        finished = dialog._snapshot_result()
+        self.assertTrue(finished["snapshot_complete"])
+        self.assertTrue(finished["machine_free"])
+
+        partial = {
+            "id": "snapshot",
+            "status": "Running",
+            "inspection": "Snapshot",
+            "wafer_id": "W01",
+            "lot_wafer_ids": ["W01", "W02"],
+            "snapshot_complete": False,
+            "machine_free": False,
+            "defects": [{
+                "id": 1,
+                "die_x": 0,
+                "die_y": 0,
+                "cluster_id": 7,
+                "class_code": 3,
+                "test": "Test 1",
+            }],
+            "defect_count": 1,
+        }
+        workspace = ReviewWorkspace(partial, snapshot_mode=True)
+        workspace.show()
+        self.assertFalse(workspace.send_lot.isEnabled())
+        self.assertFalse(workspace.send_images.isEnabled())
+        self.assertFalse(workspace.run_classifiers.isEnabled())
+        self.assertFalse(workspace.sample_marked_action.isEnabled())
+        self.assertFalse(workspace.optics_toolbar_host.isEnabled())
+        self.assertFalse(workspace.load_snapshot_wafer.isEnabled())
+        self.assertTrue(workspace.snapshot_wafer_choice.isEnabled())
+        self.assertEqual(workspace.snapshot_wafer_choice.count(), 2)
+        self.assertFalse(workspace.view_camera_action.isEnabled())
+        self.assertFalse(workspace.snapshot_stage_box.isEnabled())
+        self.assertFalse(workspace.image_widgets[0].isEnabled())
+        self.assertNotIn("cluster_id", workspace.grid_columns)
+        self.assertNotIn("class_code", workspace.grid_columns)
+        self.assertNotIn("sample", workspace.grid_columns)
+        self.assertFalse(workspace.detail_cluster.isVisible())
+        charts = [
+            workspace.chart_dimension.itemText(index)
+            for index in range(workspace.chart_dimension.count())
+        ]
+        self.assertNotIn("Class Code", charts)
+        self.assertNotIn("Cluster ID", charts)
+        workspace.summary_mode.setCurrentText("Test Summary")
+        self.assertIn("not available until post-processing", workspace.summary.text())
+
+        partial["machine_free"] = True
+        workspace.result = partial
+        workspace._refresh_snapshot_controls()
+        self.assertTrue(workspace.optics_toolbar_host.isEnabled())
+        self.assertTrue(workspace.load_snapshot_wafer.isEnabled())
+        self.assertTrue(workspace.view_camera_action.isEnabled())
+        self.assertTrue(workspace.snapshot_stage_box.isEnabled())
+        self.assertTrue(workspace.image_widgets[0].isEnabled())
+        self.assertFalse(workspace.send_lot.isEnabled())
+        self.assertFalse(workspace.run_classifiers.isEnabled())
+        self.assertNotIn("cluster_id", workspace.grid_columns)
+
+        partial["snapshot_complete"] = True
+        workspace.result = partial
+        workspace._refresh_snapshot_controls()
+        self.assertTrue(workspace.send_lot.isEnabled())
+        self.assertTrue(workspace.run_classifiers.isEnabled())
+        self.assertTrue(workspace.sample_marked_action.isEnabled())
+        self.assertIn("cluster_id", workspace.grid_columns)
+        self.assertIn("class_code", workspace.grid_columns)
+        restored = [
+            workspace.chart_dimension.itemText(index)
+            for index in range(workspace.chart_dimension.count())
+        ]
+        self.assertIn("Class Code", restored)
+        self.assertTrue(workspace.detail_cluster.isVisible())
+        self.assertIn("Clusters:", workspace.summary.text())
+        self.assertIn("Die Inspected:", workspace.summary.text())
+
+        blocked = DefectFilterDialog(partial, post_processing=False)
+        self.assertFalse(blocked.cluster_mode.isEnabled())
+        self.assertFalse(blocked.repeater_mode.isEnabled())
+        class_index = next(
+            index for index in range(blocked.tabs.count())
+            if blocked.tabs.tabText(index) == "Class Code"
+        )
+        self.assertFalse(blocked.tabs.isTabEnabled(class_index))
+        workspace.close()
+
+    def test_manual_alignment_prompt_uses_config_and_does_not_save_the_recipe(self):
+        self.assertFalse(manual_alignment_enabled({}))
+        self.assertFalse(manual_alignment_enabled({"DO_MANUAL_ALIGNMENT": "0"}))
+        self.assertTrue(manual_alignment_enabled({"config_xml": {"DO_MANUAL_ALIGNMENT": "1"}}))
+
+        prompt = AlignmentFailedDialog(seconds=60)
+        self.assertEqual(prompt.windowTitle(), "Alignment Failed")
+        prompt_text = " ".join(label.text() for label in prompt.findChildren(QLabel))
+        self.assertIn("Would you like to perform Manual Alignment?", prompt_text)
+        self.assertIn("No will unload the wafer", prompt_text)
+        self.assertIn("60 seconds", prompt.countdown.text())
+        prompt._stop()
+        prompt._tick()
+        self.assertEqual(prompt.choice, "")
+        prompt._yes()
+        self.assertEqual(prompt.choice, "yes")
+
+        expired = AlignmentFailedDialog(kind="registration", seconds=1)
+        expired._tick()
+        self.assertEqual(expired.choice, "timeout")
+        self.assertEqual(expired.windowTitle(), "Registration Failed")
+
+        recipe = {
+            "id": "manual-align",
+            "inspection": "Manual",
+            "tests": [{"name": "Test 1", "mode": "Random"}],
+            "alignment": {"sites_defined": True, "mode": "DF", "site_coordinates": [[0, 0], [1, 1]]},
+            "_inspection_config": {"DO_MANUAL_ALIGNMENT": "1"},
+        }
+        stored = recipe["alignment"]
+        setup = default_run_setup(recipe)
+        setup.update({"lot_id": "ALIGN-1", "simulate_failure": "alignment", "repeat_test": True, "repeat_count": 2})
+
+        class Host(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.optics_enabled = False
+                self.recipe_store = type("Store", (), {
+                    "get_preferences": staticmethod(lambda: {"communication": {"control_mode": "Remote"}}),
+                })()
+
+            def enable_optics_for_manual_alignment(self):
+                self.optics_enabled = True
+
+        host = Host()
+        dialog = RunStatusDialog(recipe, setup, auto_start=False, parent=host)
+        declined = AlignmentFailedDialog(seconds=60)
+        declined.choice = "no"
+        declined.exec = lambda: QDialog.Accepted
+        with patch("puma_ui.modules.run_control.dialogs.AlignmentFailedDialog", return_value=declined):
+            recovered = dialog._recover_startup_failure()
+        self.assertFalse(recovered)
+        self.assertFalse(dialog.finished)
+        self.assertEqual(dialog.current_repeat, 2)
+        self.assertIn("unloaded", dialog.message.text().lower())
+        self.assertEqual(recipe["alignment"], stored)
+
+        dialog.current_repeat = 1
+        dialog.finished = False
+        dialog.failure_checked = False
+        accepted = AlignmentFailedDialog(seconds=60)
+        accepted.choice = "yes"
+        accepted.exec = lambda: QDialog.Accepted
+
+        class FakeMenu:
+            def __init__(self, *_args, **_kwargs):
+                self.alignment_result = {"aligned": True, "site_coordinates": [[9, 9]]}
+
+            def exec(self):
+                return QDialog.Accepted
+
+        with patch("puma_ui.modules.run_control.dialogs.AlignmentFailedDialog", return_value=accepted), patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentMenuDialog",
+            FakeMenu,
+        ):
+            recovered = dialog._recover_startup_failure()
+        self.assertTrue(recovered)
+        self.assertTrue(host.optics_enabled)
+        self.assertFalse(dialog.setup["manual_recovery"]["saved_to_recipe"])
+        self.assertEqual(recipe["alignment"], stored)
+        self.assertIn("inspection continues", dialog.message.text())
+        dialog.finished = True
+        dialog.close()
+        prompt.close()
+        expired.close()
+        host.close()
+
     def test_run_failure_skips_manual_prompt_when_manual_recovery_is_disabled(self):
         recipe = {
             "id": "failure-recipe",
@@ -396,6 +1008,78 @@ class LotPlanTests(unittest.TestCase):
         self.assertFalse(recovered)
         self.assertEqual(dialog.results[-1]["status"], "Failed")
         self.assertIn("DO_MANUAL_ALIGNMENT = 0", dialog.results[-1]["failure_reason"])
+
+    def test_run_one_wafer_lot_and_wafer_ids_start_empty(self):
+        recipe = {"inspection": "Setup", "tests": [{"name": "Test 1", "mode": "Random"}]}
+        dialog = RunOneWaferDialog(
+            recipe,
+            {"lot_id": "OLD-LOT", "wafer_id": "W9"},
+            [{"id": "r1", "lot_id": "Lot_ST_MC", "wafer_id": "@03", "status": "Complete"}],
+        )
+        self.assertEqual(dialog.lot_id.text(), "")
+        self.assertEqual(dialog.wafer_id.text(), "")
+        dialog.close()
+
+    def test_browse_uses_the_selected_lot_result_file(self):
+        recipe = {"inspection": "Setup", "tests": [{"name": "Test 1", "mode": "Random"}]}
+        results = [{
+            "id": "r1",
+            "lot_id": "Lot_ST_MC",
+            "wafer_id": "@03",
+            "status": "Complete",
+            "slot": 3,
+            "repeat": 1,
+            "defect_count": 18527,
+            "created": "Yesterday, 12:30:35 PM",
+            "device": "DEV",
+            "step": "ETCH",
+        }]
+        dialog = RunOneWaferDialog(recipe, results=results)
+        browser = RunLotResultsDialog(results)
+        self.assertEqual(browser.windowTitle(), "Select Lot Results")
+        self.assertEqual(browser.lot_table.rowCount(), 1)
+        self.assertEqual(browser.wafer_table.item(0, 2).text(), "@03")
+        browser._accept_use_wafer()
+        self.assertEqual(browser.selected_lot_id, "Lot_ST_MC")
+        self.assertEqual(browser.selected_wafer_id, "@03")
+        dialog._browsed_lot_id = browser.selected_lot_id
+        dialog.lot_id.setText(browser.selected_lot_id)
+        dialog.wafer_id.setText(browser.selected_wafer_id)
+        with patch("puma_ui.modules.run_control.dialogs.QMessageBox.question") as question:
+            dialog._finish()
+        question.assert_not_called()
+        self.assertEqual(dialog.result_setup["lot_id"], "Lot_ST_MC")
+        self.assertEqual(dialog.result_setup["wafer_id"], "@03")
+        self.assertEqual(dialog.result_setup["overwrite_result_ids"], ["r1"])
+        dialog.close()
+        browser.close()
+
+    def test_backup_more_lot_results_overrides_the_recipe_checkbox(self):
+        self.assertFalse(backup_more_lot_results_enabled({}))
+        self.assertFalse(backup_more_lot_results_enabled(
+            {"config_xml": {"BACKUP_MORE_LOT_RESULTS": "0"}}
+        ))
+        self.assertTrue(backup_more_lot_results_enabled(
+            {"config_xml": {"BACKUP_MORE_LOT_RESULTS": "1"}}
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.xml"
+            path.write_text(
+                '<BACKUP_MORE_LOT_RESULTS dt:dt="string">1</BACKUP_MORE_LOT_RESULTS>',
+                encoding="utf-8",
+            )
+            self.assertTrue(backup_more_lot_results_enabled(
+                {"config_xml": {"BACKUP_MORE_LOT_RESULTS": "0"}},
+                path,
+            ))
+            path.write_text(
+                '<BACKUP_MORE_LOT_RESULTS dt:dt="string">0</BACKUP_MORE_LOT_RESULTS>',
+                encoding="utf-8",
+            )
+            self.assertFalse(backup_more_lot_results_enabled(
+                {"config_xml": {"BACKUP_MORE_LOT_RESULTS": "1"}},
+                path,
+            ))
 
     def test_communication_status_requires_secs_for_remote_control(self):
         dialog = CommunicationStatusDialog({"secs_enabled": False})

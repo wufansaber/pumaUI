@@ -755,8 +755,9 @@ class Walkthrough:
     def setup_run(self) -> None:
         self.check("Setup Run prerequisite is satisfied", self.window.setup_run_button.isEnabled(), self.window.current_recipe.get("state", ""))
         self.click(self.window.setup_run_button)
-        page = self.window.workspace_stack.currentWidget()
-        self.check("Setup Run uses the main workspace", isinstance(page, RunOneWaferDialog), type(page).__name__)
+        self.click(self.window.setup_run_run_button)
+        page = self.window.run_one_wafer_dialog
+        self.check("Run One Wafer opens the lot plan dialog", isinstance(page, RunOneWaferDialog), type(page).__name__)
         self.replace_text(page.lot_id, "QA-OPERATOR-001")
         self.replace_text(page.wafer_id, "W25")
         if page.instant_review.isChecked():
@@ -797,7 +798,7 @@ class Walkthrough:
         results = self.store.list_results()
         self.check("Repeated inspection results are saved", len(results) == 2, f"results={len(results)}")
         self.check("Run completes successfully", all(item.get("status") == "Complete" for item in results), str([item.get("status") for item in results]))
-        self.check("Run returns to Recipe Overview", self.window._active_route_key == "setup", self.window._active_route_key)
+        self.check("Run stays on the Setup Run layout", self.window._active_route_key == "setup_run", self.window._active_route_key)
         self.capture(self.window, "21-recipe-overview-after-run.png")
 
     def save_inspection(self) -> None:

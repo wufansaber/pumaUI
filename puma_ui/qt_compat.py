@@ -14,7 +14,7 @@ try:
         QUrl,
         Qt,
     )
-    from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
+    from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
     from PySide6.QtPrintSupport import QPrintDialog, QPrinter
     from PySide6.QtWidgets import (
         QAbstractButton,
@@ -83,7 +83,7 @@ except ImportError as pyside_error:
             QUrl,
             Qt,
         )
-        from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
+        from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
         from PyQt5.QtPrintSupport import QPrintDialog, QPrinter
         from PyQt5.QtWidgets import (
             QAbstractButton,

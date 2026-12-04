@@ -596,11 +596,14 @@ class BackupArchiveRestoreDialog(QDialog):
 
 
 class SecsOperationsDialog(QDialog):
-    def __init__(self, admin_state=None, recipes=None, parent=None):
+    def __init__(self, admin_state=None, recipes=None, parent=None, program_direction=None):
         super().__init__(parent); self.state=normalized_system_admin_state(admin_state); self.recipes=list(recipes or []); self.result_state=None; self.setWindowTitle("SECS Operations"); self.resize(720,500); root=QVBoxLayout(self); self.tabs=QTabWidget(); root.addWidget(self.tabs,1)
         e10=QWidget(); e10_layout=QGridLayout(e10); self.e10=QComboBox(); self.e10.addItems(["Productive","Standby","Engineering","Scheduled Downtime","Unscheduled Downtime"]); self.e10.setCurrentText(self.state["e10_state"]); e10_layout.addWidget(QLabel("Current E10 State"),0,0); e10_layout.addWidget(self.e10,0,1); self.tabs.addTab(e10,"E10 State")
         host=QWidget(); host_layout=QVBoxLayout(host); self.message=QLineEdit(); self.message.setMaxLength(160); self.message.setPlaceholderText("Alphanumeric host message, maximum 160 characters"); host_layout.addWidget(self.message); self.tabs.addTab(host,"Send Message to Host")
         programs=QWidget(); program_layout=QGridLayout(programs); self.program=QComboBox(); self.program.addItems([item.get("inspection","") for item in self.recipes]); self.direction=QComboBox(); self.direction.addItems(["Upload to Host","Download from Host"]); program_layout.addWidget(QLabel("Process Program"),0,0); program_layout.addWidget(self.program,0,1); program_layout.addWidget(QLabel("Direction"),1,0); program_layout.addWidget(self.direction,1,1); self.tabs.addTab(programs,"Process Program Transfer")
+        if program_direction in ("Upload to Host", "Download from Host"):
+            self.direction.setCurrentText(program_direction)
+            self.direction.setEnabled(False)
         footer=QHBoxLayout(); sync=QPushButton("Synchronize Clock"); sync.clicked.connect(lambda:self._event("Clock synchronized with simulated host")); send=QPushButton("Apply / Send"); send.clicked.connect(self._finish); footer.addWidget(sync); footer.addStretch(1); footer.addWidget(send); cancel=QPushButton("Cancel"); cancel.clicked.connect(self.reject); footer.addWidget(cancel); root.addLayout(footer)
     def _event(self,text): self.state.setdefault("host_messages",[]).append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"message":text})
     def _finish(self):

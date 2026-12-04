@@ -1208,25 +1208,28 @@ class WaferMapSiteCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#858583"))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#858583"))
 
-        geometry = self.layout_geometry()
-        wafer_x, wafer_y, side, _ = geometry["wafer"]
-        cx, cy = geometry["center"]
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#555555"), 1))
-        painter.drawEllipse(wafer_x, wafer_y, side, side)
+            geometry = self.layout_geometry()
+            wafer_x, wafer_y, side, _ = geometry["wafer"]
+            cx, cy = geometry["center"]
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#555555"), 1))
+            painter.drawEllipse(wafer_x, wafer_y, side, side)
 
-        painter.save()
-        painter.setClipRegion(QRegion(wafer_x, wafer_y, side, side, QRegion.Ellipse))
-        self._draw_grid(painter, geometry)
-        painter.restore()
+            painter.save()
+            painter.setClipRegion(QRegion(wafer_x, wafer_y, side, side, QRegion.Ellipse))
+            self._draw_grid(painter, geometry)
+            painter.restore()
 
-        paint_wafer_notch(painter, wafer_x, wafer_y, side, 180, "#858583")
+            paint_wafer_notch(painter, wafer_x, wafer_y, side, 180, "#858583")
 
-        self._draw_selection_sites(painter, geometry)
-        self._draw_crosshair(painter, geometry)
+            self._draw_selection_sites(painter, geometry)
+            self._draw_crosshair(painter, geometry)
+        finally:
+            painter.end()
 
     def _draw_grid(self, painter: QPainter, geometry):
         wafer_x, wafer_y, side, _ = geometry["wafer"]
@@ -1405,34 +1408,37 @@ class ScribeLinesCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#f4f4f0"))
-        rect = self.rect().adjusted(36, 28, -36, -28)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
-        painter.fillRect(x, y, side, side, QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#555555"), 1))
-        painter.drawRect(x, y, side, side)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#f4f4f0"))
+            rect = self.rect().adjusted(36, 28, -36, -28)
+            side = min(rect.width(), rect.height())
+            x = rect.center().x() - side // 2
+            y = rect.center().y() - side // 2
+            painter.fillRect(x, y, side, side, QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#555555"), 1))
+            painter.drawRect(x, y, side, side)
 
-        street = int(side * 0.25)
-        center_x = x + side // 2
-        center_y = y + side // 2
-        self._draw_die(painter, x, y, center_x - x - street // 2, center_y - y - street // 2)
-        self._draw_die(painter, center_x + street // 2, y, x + side - center_x - street // 2, center_y - y - street // 2)
-        self._draw_die(painter, x, center_y + street // 2, center_x - x - street // 2, y + side - center_y - street // 2)
-        self._draw_die(
-            painter,
-            center_x + street // 2,
-            center_y + street // 2,
-            x + side - center_x - street // 2,
-            y + side - center_y - street // 2,
-        )
+            street = int(side * 0.25)
+            center_x = x + side // 2
+            center_y = y + side // 2
+            self._draw_die(painter, x, y, center_x - x - street // 2, center_y - y - street // 2)
+            self._draw_die(painter, center_x + street // 2, y, x + side - center_x - street // 2, center_y - y - street // 2)
+            self._draw_die(painter, x, center_y + street // 2, center_x - x - street // 2, y + side - center_y - street // 2)
+            self._draw_die(
+                painter,
+                center_x + street // 2,
+                center_y + street // 2,
+                x + side - center_x - street // 2,
+                y + side - center_y - street // 2,
+            )
 
-        first_site = (center_x + street // 2 - 8, center_y + street // 2 + 4)
-        second_site = (center_x - street // 2 + 8, center_y - street // 2 - 4)
-        self._draw_crosshair(painter, first_site, "1st scribe site", self.mark_count >= 1, label_side=1)
-        self._draw_crosshair(painter, second_site, "2nd scribe site", self.mark_count >= 2, label_side=-1)
+            first_site = (center_x + street // 2 - 8, center_y + street // 2 + 4)
+            second_site = (center_x - street // 2 + 8, center_y - street // 2 - 4)
+            self._draw_crosshair(painter, first_site, "1st scribe site", self.mark_count >= 1, label_side=1)
+            self._draw_crosshair(painter, second_site, "2nd scribe site", self.mark_count >= 2, label_side=-1)
+        finally:
+            painter.end()
 
     @staticmethod
     def _draw_die(painter: QPainter, x: int, y: int, width: int, height: int):
@@ -1953,24 +1959,27 @@ class EditMapCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#858583"))
-        rect = self.rect().adjusted(38, 24, -38, -36)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#555555"), 1))
-        painter.drawEllipse(x, y, side, side)
-        if self.show_edge_boundary:
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#777777"), 1, Qt.DotLine))
-            _grid_x, _grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-            inset = int(self.edge_margin_cells * min(cell_w, cell_h))
-            painter.drawEllipse(x + inset, y + inset, side - inset * 2, side - inset * 2)
-        self._draw_die_grid(painter, x, y, side)
-        self._draw_drag_rect(painter)
-        self._draw_move_stage(painter, 18, self.height() - 170)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#858583"))
+            rect = self.rect().adjusted(38, 24, -38, -36)
+            side = min(rect.width(), rect.height())
+            x = rect.center().x() - side // 2
+            y = rect.center().y() - side // 2
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#555555"), 1))
+            painter.drawEllipse(x, y, side, side)
+            if self.show_edge_boundary:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#777777"), 1, Qt.DotLine))
+                _grid_x, _grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
+                inset = int(self.edge_margin_cells * min(cell_w, cell_h))
+                painter.drawEllipse(x + inset, y + inset, side - inset * 2, side - inset * 2)
+            self._draw_die_grid(painter, x, y, side)
+            self._draw_drag_rect(painter)
+            self._draw_move_stage(painter, 18, self.height() - 170)
+        finally:
+            painter.end()
 
     def _wafer_geometry(self):
         rect = self.rect().adjusted(38, 24, -38, -36)
@@ -2534,19 +2543,22 @@ class AdjustDieCornerCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#858583"))
-        x, y, side = self._wafer_geometry()
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#555555"), 1))
-        painter.drawEllipse(x, y, side, side)
-        self._draw_die_grid(painter, x, y, side)
-        self._draw_die_marker(painter, x, y, side, self.origin_die, QColor("#f2d0d0"))
-        if self.dialog.marked:
-            self._draw_die_marker(painter, x, y, side, self.marked_die, QColor("#31c96b"))
-        self._draw_crosshair(painter, x, y, side, self.stage_die)
-        self._draw_move_stage(painter, 18, self.height() - 170)
-        paint_wafer_notch(painter, x, y, side, 180, "#858583")
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#858583"))
+            x, y, side = self._wafer_geometry()
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#555555"), 1))
+            painter.drawEllipse(x, y, side, side)
+            self._draw_die_grid(painter, x, y, side)
+            self._draw_die_marker(painter, x, y, side, self.origin_die, QColor("#f2d0d0"))
+            if self.dialog.marked:
+                self._draw_die_marker(painter, x, y, side, self.marked_die, QColor("#31c96b"))
+            self._draw_crosshair(painter, x, y, side, self.stage_die)
+            self._draw_move_stage(painter, 18, self.height() - 170)
+            paint_wafer_notch(painter, x, y, side, 180, "#858583")
+        finally:
+            painter.end()
 
     @staticmethod
     def _event_position(event):
@@ -2900,28 +2912,31 @@ class ReticleSizeCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#e9e5d3"))
-        frame = self.rect().adjusted(10, 10, -10, -10)
-        side = min(frame.width(), frame.height())
-        x = frame.center().x() - side // 2
-        y = frame.center().y() - side // 2
-        painter.fillRect(x, y, side, side, QColor("#858583"))
-        painter.setPen(QPen(QColor("#4f4f4f"), 1))
-        painter.drawRect(x, y, side, side)
-        wafer_side = int(side * 0.92)
-        wafer_x = x + (side - wafer_side) // 2
-        wafer_y = y + (side - wafer_side) // 2
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#5e5e5e"), 1))
-        painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
-        self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
-        if self.reticle_enabled:
-            self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
-        self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.origin_die, QColor("#f2d0d0"))
-        self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.reference_die, QColor("#d9b0b0"))
-        self._draw_crosshair(painter, wafer_x, wafer_y, wafer_side, self.stage_die)
-        paint_wafer_notch(painter, wafer_x, wafer_y, wafer_side, 180, "#858583")
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#e9e5d3"))
+            frame = self.rect().adjusted(10, 10, -10, -10)
+            side = min(frame.width(), frame.height())
+            x = frame.center().x() - side // 2
+            y = frame.center().y() - side // 2
+            painter.fillRect(x, y, side, side, QColor("#858583"))
+            painter.setPen(QPen(QColor("#4f4f4f"), 1))
+            painter.drawRect(x, y, side, side)
+            wafer_side = int(side * 0.92)
+            wafer_x = x + (side - wafer_side) // 2
+            wafer_y = y + (side - wafer_side) // 2
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#5e5e5e"), 1))
+            painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
+            self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
+            if self.reticle_enabled:
+                self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
+            self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.origin_die, QColor("#f2d0d0"))
+            self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.reference_die, QColor("#d9b0b0"))
+            self._draw_crosshair(painter, wafer_x, wafer_y, wafer_side, self.stage_die)
+            paint_wafer_notch(painter, wafer_x, wafer_y, wafer_side, 180, "#858583")
+        finally:
+            painter.end()
 
     @staticmethod
     def _event_position(event):
@@ -3106,35 +3121,38 @@ class WaferMapCanvas(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#e9e5d3"))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#e9e5d3"))
 
-        frame = self.rect().adjusted(8, 8, -8, -8)
-        side = min(frame.width(), frame.height())
-        x = frame.center().x() - side // 2
-        y = frame.center().y() - side // 2
-        painter.fillRect(x, y, side, side, QColor("#858583"))
-        painter.setPen(QPen(QColor("#4f4f4f"), 1))
-        painter.drawRect(x, y, side, side)
+            frame = self.rect().adjusted(8, 8, -8, -8)
+            side = min(frame.width(), frame.height())
+            x = frame.center().x() - side // 2
+            y = frame.center().y() - side // 2
+            painter.fillRect(x, y, side, side, QColor("#858583"))
+            painter.setPen(QPen(QColor("#4f4f4f"), 1))
+            painter.drawRect(x, y, side, side)
 
-        wafer_side = int(side * 0.93)
-        wafer_x = x + (side - wafer_side) // 2
-        wafer_y = y + (side - wafer_side) // 2 + 4
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#5e5e5e"), 1))
-        painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
-        self._draw_simulated_wafer_scan(painter, wafer_x, wafer_y, wafer_side)
+            wafer_side = int(side * 0.93)
+            wafer_x = x + (side - wafer_side) // 2
+            wafer_y = y + (side - wafer_side) // 2 + 4
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#5e5e5e"), 1))
+            painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
+            self._draw_simulated_wafer_scan(painter, wafer_x, wafer_y, wafer_side)
 
-        paint_wafer_notch(painter, wafer_x, wafer_y, wafer_side, 0, "#858583")
-        if self.grid_defined:
-            self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
-            if self.scribe_lines_defined:
-                self._draw_scribe_lines(painter, wafer_x, wafer_y, wafer_side)
-            if self.reticle_enabled:
-                self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
-            self._draw_origin_and_reticle(painter, wafer_x, wafer_y, wafer_side)
-            if self.adjust_die_corner_mode:
-                self._draw_adjusted_die_corner(painter, wafer_x, wafer_y, wafer_side)
+            paint_wafer_notch(painter, wafer_x, wafer_y, wafer_side, 0, "#858583")
+            if self.grid_defined:
+                self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
+                if self.scribe_lines_defined:
+                    self._draw_scribe_lines(painter, wafer_x, wafer_y, wafer_side)
+                if self.reticle_enabled:
+                    self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
+                self._draw_origin_and_reticle(painter, wafer_x, wafer_y, wafer_side)
+                if self.adjust_die_corner_mode:
+                    self._draw_adjusted_die_corner(painter, wafer_x, wafer_y, wafer_side)
+        finally:
+            painter.end()
 
     def _draw_simulated_wafer_scan(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
         center_x = wafer_x + wafer_side // 2

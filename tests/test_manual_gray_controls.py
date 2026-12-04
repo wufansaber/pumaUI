@@ -107,19 +107,19 @@ class ManualGrayControlTests(unittest.TestCase):
             self.assertTrue(window.image_display_window.isVisible())
             window.image_display_window.close()
 
-            self.assertTrue(window.snapshot_review_action.isEnabled())
+            self.assertFalse(window.snapshot_review_action.isEnabled())
             window.active_run_dialog = type("ActiveRun", (), {"finished": False})()
             window._refresh_snapshot_review_action()
             self.assertTrue(window.snapshot_review_action.isEnabled())
             store.update_preferences({"communication": {"control_mode": "Remote"}})
             window._refresh_snapshot_review_action()
-            self.assertTrue(window.snapshot_review_action.isEnabled())
+            self.assertFalse(window.snapshot_review_action.isEnabled())
             store.update_preferences({"communication": {"control_mode": "Local"}})
             window._refresh_snapshot_review_action()
             self.assertTrue(window.snapshot_review_action.isEnabled())
             window.active_run_dialog = None
             window._refresh_snapshot_review_action()
-            self.assertTrue(window.snapshot_review_action.isEnabled())
+            self.assertFalse(window.snapshot_review_action.isEnabled())
             window.close()
 
     def test_defect_data_detach_unlocks_and_relocks(self):

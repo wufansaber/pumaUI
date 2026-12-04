@@ -2597,151 +2597,154 @@ class CareAreaCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        macro_visible = (
-            self.show_image and self.image_acquired and self.macro_image_visible
-        )
-        painter.fillRect(self.rect(), QColor("#71848b"))
-        view_left, view_top, view_width, view_height = self._view_geometry()
-        if self.show_image:
-            image_opacity = max(
-                0,
-                min(100, int(self.state.get("die_image_opacity", 65))),
+        try:
+            macro_visible = (
+                self.show_image and self.image_acquired and self.macro_image_visible
             )
-            painter.save()
-            painter.setOpacity(image_opacity / 100.0)
-            painter.drawPixmap(
+            painter.fillRect(self.rect(), QColor("#71848b"))
+            view_left, view_top, view_width, view_height = self._view_geometry()
+            if self.show_image:
+                image_opacity = max(
+                    0,
+                    min(100, int(self.state.get("die_image_opacity", 65))),
+                )
+                painter.save()
+                painter.setOpacity(image_opacity / 100.0)
+                painter.drawPixmap(
+                    int(view_left),
+                    int(view_top),
+                    int(view_width),
+                    int(view_height),
+                    self.macro_image if macro_visible else self.die_image,
+                )
+                painter.restore()
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#d8dedc"), 1))
+            painter.drawRect(
                 int(view_left),
                 int(view_top),
                 int(view_width),
                 int(view_height),
-                self.macro_image if macro_visible else self.die_image,
             )
-            painter.restore()
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#d8dedc"), 1))
-        painter.drawRect(
-            int(view_left),
-            int(view_top),
-            int(view_width),
-            int(view_height),
-        )
-        grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
-        grid_color.setAlpha(100 if self.show_image else 255)
-        painter.setPen(QPen(grid_color, 1))
-        spacing = max(12, int(28 * self.zoom))
-        first_x = int(view_left) % spacing
-        first_y = int(view_top) % spacing
-        for x in range(first_x, self.width(), spacing):
-            painter.drawLine(x, 0, x, self.height())
-        for y in range(first_y, self.height(), spacing):
-            painter.drawLine(0, y, self.width(), y)
-        for index, group in enumerate(self.state["groups"]):
-            if not group.get("show", True):
-                continue
-            color = QColor(GROUP_COLORS[index % len(GROUP_COLORS)])
-            opacity = max(0, min(100, int(self.state.get("care_area_opacity", 65))))
-            color.setAlpha(int(255 * opacity / 100) if index == self.active_group else int(160 * opacity / 100))
-            painter.setBrush(color)
-            painter.setPen(
-                QPen(
-                    QColor(GROUP_COLORS[index % len(GROUP_COLORS)]),
-                    3 if index == self.active_group else 1,
+            grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
+            grid_color.setAlpha(100 if self.show_image else 255)
+            painter.setPen(QPen(grid_color, 1))
+            spacing = max(12, int(28 * self.zoom))
+            first_x = int(view_left) % spacing
+            first_y = int(view_top) % spacing
+            for x in range(first_x, self.width(), spacing):
+                painter.drawLine(x, 0, x, self.height())
+            for y in range(first_y, self.height(), spacing):
+                painter.drawLine(0, y, self.width(), y)
+            for index, group in enumerate(self.state["groups"]):
+                if not group.get("show", True):
+                    continue
+                color = QColor(GROUP_COLORS[index % len(GROUP_COLORS)])
+                opacity = max(0, min(100, int(self.state.get("care_area_opacity", 65))))
+                color.setAlpha(int(255 * opacity / 100) if index == self.active_group else int(160 * opacity / 100))
+                painter.setBrush(color)
+                painter.setPen(
+                    QPen(
+                        QColor(GROUP_COLORS[index % len(GROUP_COLORS)]),
+                        3 if index == self.active_group else 1,
+                    )
                 )
-            )
-            for area in group.get("areas", []):
-                x, y, width, height = area[:4]
+                for area in group.get("areas", []):
+                    x, y, width, height = area[:4]
+                    left, top = self._to_view(x, y)
+                    right, bottom = self._to_view(x + width, y + height)
+                    painter.drawRect(
+                        int(left),
+                        int(top),
+                        int(right - left),
+                        int(bottom - top),
+                    )
+            for area in self.derived_preview:
+                x, y, width, height = [float(value) for value in area[:4]]
                 left, top = self._to_view(x, y)
                 right, bottom = self._to_view(x + width, y + height)
+                rect_left = int(left)
+                rect_top = int(top)
+                rect_width = max(1, int(right - left))
+                rect_height = max(1, int(bottom - top))
+                painter.save()
+                painter.setClipRect(rect_left, rect_top, rect_width, rect_height)
+                preview_fill = QColor("#20b9ca")
+                preview_fill.setAlpha(65)
+                painter.setBrush(preview_fill)
+                painter.setPen(QPen(QColor("#17d9ef"), 3))
+                painter.drawRect(rect_left, rect_top, rect_width, rect_height)
+                painter.setPen(QPen(QColor("#d8ffff"), 1))
+                for offset in range(-rect_height, rect_width, 9):
+                    painter.drawLine(
+                        rect_left + offset,
+                        rect_top,
+                        rect_left + offset + rect_height,
+                        rect_top + rect_height,
+                    )
+                painter.restore()
+            if self.show_defects:
+                defect_color = QColor("#ef3e36")
+                defect_color.setAlpha(
+                    int(255 * max(0, min(100, int(self.state.get("defect_opacity", 100)))) / 100)
+                )
+                painter.setBrush(defect_color)
+                painter.setPen(QPen(QColor("#8f1714"), 1))
+                for defect in self.defects:
+                    try:
+                        x = float(defect.get("x", defect.get("x_rel", -1)))
+                        y = float(defect.get("y", defect.get("y_rel", -1)))
+                    except (TypeError, ValueError):
+                        continue
+                    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                        continue
+                    view_x, view_y = self._to_view(x, y)
+                    painter.drawEllipse(
+                        int(view_x) - 3,
+                        int(view_y) - 3,
+                        7,
+                        7,
+                    )
+            if self.stage_position is not None:
+                x, y = self._to_view(*self.stage_position)
+                x = int(x)
+                y = int(y)
+                painter.setPen(QPen(QColor("#20df5b"), 2))
+                painter.drawLine(x - 12, y, x + 12, y)
+                painter.drawLine(x, y - 12, x, y + 12)
+            if self.show_rulers:
+                painter.setPen(QPen(QColor("#e9ece8"), 1))
+                width_um, height_um = self.state.get("die_size_um", [5100.0, 16600.0])
+                for index in range(0, 11):
+                    x = int(view_left + index * view_width / 10)
+                    y = int(view_top + index * view_height / 10)
+                    painter.drawLine(x, max(0, int(view_top)), x, max(0, int(view_top)) + 8)
+                    painter.drawLine(max(0, int(view_left)), y, max(0, int(view_left)) + 8, y)
+                    if index in (0, 5, 10):
+                        painter.drawText(x + 2, max(12, int(view_top) + 18), f"{width_um * index / 10:.0f}")
+                        painter.drawText(max(2, int(view_left) + 10), y - 2, f"{height_um * index / 10:.0f}")
+            if self.last_measurement:
+                start, end = self.last_measurement
+                x1, y1 = self._to_view(*start)
+                x2, y2 = self._to_view(*end)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ffe044"), 2))
+                painter.drawLine(int(x1), int(y1), int(x2), int(y2))
+                painter.drawEllipse(int(x1) - 3, int(y1) - 3, 6, 6)
+                painter.drawEllipse(int(x2) - 3, int(y2) - 3, 6, 6)
+            if self.start and self.current:
+                x1, y1 = self.start
+                x2, y2 = self.current
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#ff3030"), 2, Qt.DashLine))
                 painter.drawRect(
-                    int(left),
-                    int(top),
-                    int(right - left),
-                    int(bottom - top),
+                    int(min(x1, x2)),
+                    int(min(y1, y2)),
+                    int(abs(x2 - x1)),
+                    int(abs(y2 - y1)),
                 )
-        for area in self.derived_preview:
-            x, y, width, height = [float(value) for value in area[:4]]
-            left, top = self._to_view(x, y)
-            right, bottom = self._to_view(x + width, y + height)
-            rect_left = int(left)
-            rect_top = int(top)
-            rect_width = max(1, int(right - left))
-            rect_height = max(1, int(bottom - top))
-            painter.save()
-            painter.setClipRect(rect_left, rect_top, rect_width, rect_height)
-            preview_fill = QColor("#20b9ca")
-            preview_fill.setAlpha(65)
-            painter.setBrush(preview_fill)
-            painter.setPen(QPen(QColor("#17d9ef"), 3))
-            painter.drawRect(rect_left, rect_top, rect_width, rect_height)
-            painter.setPen(QPen(QColor("#d8ffff"), 1))
-            for offset in range(-rect_height, rect_width, 9):
-                painter.drawLine(
-                    rect_left + offset,
-                    rect_top,
-                    rect_left + offset + rect_height,
-                    rect_top + rect_height,
-                )
-            painter.restore()
-        if self.show_defects:
-            defect_color = QColor("#ef3e36")
-            defect_color.setAlpha(
-                int(255 * max(0, min(100, int(self.state.get("defect_opacity", 100)))) / 100)
-            )
-            painter.setBrush(defect_color)
-            painter.setPen(QPen(QColor("#8f1714"), 1))
-            for defect in self.defects:
-                try:
-                    x = float(defect.get("x", defect.get("x_rel", -1)))
-                    y = float(defect.get("y", defect.get("y_rel", -1)))
-                except (TypeError, ValueError):
-                    continue
-                if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-                    continue
-                view_x, view_y = self._to_view(x, y)
-                painter.drawEllipse(
-                    int(view_x) - 3,
-                    int(view_y) - 3,
-                    7,
-                    7,
-                )
-        if self.stage_position is not None:
-            x, y = self._to_view(*self.stage_position)
-            x = int(x)
-            y = int(y)
-            painter.setPen(QPen(QColor("#20df5b"), 2))
-            painter.drawLine(x - 12, y, x + 12, y)
-            painter.drawLine(x, y - 12, x, y + 12)
-        if self.show_rulers:
-            painter.setPen(QPen(QColor("#e9ece8"), 1))
-            width_um, height_um = self.state.get("die_size_um", [5100.0, 16600.0])
-            for index in range(0, 11):
-                x = int(view_left + index * view_width / 10)
-                y = int(view_top + index * view_height / 10)
-                painter.drawLine(x, max(0, int(view_top)), x, max(0, int(view_top)) + 8)
-                painter.drawLine(max(0, int(view_left)), y, max(0, int(view_left)) + 8, y)
-                if index in (0, 5, 10):
-                    painter.drawText(x + 2, max(12, int(view_top) + 18), f"{width_um * index / 10:.0f}")
-                    painter.drawText(max(2, int(view_left) + 10), y - 2, f"{height_um * index / 10:.0f}")
-        if self.last_measurement:
-            start, end = self.last_measurement
-            x1, y1 = self._to_view(*start)
-            x2, y2 = self._to_view(*end)
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffe044"), 2))
-            painter.drawLine(int(x1), int(y1), int(x2), int(y2))
-            painter.drawEllipse(int(x1) - 3, int(y1) - 3, 6, 6)
-            painter.drawEllipse(int(x2) - 3, int(y2) - 3, 6, 6)
-        if self.start and self.current:
-            x1, y1 = self.start
-            x2, y2 = self.current
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ff3030"), 2, Qt.DashLine))
-            painter.drawRect(
-                int(min(x1, x2)),
-                int(min(y1, y2)),
-                int(abs(x2 - x1)),
-                int(abs(y2 - y1)),
-            )
+        finally:
+            painter.end()
 
 
 class ThresholdDialog(QDialog):
@@ -3994,49 +3997,52 @@ class CareAreaOffsetPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#777975"))
-        margin = 16
-        side = max(20, min(self.width(), self.height()) - margin * 2)
-        left = (self.width() - side) // 2
-        top = (self.height() - side) // 2
-        painter.fillRect(left, top, side, side, QColor("#f5f5f2"))
-        painter.setPen(QPen(QColor("#7b7972"), 1))
-        painter.drawRect(left, top, side, side)
-        dx = self.offset_um[0] / max(1.0, float(self.die_size_um[0]))
-        dy = self.offset_um[1] / max(1.0, float(self.die_size_um[1]))
-        selected_areas = [
-            area
-            for index in self.indexes
-            if 0 <= index < len(self.groups)
-            for area in self.groups[index].get("areas", [])
-        ]
-        for area in selected_areas:
-            x, y, width, height = [float(value) for value in area[:4]]
-            painter.setBrush(QColor(40, 156, 178, 90))
-            painter.setPen(QPen(QColor("#277e8e"), 1))
-            painter.drawRect(
-                int(left + x * side), int(top + y * side),
-                max(1, int(width * side)), max(1, int(height * side)),
-            )
-            painter.setBrush(QColor(227, 164, 20, 80))
-            painter.setPen(QPen(QColor("#d08a00"), 2 if self.marked else 1, Qt.DashLine))
-            painter.drawRect(
-                int(left + (x + dx) * side), int(top + (y + dy) * side),
-                max(1, int(width * side)), max(1, int(height * side)),
-            )
-        if selected_areas:
-            x, y, width, height = [float(value) for value in selected_areas[0][:4]]
-            corner = {
-                "Upper-left": (x, y),
-                "Upper-right": (x + width, y),
-                "Lower-left": (x, y + height),
-                "Lower-right": (x + width, y + height),
-            }[self.anchor_corner]
-            cx = int(left + (corner[0] + dx) * side)
-            cy = int(top + (corner[1] + dy) * side)
-            painter.setPen(QPen(QColor("#e3262e"), 2))
-            painter.drawLine(cx - 9, cy, cx + 9, cy)
-            painter.drawLine(cx, cy - 9, cx, cy + 9)
+        try:
+            painter.fillRect(self.rect(), QColor("#777975"))
+            margin = 16
+            side = max(20, min(self.width(), self.height()) - margin * 2)
+            left = (self.width() - side) // 2
+            top = (self.height() - side) // 2
+            painter.fillRect(left, top, side, side, QColor("#f5f5f2"))
+            painter.setPen(QPen(QColor("#7b7972"), 1))
+            painter.drawRect(left, top, side, side)
+            dx = self.offset_um[0] / max(1.0, float(self.die_size_um[0]))
+            dy = self.offset_um[1] / max(1.0, float(self.die_size_um[1]))
+            selected_areas = [
+                area
+                for index in self.indexes
+                if 0 <= index < len(self.groups)
+                for area in self.groups[index].get("areas", [])
+            ]
+            for area in selected_areas:
+                x, y, width, height = [float(value) for value in area[:4]]
+                painter.setBrush(QColor(40, 156, 178, 90))
+                painter.setPen(QPen(QColor("#277e8e"), 1))
+                painter.drawRect(
+                    int(left + x * side), int(top + y * side),
+                    max(1, int(width * side)), max(1, int(height * side)),
+                )
+                painter.setBrush(QColor(227, 164, 20, 80))
+                painter.setPen(QPen(QColor("#d08a00"), 2 if self.marked else 1, Qt.DashLine))
+                painter.drawRect(
+                    int(left + (x + dx) * side), int(top + (y + dy) * side),
+                    max(1, int(width * side)), max(1, int(height * side)),
+                )
+            if selected_areas:
+                x, y, width, height = [float(value) for value in selected_areas[0][:4]]
+                corner = {
+                    "Upper-left": (x, y),
+                    "Upper-right": (x + width, y),
+                    "Lower-left": (x, y + height),
+                    "Lower-right": (x + width, y + height),
+                }[self.anchor_corner]
+                cx = int(left + (corner[0] + dx) * side)
+                cy = int(top + (corner[1] + dy) * side)
+                painter.setPen(QPen(QColor("#e3262e"), 2))
+                painter.drawLine(cx - 9, cy, cx + 9, cy)
+                painter.drawLine(cx, cy - 9, cx, cy + 9)
+        finally:
+            painter.end()
 
 
 class ApplyOffsetDialog(QDialog):

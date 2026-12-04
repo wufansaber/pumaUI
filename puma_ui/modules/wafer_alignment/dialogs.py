@@ -23,6 +23,7 @@ from ...qt_compat import (
     QSpinBox,
     QSplitter,
     QTableWidget,
+    QTimer,
     QTableWidgetItem,
     Qt,
     QVBoxLayout,
@@ -112,6 +113,7 @@ class AlignmentMenuDialog(QDialog):
         self.is_derivative = bool(self.alignment_state.pop("_derivative", False))
         self.test_optics_defined = bool(self.alignment_state.pop("_test_optics_defined", False))
         self.manual_alignment_enabled = bool(self.alignment_state.pop("_manual_alignment_enabled", False))
+        self._start_manual_alignment = bool(self.alignment_state.pop("_start_manual_alignment", False))
         self.alignment_failed = bool(self.alignment_state.pop("_alignment_failed", False))
         self.registration_failed = bool(self.alignment_state.pop("_registration_failed", False))
         self.temporary_alignment_enabled = bool(
@@ -551,7 +553,8 @@ class AlignmentMenuDialog(QDialog):
         proceed = QMessageBox.question(
             self,
             "Manual Alignment Alert",
-            "Perform manual wafer alignment using the stored recipe sites?",
+            "The selected manual alignment sites will not be saved to the inspection file.\n\n"
+            "Continue with manual alignment?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -593,6 +596,12 @@ class AlignmentMenuDialog(QDialog):
         )
         self._set_alignment_status("Manual alignment complete")
         self._refresh_action_states()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._start_manual_alignment:
+            self._start_manual_alignment = False
+            QTimer.singleShot(0, self._open_manual_alignment)
 
     def _set_title_status(self, action: str):
         self._set_alignment_status(f"{action} selected")
@@ -2022,53 +2031,56 @@ class AlignmentSiteCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#858583"))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#858583"))
 
-        margin = 24
-        size = min(self.width() - 48, self.height() - 72)
-        left = margin
-        top = 16
-        if self.width() > size + 48:
-            left = (self.width() - size) // 2
-        wafer_rect = (left, top, size, size)
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#666666"), 1))
-        painter.drawEllipse(*wafer_rect)
+            margin = 24
+            size = min(self.width() - 48, self.height() - 72)
+            left = margin
+            top = 16
+            if self.width() > size + 48:
+                left = (self.width() - size) // 2
+            wafer_rect = (left, top, size, size)
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#666666"), 1))
+            painter.drawEllipse(*wafer_rect)
 
-        box_left = left + int(size * 0.20)
-        box_top = top + int(size * 0.30)
-        box_width = int(size * 0.60)
-        box_height = int(size * 0.34)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#6266ff"), 1))
-        painter.drawRect(box_left, box_top, box_width, box_height)
+            box_left = left + int(size * 0.20)
+            box_top = top + int(size * 0.30)
+            box_width = int(size * 0.60)
+            box_height = int(size * 0.34)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#6266ff"), 1))
+            painter.drawRect(box_left, box_top, box_width, box_height)
 
-        painter.setPen(QPen(QColor("#c9c9c9"), 1, Qt.DotLine))
-        for index in range(1, 12):
-            x_line = box_left + index * box_width // 12
-            y_line = box_top + index * box_height // 12
-            painter.drawLine(x_line, box_top, x_line, box_top + box_height)
-            painter.drawLine(box_left, y_line, box_left + box_width, y_line)
+            painter.setPen(QPen(QColor("#c9c9c9"), 1, Qt.DotLine))
+            for index in range(1, 12):
+                x_line = box_left + index * box_width // 12
+                y_line = box_top + index * box_height // 12
+                painter.drawLine(x_line, box_top, x_line, box_top + box_height)
+                painter.drawLine(box_left, y_line, box_left + box_width, y_line)
 
-        for index, (x_value, y_value) in enumerate(self.marked_sites, start=1):
-            x_screen, y_screen = self._screen_from_stage(x_value, y_value)
-            painter.setPen(QPen(QColor("#20b64a"), 2))
-            painter.drawLine(x_screen - 9, y_screen, x_screen + 9, y_screen)
-            painter.drawLine(x_screen, y_screen - 9, x_screen, y_screen + 9)
-            painter.drawText(x_screen + 7, y_screen - 7, str(index))
+            for index, (x_value, y_value) in enumerate(self.marked_sites, start=1):
+                x_screen, y_screen = self._screen_from_stage(x_value, y_value)
+                painter.setPen(QPen(QColor("#20b64a"), 2))
+                painter.drawLine(x_screen - 9, y_screen, x_screen + 9, y_screen)
+                painter.drawLine(x_screen, y_screen - 9, x_screen, y_screen + 9)
+                painter.drawText(x_screen + 7, y_screen - 7, str(index))
 
-        x_screen, y_screen = self._screen_from_stage(*self.stage_position)
-        painter.setPen(QPen(QColor("#ff2d2d"), 1))
-        painter.drawLine(x_screen - 12, y_screen, x_screen + 12, y_screen)
-        painter.drawLine(x_screen, y_screen - 12, x_screen, y_screen + 12)
-        painter.setPen(QPen(QColor("#111111"), 1))
-        if self.dialog.mode == "BF" and self.dialog.bf_dual_magnification:
-            imaging_label = "BF Standard Dual Magnification (Low/High)"
-        else:
-            imaging_label = f"{self.dialog.mode} Single Magnification"
-        painter.drawText(left, top + size + 22, imaging_label)
-        painter.drawText(left, top + size + 40, "Blue box marks valid alignment target area. Ctrl+click snaps to nearest point/corner.")
+            x_screen, y_screen = self._screen_from_stage(*self.stage_position)
+            painter.setPen(QPen(QColor("#ff2d2d"), 1))
+            painter.drawLine(x_screen - 12, y_screen, x_screen + 12, y_screen)
+            painter.drawLine(x_screen, y_screen - 12, x_screen, y_screen + 12)
+            painter.setPen(QPen(QColor("#111111"), 1))
+            if self.dialog.mode == "BF" and self.dialog.bf_dual_magnification:
+                imaging_label = "BF Standard Dual Magnification (Low/High)"
+            else:
+                imaging_label = f"{self.dialog.mode} Single Magnification"
+            painter.drawText(left, top + size + 22, imaging_label)
+            painter.drawText(left, top + size + 40, "Blue box marks valid alignment target area. Ctrl+click snaps to nearest point/corner.")
+        finally:
+            painter.end()
 
     def _screen_from_stage(self, x_value: float, y_value: float) -> tuple[int, int]:
         margin = 24
@@ -2324,27 +2336,30 @@ class LowMagDieCornerCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#e7e5d5"))
-        image_rect = self.rect().adjusted(0, 0, -4, -44)
-        image_rect.setWidth(min(180, image_rect.width()))
-        image_rect.setHeight(min(160, image_rect.height()))
-        painter.fillRect(image_rect, QColor("#061cff"))
+        try:
+            painter.fillRect(self.rect(), QColor("#e7e5d5"))
+            image_rect = self.rect().adjusted(0, 0, -4, -44)
+            image_rect.setWidth(min(180, image_rect.width()))
+            image_rect.setHeight(min(160, image_rect.height()))
+            painter.fillRect(image_rect, QColor("#061cff"))
 
-        painter.setPen(QPen(QColor("#6dff6d"), 1))
-        for x_offset in range(18, image_rect.width(), 28):
-            painter.drawLine(image_rect.left() + x_offset, image_rect.top(), image_rect.left() + x_offset, image_rect.bottom())
-        for y_offset in range(18, image_rect.height(), 28):
-            painter.drawLine(image_rect.left(), image_rect.top() + y_offset, image_rect.right(), image_rect.top() + y_offset)
+            painter.setPen(QPen(QColor("#6dff6d"), 1))
+            for x_offset in range(18, image_rect.width(), 28):
+                painter.drawLine(image_rect.left() + x_offset, image_rect.top(), image_rect.left() + x_offset, image_rect.bottom())
+            for y_offset in range(18, image_rect.height(), 28):
+                painter.drawLine(image_rect.left(), image_rect.top() + y_offset, image_rect.right(), image_rect.top() + y_offset)
 
-        x_value, y_value = self.crosshair_position
-        x_value = max(image_rect.left(), min(image_rect.right(), x_value))
-        y_value = max(image_rect.top(), min(image_rect.bottom(), y_value))
-        painter.setPen(QPen(QColor("#00e060"), 2))
-        painter.drawLine(int(x_value) - 55, int(y_value), int(x_value) + 55, int(y_value))
-        painter.drawLine(int(x_value), int(y_value) - 55, int(x_value), int(y_value) + 55)
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawText(image_rect.left() + 8, image_rect.bottom() + 20, "Old die origin image")
-        painter.drawText(image_rect.left() + 8, image_rect.bottom() + 36, "Click Mark Site after reselecting the origin.")
+            x_value, y_value = self.crosshair_position
+            x_value = max(image_rect.left(), min(image_rect.right(), x_value))
+            y_value = max(image_rect.top(), min(image_rect.bottom(), y_value))
+            painter.setPen(QPen(QColor("#00e060"), 2))
+            painter.drawLine(int(x_value) - 55, int(y_value), int(x_value) + 55, int(y_value))
+            painter.drawLine(int(x_value), int(y_value) - 55, int(x_value), int(y_value) + 55)
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.drawText(image_rect.left() + 8, image_rect.bottom() + 20, "Old die origin image")
+            painter.drawText(image_rect.left() + 8, image_rect.bottom() + 36, "Click Mark Site after reselecting the origin.")
+        finally:
+            painter.end()
 
     def _clamp_crosshair(self):
         image_rect = self.rect().adjusted(0, 0, -4, -44)
@@ -2939,47 +2954,50 @@ class DieCornerSelectionView(QWidget):
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#858583"))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#858583"))
 
-        rect = self.rect().adjusted(55, 18, -55, -54)
-        side = min(rect.width(), rect.height())
-        center_x = rect.center().x()
-        center_y = rect.center().y() + 8
-        wafer_rect = (
-            center_x - side // 2,
-            center_y - side // 2,
-            side,
-            side,
-        )
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#666666"), 1))
-        painter.drawEllipse(*wafer_rect)
+            rect = self.rect().adjusted(55, 18, -55, -54)
+            side = min(rect.width(), rect.height())
+            center_x = rect.center().x()
+            center_y = rect.center().y() + 8
+            wafer_rect = (
+                center_x - side // 2,
+                center_y - side // 2,
+                side,
+                side,
+            )
+            painter.setBrush(QColor("#ffffff"))
+            painter.setPen(QPen(QColor("#666666"), 1))
+            painter.drawEllipse(*wafer_rect)
 
-        die_rect = self._die_rect(center_x, center_y, side)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#6266ff"), 1))
-        painter.drawRect(*die_rect)
+            die_rect = self._die_rect(center_x, center_y, side)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#6266ff"), 1))
+            painter.drawRect(*die_rect)
 
-        painter.setPen(QPen(QColor("#ff3a3a"), 1))
-        painter.drawLine(center_x - 9, center_y, center_x + 9, center_y)
-        painter.drawLine(center_x, center_y - 9, center_x, center_y + 9)
-        painter.setPen(QPen(QColor("#20d04a"), 1))
-        painter.drawLine(center_x - 4, center_y + 8, center_x + 10, center_y + 8)
-        painter.drawLine(center_x + 3, center_y + 1, center_x + 3, center_y + 15)
+            painter.setPen(QPen(QColor("#ff3a3a"), 1))
+            painter.drawLine(center_x - 9, center_y, center_x + 9, center_y)
+            painter.drawLine(center_x, center_y - 9, center_x, center_y + 9)
+            painter.setPen(QPen(QColor("#20d04a"), 1))
+            painter.drawLine(center_x - 4, center_y + 8, center_x + 10, center_y + 8)
+            painter.drawLine(center_x + 3, center_y + 1, center_x + 3, center_y + 15)
 
-        if self.marked_corners >= 1:
-            x, y, _, h = die_rect
-            self._draw_corner_marker(painter, x, y + h, "#f05050")
-        if self.marked_corners >= 2:
-            x, y, w, h = die_rect
-            self._draw_street_marker(painter, x + int(w * 0.72), y + h, "#ff944d")
-        if self.marked_corners >= 3:
-            x, y, w, _ = die_rect
-            self._draw_corner_marker(painter, x + w, y, "#00b050")
+            if self.marked_corners >= 1:
+                x, y, _, h = die_rect
+                self._draw_corner_marker(painter, x, y + h, "#f05050")
+            if self.marked_corners >= 2:
+                x, y, w, h = die_rect
+                self._draw_street_marker(painter, x + int(w * 0.72), y + h, "#ff944d")
+            if self.marked_corners >= 3:
+                x, y, w, _ = die_rect
+                self._draw_corner_marker(painter, x + w, y, "#00b050")
 
-        if self.show_move_stage:
-            self._draw_move_stage(painter, 10, self.height() - 150)
+            if self.show_move_stage:
+                self._draw_move_stage(painter, 10, self.height() - 150)
+        finally:
+            painter.end()
 
     @staticmethod
     def _die_rect(center_x: int, center_y: int, wafer_side: int):

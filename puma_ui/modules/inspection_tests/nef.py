@@ -382,51 +382,54 @@ class ClassifierTreeCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#ffffff"))
-        positions, by_id = self._layout()
-        self.node_rects = {}
-        if not positions:
-            painter.setPen(QColor("#777777"))
-            painter.drawText(self.rect(), Qt.AlignCenter, "Select or add a classifier to view its tree.")
-            return
+        try:
+            painter.fillRect(self.rect(), QColor("#ffffff"))
+            positions, by_id = self._layout()
+            self.node_rects = {}
+            if not positions:
+                painter.setPen(QColor("#777777"))
+                painter.drawText(self.rect(), Qt.AlignCenter, "Select or add a classifier to view its tree.")
+                return
 
-        painter.setPen(QPen(QColor("#c9c6f5"), 3))
-        for node in self.nodes:
-            parent = by_id.get(node.get("parent_id"))
-            if parent is None:
-                continue
-            x, y = positions[node.get("id")]
-            parent_x, parent_y = positions[parent.get("id")]
-            painter.drawLine(parent_x, parent_y + 18, x, y - 18)
-            branch = node.get("branch", "")
-            if branch:
-                painter.setPen(QPen(QColor("#5f5d57"), 1))
-                painter.drawText((parent_x + x) // 2 - 32, (parent_y + y) // 2 - 10, 64, 20, Qt.AlignCenter, branch)
-                painter.setPen(QPen(QColor("#c9c6f5"), 3))
+            painter.setPen(QPen(QColor("#c9c6f5"), 3))
+            for node in self.nodes:
+                parent = by_id.get(node.get("parent_id"))
+                if parent is None:
+                    continue
+                x, y = positions[node.get("id")]
+                parent_x, parent_y = positions[parent.get("id")]
+                painter.drawLine(parent_x, parent_y + 18, x, y - 18)
+                branch = node.get("branch", "")
+                if branch:
+                    painter.setPen(QPen(QColor("#5f5d57"), 1))
+                    painter.drawText((parent_x + x) // 2 - 32, (parent_y + y) // 2 - 10, 64, 20, Qt.AlignCenter, branch)
+                    painter.setPen(QPen(QColor("#c9c6f5"), 3))
 
-        for node in self.nodes:
-            node_id = node.get("id")
-            x, y = positions[node_id]
-            width, height = 94, 34
-            rect = (x - width // 2, y - height // 2, width, height)
-            self.node_rects[node_id] = rect
-            selected = node_id == self.selected_node_id
-            outline = QColor("#2457a6" if selected else "#77736b")
-            if node.get("type") == "Output":
-                fill = QColor("#1d1d1d" if node.get("nuisance") else "#d9d7cf")
-                painter.setBrush(fill)
-                painter.setPen(QPen(outline, 2 if selected else 1))
-                painter.drawRoundedRect(*rect, 5, 5)
-                painter.setPen(QColor("#ffffff" if node.get("nuisance") else "#202020"))
-            else:
-                painter.setBrush(QColor("#d9e4f3"))
-                painter.setPen(QPen(outline, 2 if selected else 1))
-                painter.drawRoundedRect(*rect, 12, 12)
-                painter.setPen(QColor("#202020"))
-            painter.drawText(*rect, Qt.AlignCenter, str(node.get("name", "Node")))
-            if node.get("nuisance"):
-                painter.setPen(QColor("#d7191c"))
-                painter.drawText(rect[0], rect[1] + rect[3] + 3, rect[2], 18, Qt.AlignCenter, "Nuisance")
+            for node in self.nodes:
+                node_id = node.get("id")
+                x, y = positions[node_id]
+                width, height = 94, 34
+                rect = (x - width // 2, y - height // 2, width, height)
+                self.node_rects[node_id] = rect
+                selected = node_id == self.selected_node_id
+                outline = QColor("#2457a6" if selected else "#77736b")
+                if node.get("type") == "Output":
+                    fill = QColor("#1d1d1d" if node.get("nuisance") else "#d9d7cf")
+                    painter.setBrush(fill)
+                    painter.setPen(QPen(outline, 2 if selected else 1))
+                    painter.drawRoundedRect(*rect, 5, 5)
+                    painter.setPen(QColor("#ffffff" if node.get("nuisance") else "#202020"))
+                else:
+                    painter.setBrush(QColor("#d9e4f3"))
+                    painter.setPen(QPen(outline, 2 if selected else 1))
+                    painter.drawRoundedRect(*rect, 12, 12)
+                    painter.setPen(QColor("#202020"))
+                painter.drawText(*rect, Qt.AlignCenter, str(node.get("name", "Node")))
+                if node.get("nuisance"):
+                    painter.setPen(QColor("#d7191c"))
+                    painter.drawText(rect[0], rect[1] + rect[3] + 3, rect[2], 18, Qt.AlignCenter, "Nuisance")
+        finally:
+            painter.end()
 
 
 class NuisanceFilterSetupDialog(QDialog):
