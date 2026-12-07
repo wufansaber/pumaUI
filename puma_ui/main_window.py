@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import shutil
+import time
 from typing import List, Tuple
 
 from .config import MAIN_WINDOW_FRACTION
@@ -37,14 +38,20 @@ from .modules.run_control import (
     RunStatusDialog,
     backup_more_lot_results_enabled,
     config_tag,
+    default_slot_wafer_id,
+    format_elapsed,
+    generate_inspection_result,
     job_execution_plan,
-    wafer_presence_from_runtime,
+    lot_wafer_statistics,
+    run_reference_results,
 )
 from .modules.run_control.setup_view import (
     RunCommandPage,
     SetupRunLotSummary,
     SetupRunPage,
     SetupRunStatusWindow,
+    inspecting_status_message,
+    inspecting_swath,
 )
 from .modules.sizing import SizingRecipeDialog, SizingSetupTool
 from .modules.system_status import (
@@ -120,6 +127,7 @@ from .qt_compat import (
     QDialog,
     QDesktopServices,
     QEasingCurve,
+    QEventLoop,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -165,12 +173,6 @@ from .widgets import (
     WindowCaptionButtons,
     wafer_disk_with_notch,
 )
-
-
-def _label_defect_count(label) -> int:
-    text = label.text() if label is not None and hasattr(label, "text") else ""
-    digits = [part for part in text.replace(",", "").split() if part.isdigit()]
-    return int(digits[-1]) if digits else 0
 
 
 class DieCornerImage(QWidget):
@@ -537,6 +539,7 @@ class PumaMainWindow(QMainWindow):
         self._resize_for_screen(default_width=1600, default_height=900, minimum_width=1180, minimum_height=760)
         self.visible_recipe_parameters = dict(DEFAULT_VISIBLE_RECIPE_PARAMETERS)
         self.recipe_store = RecipeStore(default_recipes=OpenInspectionRecipeDialog.RECIPES)
+        self.recipe_store.purge_jobs()
         ensure_demo_recipe(self.recipe_store, persist=False)
         ensure_virtual_figure_recipe(self.recipe_store, persist=False)
         stored_overview_parameters = self.recipe_store.get_preferences().get(
@@ -799,7 +802,7 @@ class PumaMainWindow(QMainWindow):
         self.run_snapshot_review_action.setEnabled(False)
         self.run_snapshot_review_action.triggered.connect(self.open_latest_snapshot)
         run_menu.addAction(self.run_snapshot_review_action)
-        run_menu.addAction("View Run Log", lambda: self.open_system_log("run"))
+        run_menu.addAction("View Run Log", lambda: self.open_system_log("run", "Open Lot Result"))
         review_result = QAction("Review Wafer", self)
         review_result.triggered.connect(self.open_review_results)
         run_menu.addAction(review_result)
@@ -901,9 +904,11 @@ class PumaMainWindow(QMainWindow):
         recipe_history = QAction("Recipe History", self)
         recipe_history.triggered.connect(self.show_recipe_history)
         view_menu.addAction(recipe_history)
-        lot_summary = QAction("Lot Summary", self)
-        lot_summary.triggered.connect(self.open_lot_summary)
-        view_menu.addAction(lot_summary)
+        self.lot_summary_action = QAction("Lot Summary", self)
+        self.lot_summary_action.setCheckable(True)
+        self.lot_summary_action.setChecked(False)
+        self.lot_summary_action.toggled.connect(self._toggle_lot_summary_view)
+        view_menu.addAction(self.lot_summary_action)
         click_and_mark = QAction("Click and Mark Configuration...", self)
         click_and_mark.triggered.connect(self.open_click_and_mark_configuration)
         view_menu.addAction(click_and_mark)
@@ -1143,14 +1148,16 @@ class PumaMainWindow(QMainWindow):
 
     def _populate_log_menu(self, menu):
         entries = (
-            ("Run Log", "run"),
-            ("Daily Logs", "daily"),
-            ("Recipe History", "recipe"),
-            ("Flight Logs", "flight"),
+            ("Run Log", "run", "Select Lot"),
+            ("Daily Logs", "daily", None),
+            ("Recipe History", "recipe", None),
+            ("Flight Logs", "flight", None),
         )
-        for label, kind in entries:
+        for label, kind, picker in entries:
             action = QAction(label, self)
-            action.triggered.connect(lambda _checked=False, value=kind: self.open_system_log(value))
+            action.triggered.connect(
+                lambda _checked=False, value=kind, title=picker: self.open_system_log(value, title)
+            )
             menu.addAction(action)
 
     def _blank_icon(self) -> tuple[QPixmap, QPainter]:
@@ -1659,6 +1666,10 @@ class PumaMainWindow(QMainWindow):
             self.global_optics_shortcuts.append(action)
 
     def print_current_view(self):
+        log = getattr(self, "_displayed_run_log", None)
+        if log is not None and log.isVisible():
+            log._print()
+            return
         printer = QPrinter(QPrinter.HighResolution)
         dialog = QPrintDialog(printer, self)
         if dialog.exec() != QDialog.Accepted:
@@ -4923,21 +4934,90 @@ class PumaMainWindow(QMainWindow):
         self.workspace_stack.addWidget(page)
         return page
 
+    def _run_surface_page(self):
+        pages = getattr(self, "workspace_pages", {}) or {}
+        key = getattr(self, "_run_surface", None) or "setup_run"
+        page = pages.get(key)
+        if page is not None and hasattr(page, "canvas"):
+            return page
+        page = pages.get("setup_run")
+        return page if page is not None and hasattr(page, "canvas") else None
+
     def _refresh_setup_run_page(self):
-        page = self.workspace_pages.get("setup_run") if hasattr(self, "workspace_pages") else None
+        pages = getattr(self, "workspace_pages", {}) or {}
+        if getattr(self, "_run_surface", None) == "run_commands":
+            setup = pages.get("setup_run")
+            if isinstance(setup, SetupRunPage):
+                setup.canvas.set_scan(0, [])
+            self._paint_run_page(self._run_surface_page())
+            return
+        page = pages.get("setup_run")
         if not isinstance(page, SetupRunPage):
             return
+        self._paint_run_page(page)
+        run_page = pages.get("run_commands")
+        if run_page is not None and hasattr(run_page, "canvas"):
+            run_page.canvas.set_scan(0, [])
+
+    def _paint_run_page(self, page):
+        if page is None or not hasattr(page, "canvas") or not hasattr(page, "info_panel"):
+            return
         recipe = getattr(self, "current_recipe", {}) or {}
-        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        runtime = dict(getattr(self, "wafer_runtime_state", {}) or {})
+        active = getattr(self, "active_run_dialog", None)
+        running = active is not None and not getattr(active, "finished", True)
+        if running:
+            shown = dict(getattr(active, "recipe", None) or recipe)
+            shown["run_setup"] = dict(getattr(active, "setup", {}) or {})
+            slot = shown["run_setup"].get("slot")
+            if slot not in (None, ""):
+                runtime["wafer_source_slot"] = slot
+                runtime["selected_port"] = runtime.get("selected_port") or 1
+            recipe = shown
         summary = self._setup_run_live_summary(recipe)
+        swath = inspecting_swath(getattr(active, "progress_value", 0)) if running else 0
+        setup = recipe.get("run_setup") or {}
+        plan = self._setup_run_sample_plan(recipe)
+        signature = (
+            running,
+            bool(getattr(active, "paused", False)) if running else False,
+            swath,
+            id(plan) if isinstance(plan, dict) else 0,
+            summary.get("progress_message"),
+            summary.get("lot"),
+            summary.get("wafer"),
+            summary.get("merged"),
+            summary.get("test"),
+            summary.get("passed"),
+            summary.get("failed"),
+            summary.get("inspected"),
+            summary.get("total"),
+            summary.get("test_index"),
+            summary.get("elapsed"),
+            summary.get("density"),
+            summary.get("defective_die"),
+            tuple(summary.get("test_defects") or ()),
+            runtime.get("wafer_source_slot"),
+            str(setup.get("wafer_id") or ""),
+            str(setup.get("lot_id") or ""),
+        )
+        if signature == getattr(page, "_run_paint_signature", None):
+            return
+        page._run_paint_signature = signature
         page.info_panel.apply_context(recipe, runtime, summary)
-        page.canvas.set_sample_plan(self._setup_run_sample_plan(recipe))
+        page.canvas.set_sample_plan(plan)
+        page.canvas.set_wafer_fiducial(*self._recipe_wafer_fiducial(recipe))
+        if running:
+            page.canvas.set_scan(swath, self._active_scan_defects(active))
+        else:
+            page.canvas.set_scan(0, [])
         status = getattr(self, "setup_run_status_window", None)
         if status is not None:
             status.apply_progress(summary.get("progress_message", "Ready."))
             active = getattr(self, "active_run_dialog", None)
-            if active is not None and hasattr(active, "pause_button"):
-                status.pause_button.setText(active.pause_button.text())
+            running = active is not None and not getattr(active, "finished", True)
+            if running:
+                status.pause_button.setText("Continue" if getattr(active, "paused", False) else "Pause")
         lot_summary = getattr(self, "setup_run_lot_summary", None)
         if lot_summary is not None:
             lot_summary.apply_context(recipe, runtime, summary)
@@ -4957,19 +5037,85 @@ class PumaMainWindow(QMainWindow):
         }
         active = getattr(self, "active_run_dialog", None)
         if active is not None and not getattr(active, "finished", True):
-            count = _label_defect_count(getattr(active, "defects", None))
-            progress = int(getattr(active, "progress_value", 0) or 0)
-            swath = min(31, max(1, int(round(progress * 31 / 100)) or 1))
-            summary.update(
-                lot=count,
-                wafer=count,
-                test=count,
-                slot_defects=count,
-                progress_message=f"Inspecting...Swath {swath} of 31.",
+            progress = getattr(active, "progress_value", 0)
+            names = []
+            if hasattr(active, "_inspection_test_names"):
+                names = [name for name in active._inspection_test_names() if name]
+            if names and progress >= 16:
+                test_index = min(len(names), max(1, int((progress - 16) * len(names) / 84) + 1))
+            else:
+                test_index = 1 if names else ""
+            job = getattr(self, "_job_scan", None) or {}
+            prior = int(job.get("lot_defects") or 0)
+            self._active_scan_defects(active)
+            scanned = getattr(self, "_scan_result", None) or {}
+            swath = inspecting_swath(progress)
+            minimum_y = 2.0 if swath <= 0 else 1 - 2 * ((min(31, swath) - 0.5) / 31)
+            stats = lot_wafer_statistics(
+                scanned.get("defects") or [],
+                scanned.get("selected_tests") or names,
+                getattr(active, "recipe", None) or recipe,
+                minimum_y=minimum_y,
             )
-            if getattr(active, "pending_pause", False) or getattr(active, "pending_abort", "") or getattr(active, "paused", False):
-                summary["progress_message"] = active.message.text()
+            started = getattr(active, "_repeat_started", None)
+            elapsed = format_elapsed(time.monotonic() - started) if started is not None else "00:00:00"
+            setup = getattr(active, "setup", {}) or {}
+            slot = setup.get("slot")
+            current = {
+                "slot": slot,
+                "wafer_id": str(setup.get("wafer_id") or "") or default_slot_wafer_id(slot),
+                "defects": stats["defect_count"],
+                "density": stats["density"],
+                "area": stats["area"],
+                "defective_die": stats["defective_die"],
+                "defective_die_percent": stats["defective_die_percent"],
+                "tests": stats["tests"],
+                "time": elapsed,
+                "test_defects": stats["test_defects"],
+                "passed": True,
+            }
+            held_rows = []
+            held_summary = getattr(self, "_queue_run_summary", None) or {}
+            for item in held_summary.get("wafers") or []:
+                try:
+                    same_slot = slot not in (None, "") and int(item.get("slot")) == int(slot)
+                except (TypeError, ValueError):
+                    same_slot = False
+                if not same_slot:
+                    held_rows.append(item)
+            if slot not in (None, ""):
+                held_rows.append(current)
+            visible = stats["defect_count"]
+            summary.update(
+                lot=prior + visible,
+                wafer=visible,
+                test=visible,
+                slot_defects=visible,
+                passed=int(job.get("passed") or 0),
+                failed=int(job.get("failed") or 0),
+                inspected=int(job.get("completed") or 0),
+                total=int(job.get("total") or summary["total"]),
+                test_index=test_index,
+                test_total=len(stats["test_names"]) if stats["test_names"] else (len(names) if names else ""),
+                test_names=stats["test_names"],
+                test_defects=stats["test_defects"],
+                density=stats["density"],
+                area=stats["area"],
+                defective_die=stats["defective_die"],
+                defective_die_percent=stats["defective_die_percent"],
+                elapsed=elapsed,
+                wafer_time=elapsed,
+                wafers=held_rows,
+                scheduled_slots=held_summary.get("scheduled_slots") or [],
+                progress_message=inspecting_status_message(progress),
+            )
             return summary
+        held = getattr(self, "_queue_run_summary", None)
+        if held:
+            return dict(held)
+        single = getattr(self, "_single_run_summary", None)
+        if single:
+            return dict(single)
         result = self._latest_setup_run_result(recipe)
         if not result:
             return summary
@@ -5012,36 +5158,159 @@ class PumaMainWindow(QMainWindow):
             self.setup_run_status_window = SetupRunStatusWindow(self)
             self.setup_run_status_window.pause_button.clicked.connect(self._pause_setup_run)
             self.setup_run_status_window.cancel_button.clicked.connect(self._cancel_setup_run)
-            self.setup_run_lot_summary = SetupRunLotSummary(self)
             self._setup_run_overlay_timer = QTimer(self)
             self._setup_run_overlay_timer.setInterval(200)
             self._setup_run_overlay_timer.timeout.connect(self._refresh_setup_run_page)
         self.setup_run_status_window.show()
         self.setup_run_status_window.raise_()
-        self.setup_run_lot_summary.show()
-        self.setup_run_lot_summary.raise_()
+        self._ensure_lot_summary()
+        if getattr(self, "lot_summary_action", None) is not None and self.lot_summary_action.isChecked():
+            self.setup_run_lot_summary.show()
+            self.setup_run_lot_summary.raise_()
         self._position_setup_run_overlays()
         if not self._setup_run_overlay_timer.isActive():
             self._setup_run_overlay_timer.start()
 
     def _hide_setup_run_overlays(self):
+        active = getattr(self, "active_run_dialog", None)
+        if active is not None and not getattr(active, "finished", True):
+            return
         timer = getattr(self, "_setup_run_overlay_timer", None)
         if timer is not None and timer.isActive():
             timer.stop()
-        for name in ("setup_run_status_window", "setup_run_lot_summary"):
-            window = getattr(self, name, None)
-            if window is not None:
-                window.hide()
+        status = getattr(self, "setup_run_status_window", None)
+        if status is not None:
+            status.hide()
+
+    def _set_lot_summary_checked(self, checked):
+        action = getattr(self, "lot_summary_action", None)
+        if action is None or action.isChecked() == bool(checked):
+            return
+        action.blockSignals(True)
+        action.setChecked(bool(checked))
+        action.blockSignals(False)
+
+    def _ensure_lot_summary(self):
+        summary = getattr(self, "setup_run_lot_summary", None)
+        if summary is None:
+            summary = SetupRunLotSummary(self)
+            self.setup_run_lot_summary = summary
+        self.queue_lot_summary = summary
+        return summary
+
+    def _toggle_lot_summary_view(self, visible):
+        summary = self._ensure_lot_summary()
+        if visible:
+            self._ensure_setup_run_page()
+            self._refresh_setup_run_page()
+            summary.show()
+            summary.raise_()
+            summary.activateWindow()
+        else:
+            summary.hide()
 
     def _position_setup_run_overlays(self):
-        canvas = getattr(self, "setup_run_canvas", None)
+        page = self._run_surface_page()
+        canvas = getattr(page, "canvas", None) if page is not None else None
+        if canvas is None or not canvas.isVisible():
+            canvas = getattr(self, "setup_run_canvas", None)
         status = getattr(self, "setup_run_status_window", None)
         summary = getattr(self, "setup_run_lot_summary", None)
         if canvas is None or status is None or summary is None or not canvas.isVisible():
             return
         origin = canvas.mapToGlobal(canvas.rect().topLeft())
-        status.move(origin.x() + max(0, (canvas.width() - status.width()) // 2), origin.y() + 16)
+        status.move(
+            origin.x() + max(0, (canvas.width() - status.width()) // 2),
+            origin.y() + max(36, int(canvas.height() * 0.16)),
+        )
         summary.move(origin.x() + 8, origin.y() + max(24, canvas.height() - summary.height() - 8))
+
+    def _operate_run_status(self, status):
+        """Show the small Run Status popup while the inspection engine advances."""
+        if getattr(self, "_run_pump_active", False):
+            return
+        self._run_pump_active = True
+        try:
+            self._pump_run_status(status)
+        finally:
+            self._run_pump_active = False
+
+    def _pump_run_status(self, status):
+        surface = getattr(self, "_run_surface", None) or "setup_run"
+        if surface == "run_commands":
+            self._ensure_run_command_page()
+            self._activate_workspace_page("run_commands")
+            self._update_navigation_strip("run_commands")
+        else:
+            self._ensure_setup_run_page()
+            self._activate_workspace_page("setup_run")
+            self._update_navigation_strip("setup_run")
+        host = self._run_surface_page()
+        for key in ("setup_run", "run_commands"):
+            other = self.workspace_pages.get(key) if hasattr(self, "workspace_pages") else None
+            if other is not None and other is not host and hasattr(other, "canvas"):
+                other.canvas.set_scan(0, [])
+        self._show_setup_run_overlays()
+        popup = self.setup_run_status_window
+        popup.apply_progress("Inspecting...")
+        popup.pause_button.setText("Pause")
+        popup.show()
+        popup.raise_()
+        popup.activateWindow()
+        popup.setWindowModality(Qt.NonModal)
+        loop = QEventLoop(popup)
+        finished_early = {"value": False}
+        watcher = QTimer(popup)
+
+        def watch():
+            if getattr(status, "finished", False):
+                watcher.stop()
+                popup._closing_for_completion = True
+                finished_early["value"] = True
+                loop.quit()
+                return
+            page = self._run_surface_page()
+            if page is not None and page.isVisible():
+                self._position_setup_run_overlays()
+                self._refresh_setup_run_page()
+            else:
+                popup.apply_progress(inspecting_status_message(getattr(status, "progress_value", 0)))
+
+        watcher.timeout.connect(watch)
+        watcher.start(100)
+        if not getattr(status, "finished", False):
+            loop.exec()
+        elif not finished_early["value"]:
+            popup._closing_for_completion = True
+        watcher.stop()
+        popup._closing_for_completion = False
+        popup.hide()
+        page = self._run_surface_page()
+        if page is not None and hasattr(page, "canvas"):
+            page.canvas.set_scan(0, [])
+
+    def _active_scan_defects(self, active):
+        setup = getattr(active, "setup", {}) or {}
+        key = (
+            id(active),
+            getattr(active, "current_repeat", 1),
+            setup.get("lot_id"),
+            setup.get("wafer_id"),
+        )
+        if getattr(self, "_scan_defect_key", None) != key:
+            result = generate_inspection_result(
+                getattr(active, "recipe", {}) or {},
+                setup,
+                repeat_index=getattr(active, "current_repeat", 1),
+            )
+            self._scan_result = result
+            self._scan_defect_points = [
+                (float(defect.get("x", 0.0)), float(defect.get("y", 0.0)))
+                for defect in result.get("defects") or []
+                if isinstance(defect, dict)
+            ]
+            self._scan_defect_key = key
+        return getattr(self, "_scan_defect_points", [])
 
     def _pause_setup_run(self):
         dialog = getattr(self, "active_run_dialog", None)
@@ -5055,6 +5324,16 @@ class PumaMainWindow(QMainWindow):
         if dialog is None or getattr(dialog, "finished", True):
             return
         dialog._abort()
+
+    def _recipe_wafer_fiducial(self, recipe):
+        """Notch or flat direction from the recipe shown on the run map."""
+        recipe = recipe or {}
+        properties = recipe.get("wafer_properties") or {}
+        orientation = recipe.get("active_setup_orientation")
+        if orientation in (None, ""):
+            orientation = properties.get("orientation", "Down (180 deg.)")
+        mark = properties.get("align_mark") or properties.get("fiducial") or "Notched"
+        return self._orientation_degrees(orientation), mark
 
     def _setup_run_sample_plan(self, recipe):
         tests = [
@@ -5083,33 +5362,24 @@ class PumaMainWindow(QMainWindow):
                     "level": "Info",
                     "message": message.text() if message else "",
                 })
-            log = RunLogDialog("Current Run Log", entries, self)
-            log.exec() if hasattr(log, "exec") else log.exec_()
-            return log
-        inspection = str(self.current_recipe.get("inspection") or "")
-        results = list(self.recipe_store.list_results())
-        selected = next(
-            (
-                item for item in reversed(results)
-                if item.get("run_log") and (not inspection or item.get("inspection") == inspection)
-            ),
-            None,
-        )
-        if selected is None:
-            selected = next((item for item in reversed(results) if item.get("run_log")), None)
-        if selected is None:
-            QMessageBox.information(
-                self,
-                "View Current Run Log",
-                "No current run log is available.",
-            )
-            return None
-        title = f"Current Log - {selected.get('lot_id', 'Inspection Run')}"
-        log = RunLogDialog(title, selected.get("run_log", []), self)
-        log.exec() if hasattr(log, "exec") else log.exec_()
-        return log
+            return self._present_current_log("Current Run Log", entries)
+        return self.open_system_log("run", "Open Lot Result")
+
+    def _loaded_chuck_wafer_id(self):
+        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        if not runtime.get("wafer_loaded"):
+            return ""
+        slot = runtime.get("wafer_source_slot")
+        if slot in (None, ""):
+            port = runtime.get("wafer_source_port") or runtime.get("selected_port") or 1
+            selected = runtime.get("selected_slots") or {}
+            slot = selected.get(port, selected.get(str(port)))
+        return default_slot_wafer_id(slot)
 
     def open_run_one_wafer(self):
+        if getattr(self, "_run_pump_active", False):
+            QMessageBox.information(self, "Run One Wafer", "An inspection is already running.")
+            return False
         reason = self._setup_run_blocked_reason()
         if reason:
             QMessageBox.warning(self, "Run One Wafer", reason)
@@ -5125,8 +5395,9 @@ class PumaMainWindow(QMainWindow):
         dialog = RunOneWaferDialog(
             run_recipe,
             self.current_recipe.get("run_setup"),
-            self.recipe_store.list_results(),
+            self.recipe_store.result_summaries(),
             self,
+            loaded_wafer_id=self._loaded_chuck_wafer_id(),
         )
         dialog.setWindowModality(Qt.WindowModal)
         dialog.finished.connect(
@@ -5151,7 +5422,9 @@ class PumaMainWindow(QMainWindow):
         self.current_recipe["dirty"] = True
         self._set_current_recipe(self.current_recipe, message="Run plan accepted; inspection starting")
         run_recipe = deepcopy(self.current_recipe)
-        run_recipe["_previous_results"] = self.recipe_store.list_results()
+        run_recipe["_previous_results"] = run_reference_results(
+            self.recipe_store, run_recipe, dialog.result_setup
+        )
         run_recipe["_inspection_config"] = self.recipe_store.get_preferences()
         run_recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
         status = RunStatusDialog(
@@ -5163,10 +5436,10 @@ class PumaMainWindow(QMainWindow):
         )
         self.active_run_dialog = status
         self._refresh_snapshot_review_action()
-        status_result = status.exec() if hasattr(status, "exec") else status.exec_()
+        self._operate_run_status(status)
         self.active_run_dialog = None
         self._refresh_snapshot_review_action()
-        if status_result != QDialog.Accepted and not status.results:
+        if not status.results:
             return
         overwrite_ids = dialog.result_setup.get("overwrite_result_ids", [])
         if overwrite_ids:
@@ -5181,6 +5454,7 @@ class PumaMainWindow(QMainWindow):
             )
         else:
             saved_results = [self.recipe_store.save_result(item) for item in status.results]
+        self._remember_single_wafer_summary(run_recipe, dialog.result_setup, saved_results or status.results)
         self._queue_unavailable_auto_transfers(saved_results, dialog.result_setup)
         if saved_results:
             self.current_recipe["last_result_id"] = saved_results[-1]["id"]
@@ -5189,8 +5463,20 @@ class PumaMainWindow(QMainWindow):
                 f"{sum(item['defect_count'] for item in saved_results)} defects detected."
             )
             self._set_current_recipe(self.current_recipe, message="Inspection results saved")
-            if getattr(self, "_active_route_key", "") == "setup_run":
-                self._refresh_setup_run_page()
+            slot = (getattr(self, "wafer_runtime_state", {}) or {}).get("wafer_source_slot")
+            self._ensure_setup_run_page()
+            self._activate_workspace_page("setup_run")
+            self._present_queue_lot_summary(
+                {
+                    "setup": dialog.result_setup,
+                    "cassette_slots": [slot] if slot not in (None, "") else [],
+                    "device": self.current_recipe.get("device", ""),
+                    "step": self.current_recipe.get("step", ""),
+                    "inspection": self.current_recipe.get("inspection", ""),
+                },
+                self.current_recipe,
+                saved_results,
+            )
             if dialog.result_setup.get("instant_review") and saved_results[-1].get("status") == "Complete":
                 self.open_review_results(result=saved_results[-1], instant=True)
 
@@ -5449,6 +5735,185 @@ class PumaMainWindow(QMainWindow):
         )
         self.open_review_results(result=imported)
 
+    def _remember_single_wafer_summary(self, recipe, setup, results):
+        results = list(results or [])
+        if not results:
+            return
+        last = results[-1]
+        shown_setup = dict(setup or {})
+        names = self._summary_test_names(recipe, shown_setup, last)
+        row = self._summary_wafer_row(last, names)
+        slot = shown_setup.get("slot") or row.get("slot")
+        complete = last.get("status") == "Complete"
+        self._single_run_summary = {
+            "lot": int(last.get("defect_count") or 0),
+            "wafer": int(last.get("defect_count") or 0),
+            "merged": 0,
+            "test": int(last.get("defect_count") or 0),
+            "passed": 1 if complete else 0,
+            "failed": 0 if complete else 1,
+            "inspected": 1,
+            "total": 1,
+            "slot_defects": last.get("defect_count", ""),
+            "wafer_status": "Pass" if complete else "Fail",
+            "failure_reason": last.get("failure_reason", ""),
+            "elapsed": last.get("duration") or "00:00:00",
+            "wafer_time": last.get("duration") or "",
+            "lot_id": shown_setup.get("lot_id", ""),
+            "test_names": names,
+            "test_defects": row.get("test_defects") or [],
+            "density": row.get("density", ""),
+            "area": row.get("area", ""),
+            "defective_die": row.get("defective_die", ""),
+            "defective_die_percent": row.get("defective_die_percent", ""),
+            "wafers": [row] if slot not in (None, "") else [],
+            "scheduled_slots": [slot] if slot not in (None, "") else [],
+            "progress_message": "Inspection complete." if complete else "Inspection finished with errors.",
+        }
+
+    def _summary_test_names(self, recipe, setup, result):
+        names = [
+            str(name)
+            for name in (
+                (result or {}).get("test_names")
+                or (result or {}).get("selected_tests")
+                or (setup or {}).get("selected_tests")
+                or []
+            )
+            if str(name).strip()
+        ]
+        if names:
+            return names
+        return [
+            str(test.get("name"))
+            for test in (recipe or {}).get("tests") or []
+            if isinstance(test, dict) and test.get("mode") != "No Test" and str(test.get("name") or "").strip()
+        ]
+
+    def _summary_wafer_row(self, item, test_names):
+        item = item or {}
+        stored_names = [str(name) for name in (item.get("test_names") or item.get("selected_tests") or test_names)]
+        stored_counts = list(item.get("test_defects") or [])
+        fields = item
+        if not stored_counts and item.get("defects"):
+            stats = lot_wafer_statistics(item.get("defects"), stored_names or test_names, None)
+            stored_names = stats["test_names"] or stored_names
+            stored_counts = stats["test_defects"]
+            fields = {**item, **stats, "defect_count": item.get("defect_count", stats["defect_count"])}
+        by_name = {
+            name: stored_counts[index]
+            for index, name in enumerate(stored_names)
+            if index < len(stored_counts)
+        }
+        slot = item.get("slot", "")
+        return {
+            "slot": slot,
+            "wafer_id": str(item.get("wafer_id") or "") or default_slot_wafer_id(slot),
+            "defects": fields.get("defect_count", ""),
+            "merged": item.get("merged_count", ""),
+            "density": fields.get("density", ""),
+            "area": fields.get("area", ""),
+            "defective_die": fields.get("defective_die", ""),
+            "defective_die_percent": fields.get("defective_die_percent", ""),
+            "tests": fields.get("tests", len(test_names)),
+            "time": item.get("duration") or "",
+            "test_names": list(test_names),
+            "test_defects": [by_name.get(name, 0) for name in test_names],
+            "passed": item.get("status") == "Complete",
+            "dropout": bool(item.get("dropout_defects")),
+        }
+
+    def _present_queue_lot_summary(self, job, recipe, results):
+        summary = self._ensure_lot_summary()
+        passed = sum(1 for item in results if item.get("status") == "Complete")
+        failed = sum(1 for item in results if item.get("status") not in ("Complete", ""))
+        repeating = any(int(item.get("repeat_index") or 1) > 1 for item in results) or bool(
+            (job.get("setup") or {}).get("repeat_test")
+        )
+        last = results[-1] if results else {}
+        shown = deepcopy(recipe or {})
+        setup = deepcopy(job.get("setup") or {})
+        configured_lot = str((job.get("lot_ids") or {}).get(shown.get("id"), "") or setup.get("lot_id") or "")
+        setup["lot_id"] = str(last.get("lot_id") or configured_lot)
+        setup["wafer_id"] = str(last.get("wafer_id") or "") or default_slot_wafer_id(last.get("slot"))
+        shown["inspection"] = str(shown.get("inspection") or shown.get("name") or last.get("inspection") or "")
+        shown["device"] = str(shown.get("device") or last.get("device") or "")
+        shown["step"] = str(shown.get("step") or last.get("step") or "")
+        shown["run_setup"] = setup
+        test_names = self._summary_test_names(shown, setup, last)
+        repeats = []
+        if repeating:
+            for item in results:
+                row = self._summary_wafer_row(item, test_names)
+                row["repeat"] = item.get("repeat_index", 1)
+                repeats.append(row)
+        defect_total = sum(int(item.get("defect_count") or 0) for item in results)
+        wafers = [self._summary_wafer_row(item, test_names) for item in results]
+        slot_count = len(job.get("cassette_slots") or job.get("slots") or [])
+        total = max(slot_count or 1, len(results) or 1)
+        successful = bool(results) and all(item.get("status") == "Complete" for item in results)
+        if not results:
+            progress_message = "Inspecting..."
+        elif successful:
+            progress_message = "Inspection complete."
+        else:
+            progress_message = "Inspection finished with errors."
+        display = {
+            "lot": defect_total,
+            "wafer": defect_total,
+            "merged": 0,
+            "test": defect_total,
+            "passed": passed,
+            "failed": failed,
+            "inspected": len(results),
+            "total": total,
+            "slot_defects": last.get("defect_count", 0 if results else ""),
+            "wafer_status": "Fail" if last and last.get("status") not in ("Complete",) else "Pass",
+            "failure_reason": last.get("failure_reason", ""),
+            "elapsed": last.get("duration") or "00:00:00",
+            "lot_id": setup.get("lot_id", ""),
+            "test_names": test_names,
+            "test_defects": list((wafers[-1].get("test_defects") if wafers else []) or []),
+            "density": last.get("density", ""),
+            "area": last.get("area", ""),
+            "defective_die": last.get("defective_die", ""),
+            "defective_die_percent": last.get("defective_die_percent", ""),
+            "wafer_time": last.get("duration") or "",
+            "wafers": wafers,
+            "scheduled_slots": list(job.get("cassette_slots") or job.get("slots") or []),
+            "active_slot": None if results else last.get("slot"),
+            "repeats": repeats or None,
+            "test_count": len(test_names) or 1,
+            "progress_message": progress_message,
+        }
+        self._queue_run_summary = display
+        summary.apply_context(
+            shown,
+            {"wafer_source_slot": last.get("slot"), "selected_port": 1},
+            display,
+        )
+        if getattr(self, "lot_summary_action", None) is not None and self.lot_summary_action.isChecked():
+            summary.show()
+            summary.raise_()
+        active = getattr(self, "active_run_dialog", None)
+        running = active is not None and not getattr(active, "finished", True)
+        pages = []
+        setup_page = self.workspace_pages.get("setup_run") if hasattr(self, "workspace_pages") else None
+        if isinstance(setup_page, SetupRunPage):
+            pages.append(setup_page)
+        if getattr(self, "_run_surface", None) == "run_commands":
+            run_page = self.workspace_pages.get("run_commands") if hasattr(self, "workspace_pages") else None
+            if run_page is not None and hasattr(run_page, "info_panel") and run_page not in pages:
+                pages.insert(0, run_page)
+        context = {"wafer_source_slot": last.get("slot"), "selected_port": 1}
+        for page in pages:
+            page.info_panel.apply_context(shown, context, display)
+            if not running:
+                page.canvas.set_scan(0, [])
+        status = getattr(self, "setup_run_status_window", None)
+        if status is not None and not running:
+            status.apply_progress(display["progress_message"])
+
     def _run_queued_job(self, job):
         recipes = self.recipe_store.list_recipes()
         if not any(item.get("id") == self.current_recipe.get("id") for item in recipes):
@@ -5458,20 +5923,41 @@ class PumaMainWindow(QMainWindow):
         plan = job_execution_plan(job, recipes)
         if job.get("chuck_wafer_only"):
             plan = plan[:1]
+        self._run_surface = "run_commands"
+        self._ensure_run_command_page()
+        self._activate_workspace_page("run_commands")
+        self._update_navigation_strip("run_commands")
+        if plan:
+            self._present_queue_lot_summary(job, by_id.get(plan[0]["recipe_id"], self.current_recipe), [])
+        self._job_scan = {
+            "total": len(plan) or 1,
+            "completed": 0,
+            "passed": 0,
+            "failed": 0,
+            "lot_defects": 0,
+        }
+        try:
+            return self._run_queued_job_wafers(job, plan, by_id, results)
+        finally:
+            self._job_scan = None
+            self._run_surface = None
+
+    def _run_queued_job_wafers(self, job, plan, by_id, results):
         for index, item in enumerate(plan):
             recipe = deepcopy(by_id.get(item["recipe_id"], self.current_recipe))
-            recipe["_previous_results"] = self.recipe_store.list_results()
-            recipe["_inspection_config"] = self.recipe_store.get_preferences()
-            recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
             setup = deepcopy(job.get("setup", {}))
             setup.update({
                 "lot_id": item["lot_id"],
-                "wafer_id": item["wafer_id"] or f"Slot-{item['slot']:02d}",
+                "wafer_id": str(item.get("wafer_id") or "").strip() or default_slot_wafer_id(item.get("slot")),
+                "slot": item["slot"],
                 "selected_tests": item["selected_tests"],
                 "repeat_test": item["repeat_count"] > 1,
                 "repeat_count": item["repeat_count"],
                 "unload_wafer_in_repeat_mode": False if job.get("unload_when_complete") is False else setup.get("unload_wafer_in_repeat_mode", False),
             })
+            recipe["_previous_results"] = run_reference_results(self.recipe_store, recipe, setup)
+            recipe["_inspection_config"] = self.recipe_store.get_preferences()
+            recipe["_config_path"] = str(self.recipe_store.path.with_name("config.xml"))
             status = RunStatusDialog(
                 recipe,
                 setup,
@@ -5482,7 +5968,7 @@ class PumaMainWindow(QMainWindow):
             self.active_run_dialog = status
             self._refresh_snapshot_review_action()
             try:
-                status.exec() if hasattr(status, "exec") else status.exec_()
+                self._operate_run_status(status)
                 wafer_results = list(status.results)
             except Exception as exc:
                 wafer_results = [{
@@ -5500,6 +5986,8 @@ class PumaMainWindow(QMainWindow):
             finally:
                 self.active_run_dialog = None
                 self._refresh_snapshot_review_action()
+            for result in wafer_results:
+                result["slot"] = item["slot"]
             if job.get("chuck_wafer_only"):
                 for result in wafer_results:
                     result.setdefault("run_log", []).append({
@@ -5519,6 +6007,16 @@ class PumaMainWindow(QMainWindow):
                             "message": "Inspection error recorded. Continuing with the next wafer.",
                         })
             results.extend(self.recipe_store.save_result(result) for result in wafer_results)
+            scan = getattr(self, "_job_scan", None)
+            if isinstance(scan, dict):
+                failed_wafer = any(item.get("status") not in ("Complete",) for item in wafer_results)
+                scan["completed"] = index + 1
+                scan["lot_defects"] = sum(int(item.get("defect_count") or 0) for item in results)
+                if failed_wafer:
+                    scan["failed"] += 1
+                else:
+                    scan["passed"] += 1
+            self._present_queue_lot_summary(job, recipe, results)
         return results
 
     def show_run_command_column(self):
@@ -5533,10 +6031,7 @@ class PumaMainWindow(QMainWindow):
         page = self.workspace_pages.get("run_commands") if hasattr(self, "workspace_pages") else None
         if not isinstance(page, RunCommandPage):
             return
-        recipe = getattr(self, "current_recipe", {}) or {}
-        runtime = getattr(self, "wafer_runtime_state", {}) or {}
-        page.info_panel.apply_context(recipe, runtime, self._setup_run_live_summary(recipe))
-        page.canvas.set_sample_plan(self._setup_run_sample_plan(recipe))
+        self._paint_run_page(page)
 
     def _ensure_run_command_page(self):
         page = self.workspace_pages.get("run_commands") if hasattr(self, "workspace_pages") else None
@@ -5562,7 +6057,6 @@ class PumaMainWindow(QMainWindow):
         config_path = self.recipe_store.path.with_name("config.xml")
         material_system = config_tag(preferences, "MATERIAL_ID_SYSTEM", "0", config_path) == "1"
         loaded = bool(runtime.get("wafer_loaded") or runtime.get("carrier_loaded"))
-        present_slots, loaded_slot, _wafer_on_chuck = wafer_presence_from_runtime(runtime)
         dialog = InspectionJobQueueDialog(
             self.recipe_store,
             recipes,
@@ -5575,8 +6069,6 @@ class PumaMainWindow(QMainWindow):
             wafer_id_system=config_tag(preferences, "WAFER_ID_SYSTEM", "0", config_path) == "1",
             wafer_id_read_enable=config_tag(preferences, "WaferIdReadEnable", "0", config_path) == "1",
             job_run_order=config_tag(preferences, "JOB_RUN_ORDER", "BOTTOM_UP", config_path),
-            present_slots=present_slots,
-            loaded_slot=loaded_slot,
             ports=[
                 {
                     "name": "Port 1",
@@ -5587,7 +6079,27 @@ class PumaMainWindow(QMainWindow):
             ],
         )
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        pending = list(getattr(dialog, "_pending_runnable", []) or [])
+        dialog._pending_runnable = []
+        if pending and getattr(self, "_run_pump_active", False):
+            QMessageBox.information(self, "Inspection Job Queue", "An inspection is already running.")
+            pending = []
+        if pending:
+            dialog._run_ready_jobs(pending)
+            self._return_to_job_queue = True
+            summary = self._ensure_lot_summary()
+            if not self.lot_summary_action.isChecked():
+                self.lot_summary_action.setChecked(True)
+            summary.show()
+            summary.raise_()
+            summary.activateWindow()
         self._set_current_recipe(self.current_recipe)
+
+    def _lot_summary_closed(self):
+        if not getattr(self, "_return_to_job_queue", False):
+            return
+        self._return_to_job_queue = False
+        QTimer.singleShot(0, self.open_job_queue)
 
     def open_initialize_system(self):
         if self.wafer_runtime_state.get("wafer_loaded"):
@@ -5704,7 +6216,44 @@ class PumaMainWindow(QMainWindow):
             self.recipe_store.update_preferences({"laser_maintenance": state})
             self.statusBar().showMessage("Laser maintenance record updated", 5000)
 
-    def open_system_log(self, kind):
+    def _present_current_log(self, title, entries):
+        log = RunLogDialog(title, entries, self)
+        self._displayed_run_log = log
+        try:
+            log.exec() if hasattr(log, "exec") else log.exec_()
+        finally:
+            if getattr(self, "_displayed_run_log", None) is log:
+                self._displayed_run_log = None
+        return log
+
+    def _daily_log_entries(self):
+        entries = []
+        for item in self.recipe_store.utility_events():
+            entries.append({
+                "time": item.get("timestamp", ""),
+                "message": item.get("message", ""),
+                "category": item.get("category") or "Daily",
+                "level": item.get("severity", "Info"),
+                "application": "PumaUI",
+            })
+        directory = self.recipe_store.path.parent / "Daily Logs"
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.txt")):
+                try:
+                    text = path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    text = ""
+                stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                entries.append({
+                    "time": stamp,
+                    "message": text or path.name,
+                    "category": "Daily Log",
+                    "application": "PumaUI",
+                    "file_name": path.name,
+                })
+        return entries
+
+    def open_system_log(self, kind, picker_title=None):
         titles = {
             "run": "Run Log",
             "daily": "Daily Logs",
@@ -5712,11 +6261,19 @@ class PumaMainWindow(QMainWindow):
             "flight": "Flight Recorder Logs",
         }
         if kind == "run":
-            selector = OpenLotResultRunLogDialog(self.recipe_store.list_results(), self)
+            selector = OpenLotResultRunLogDialog(
+                self.recipe_store.result_summaries(),
+                self,
+                title=picker_title or "Open Lot Result",
+            )
             result = selector.exec() if hasattr(selector, "exec") else selector.exec_()
             if result != QDialog.Accepted or not selector.selected_result:
-                return
+                return None
             selected = selector.selected_result
+            if selected.get("id") and "run_log" not in selected:
+                full = self.recipe_store.get_result(selected["id"])
+                if full:
+                    selected = full
             title = f"Current Log - {selected.get('lot_id', 'Inspection Run')}"
             entries = selected.get("run_log", [])
             if not entries:
@@ -5729,16 +6286,11 @@ class PumaMainWindow(QMainWindow):
                         f"defects {selected.get('defect_count', len(selected.get('defects', [])))}"
                     ),
                 }]
-            log = RunLogDialog(title, entries, self)
-            log.exec() if hasattr(log, "exec") else log.exec_()
-            return
-        elif kind == "recipe":
+            return self._present_current_log(title, entries)
+        if kind == "daily":
+            return self._present_current_log("Daily Log", self._daily_log_entries())
+        if kind == "recipe":
             entries = self.recipe_store.history()
-        elif kind == "daily":
-            entries = [
-                item for item in self.recipe_store.utility_events()
-                if item.get("severity") in {"Warning", "Error"}
-            ]
         else:
             entries = self.recipe_store.utility_events()
             entries.extend(
@@ -5803,7 +6355,7 @@ class PumaMainWindow(QMainWindow):
             self.statusBar().showMessage("Equipment Constants updated", 5000)
 
     def open_lot_summary(self):
-        dialog = LotSummaryDialog(self.recipe_store.list_results(), self)
+        dialog = LotSummaryDialog(self.recipe_store.result_summaries(), self)
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
     def open_click_and_mark_configuration(self):
@@ -5832,7 +6384,7 @@ class PumaMainWindow(QMainWindow):
             self.recipe_store.get_preferences().get("data_transfer")
         )
         dialog = SendLotsDialog(
-            self.recipe_store.list_results(),
+            self.recipe_store.result_summaries(),
             default_destination=transfer_state["analysis_system"],
             parent=self,
         )
@@ -5880,7 +6432,7 @@ class PumaMainWindow(QMainWindow):
         self.statusBar().showMessage(message, 7000)
 
     def open_rename_lot(self):
-        lot_names = [item.get("lot_id", "") for item in self.recipe_store.list_results()]
+        lot_names = [item.get("lot_id", "") for item in self.recipe_store.result_summaries()]
         dialog = RenameLotDialog(lot_names, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted or dialog.result_names is None:

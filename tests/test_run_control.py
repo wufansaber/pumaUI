@@ -270,6 +270,8 @@ class RunControlTests(unittest.TestCase):
         once.update({"lot_id": "LOT-1", "wafer_id": "W01"})
         self.assertEqual(generate_inspection_result(recipe, once)["wafer_id"], "W01")
         self.assertEqual(repeated_wafer_id(setup, 2), "W01_2")
+        self.assertEqual(repeated_wafer_id({"slot": 4}, 1), "Slot-4")
+        self.assertEqual(repeated_wafer_id({"wafer_id": "", "slot": 12}, 1), "Slot-12")
 
     def test_high_defect_abort_truncates_and_logs_result(self):
         recipe = _recipe()

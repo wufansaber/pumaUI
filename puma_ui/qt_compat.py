@@ -4,6 +4,7 @@ try:
     from PySide6.QtCore import (
         QEasingCurve,
         QEvent,
+        QEventLoop,
         QItemSelectionModel,
         QObject,
         QPointF,
@@ -73,6 +74,7 @@ except ImportError as pyside_error:
         from PyQt5.QtCore import (
             QEasingCurve,
             QEvent,
+            QEventLoop,
             QItemSelectionModel,
             QObject,
             QPointF,

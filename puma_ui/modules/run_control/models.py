@@ -183,9 +183,192 @@ def wafer_id_same_for_repeats(preferences=None, config_path=None) -> bool:
     return False
 
 
+def default_slot_wafer_id(slot) -> str:
+    """Wafer ID used when the operator leaves Wafer ID blank."""
+    if slot in (None, ""):
+        return ""
+    try:
+        number = int(slot)
+    except (TypeError, ValueError):
+        text = str(slot).strip()
+        return f"Slot-{text}" if text else ""
+    if number <= 0:
+        return ""
+    return f"Slot-{number}"
+
+
+def format_elapsed(seconds) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _display_number(value, digits: int) -> str:
+    text = f"{float(value):.{digits}f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+_SUMMARY_GRID = 31
+_SUMMARY_DIE_SCALE = 0.90
+
+
+def _summary_die_cells(plan) -> dict:
+    """Inspected die centers, using the same grid as the run wafer map."""
+    from ..inspection_tests.sample_plan import edge_boundary_fraction, normalized_sample_plan
+
+    state = normalized_sample_plan(plan if isinstance(plan, dict) else None)
+    overrides = state.get("overrides") or {}
+    center = (_SUMMARY_GRID - 1) / 2
+    boundary = edge_boundary_fraction(state) if state.get("edge_exclusion_enabled") else None
+    half_cell = (2 ** 0.5) * 0.5 / center
+    cells = {}
+    for row in range(_SUMMARY_GRID):
+        for column in range(_SUMMARY_GRID):
+            if math.hypot(column - center, row - center) > center - 0.35:
+                continue
+            key = f"{int(column - _SUMMARY_GRID // 2)},{int(row - _SUMMARY_GRID // 2)}"
+            if overrides.get(key, "Primary Threshold") == "Do Not Inspect":
+                continue
+            if boundary is not None and math.hypot(column - center, row - center) / center + half_cell >= boundary:
+                continue
+            x_value = 2 * _SUMMARY_DIE_SCALE * ((column + 0.5) / _SUMMARY_GRID - 0.5)
+            y_value = 2 * _SUMMARY_DIE_SCALE * (0.5 - (row + 0.5) / _SUMMARY_GRID)
+            cells[(column, row)] = (x_value, y_value)
+    return cells
+
+
+def _summary_cells_for_tests(recipe: dict, test_names: list[str]) -> dict:
+    tests = [
+        test for test in (recipe or {}).get("tests") or []
+        if isinstance(test, dict)
+    ]
+    by_name = {str(test.get("name") or f"Test {index + 1}"): test for index, test in enumerate(tests)}
+    chosen = [by_name[name] for name in test_names if name in by_name]
+    if not chosen:
+        chosen = tests or [{}]
+    cells = {}
+    for test in chosen:
+        cells.update(_summary_die_cells(test.get("sample_plan")))
+    return cells
+
+
+def _defect_die_cell(x_value: float, y_value: float, cells: dict):
+    if not cells:
+        return None
+    span = 2 * _SUMMARY_DIE_SCALE / _SUMMARY_GRID
+    column = int(round((x_value / (2 * _SUMMARY_DIE_SCALE) + 0.5) * _SUMMARY_GRID - 0.5))
+    row = int(round((0.5 - y_value / (2 * _SUMMARY_DIE_SCALE)) * _SUMMARY_GRID - 0.5))
+    column = max(0, min(_SUMMARY_GRID - 1, column))
+    row = max(0, min(_SUMMARY_GRID - 1, row))
+    if (column, row) in cells:
+        return column, row
+    best = None
+    best_distance = None
+    for radius in range(1, _SUMMARY_GRID):
+        ring_best = None
+        ring_distance = None
+        for column_offset in range(-radius, radius + 1):
+            for row_offset in range(-radius, radius + 1):
+                if max(abs(column_offset), abs(row_offset)) != radius:
+                    continue
+                point = cells.get((column + column_offset, row + row_offset))
+                if point is None:
+                    continue
+                distance = (point[0] - x_value) ** 2 + (point[1] - y_value) ** 2
+                if ring_distance is None or distance < ring_distance:
+                    ring_distance = distance
+                    ring_best = (column + column_offset, row + row_offset)
+        if ring_best is not None and (best_distance is None or ring_distance < best_distance):
+            best = ring_best
+            best_distance = ring_distance
+        if best is not None and best_distance <= ((radius + 1) * span) ** 2:
+            return best
+    return best
+
+
+def _die_area_cm2(recipe: dict) -> float:
+    wafer = (recipe or {}).get("wafer_map") or {}
+    width = 0.0
+    height = 0.0
+    for key in ("die_pitch_width", "pitch_width", "die_width_um"):
+        try:
+            width = float(wafer.get(key) or 0)
+        except (TypeError, ValueError):
+            width = 0.0
+        if width > 0:
+            break
+    for key in ("die_pitch_height", "pitch_height", "die_height_um"):
+        try:
+            height = float(wafer.get(key) or 0)
+        except (TypeError, ValueError):
+            height = 0.0
+        if height > 0:
+            break
+    if width <= 0:
+        width = 6977.094
+    if height <= 0:
+        height = 10069.813
+    return (width / 10000.0) * (height / 10000.0)
+
+
+def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict:
+    """Lot Summary figures for one wafer, taken from its simulated defects."""
+    names = [str(name) for name in (tests or []) if str(name).strip()]
+    cells = _summary_cells_for_tests(recipe or {}, names)
+    counted = []
+    for defect in defects or []:
+        if not isinstance(defect, dict):
+            continue
+        if minimum_y is not None:
+            try:
+                y_value = float(defect.get("y", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if y_value < minimum_y:
+                continue
+        counted.append(defect)
+    if not names:
+        for defect in counted:
+            test_name = str(defect.get("test") or "").strip()
+            if test_name and test_name not in names:
+                names.append(test_name)
+    per_test = {name: 0 for name in names}
+    hit_dies = set()
+    for defect in counted:
+        try:
+            x_value = float(defect.get("x", 0) or 0)
+            y_value = float(defect.get("y", 0) or 0)
+        except (TypeError, ValueError):
+            x_value = 0.0
+            y_value = 0.0
+        cell = _defect_die_cell(x_value, y_value, cells)
+        if cell is not None:
+            hit_dies.add(cell)
+        test_name = str(defect.get("test") or "")
+        if test_name in per_test:
+            per_test[test_name] += 1
+    area = len(cells) * _die_area_cm2(recipe or {})
+    defect_count = len(counted)
+    density = defect_count / area if area else 0.0
+    inspected = len(cells)
+    percent = (100.0 * len(hit_dies) / inspected) if inspected else 0.0
+    return {
+        "defect_count": defect_count,
+        "density": _display_number(density, 5),
+        "area": _display_number(area, 4),
+        "defective_die": len(hit_dies),
+        "defective_die_percent": _display_number(percent, 2),
+        "tests": len(names),
+        "test_names": names,
+        "test_defects": [per_test.get(name, 0) for name in names],
+        "inspected_die_count": inspected,
+    }
+
+
 def repeated_wafer_id(setup: dict, repeat_index: int, preferences=None, config_path=None) -> str:
     """Wafer ID used for one repeat of a Run One Wafer inspection."""
-    base = str((setup or {}).get("wafer_id", "")).strip()
+    base = str((setup or {}).get("wafer_id", "")).strip() or default_slot_wafer_id((setup or {}).get("slot"))
     index = max(1, int(repeat_index or 1))
     repeating = bool((setup or {}).get("repeat_test")) and int((setup or {}).get("repeat_count") or 1) > 1
     if not repeating:
@@ -206,6 +389,28 @@ def result_backup_path(result: dict) -> str:
     if step:
         parts.append(step)
     return "\\".join(parts)
+
+
+def enabled_dsa_parameters(recipe: dict) -> dict | None:
+    """Parameters for an enabled Defect Source Analysis step, if the recipe has one."""
+    operations = (recipe or {}).get("wafer_post_processing", {}).get("operations") or []
+    for item in operations:
+        if item.get("enabled") and item.get("name") == "Defect Source Analysis":
+            return dict(item.get("parameters") or {})
+    return None
+
+
+def run_reference_results(store, recipe: dict, context: dict | None = None) -> list[dict]:
+    """Previous lot results needed by this run.
+
+    Recipes without Defect Source Analysis do not read the result history.
+    """
+    parameters = enabled_dsa_parameters(recipe)
+    if parameters is None or store is None:
+        return []
+    records = store.load_result_records()
+    selected = _selected_previous_results(records, parameters, context or {})
+    return deepcopy(selected)
 
 
 def matching_result_ids(results: list[dict], lot_id: str) -> list[str]:
@@ -375,6 +580,25 @@ def apply_high_defect_abort(result: dict, limit: int, *, swath_limit=None, swath
         return result
     result["defects"] = kept
     result["defect_count"] = len(kept)
+    statistics = lot_wafer_statistics(kept, ordered, None)
+    if result.get("area") not in (None, ""):
+        try:
+            area_value = float(result.get("area") or 0)
+        except (TypeError, ValueError):
+            area_value = 0.0
+        statistics["area"] = result.get("area")
+        statistics["density"] = _display_number((len(kept) / area_value) if area_value else 0.0, 5)
+        inspected = int(result.get("inspected_die_count") or statistics.get("inspected_die_count") or 0)
+        if inspected:
+            statistics["defective_die_percent"] = _display_number(100.0 * statistics["defective_die"] / inspected, 2)
+            statistics["inspected_die_count"] = inspected
+    result.update({
+        key: statistics[key]
+        for key in (
+            "density", "area", "defective_die", "defective_die_percent",
+            "tests", "test_names", "test_defects", "inspected_die_count",
+        )
+    })
     if wafer_hit:
         result["status"] = "High Defect Abort"
         result["aborted_tests"] = aborted_tests
@@ -1858,6 +2082,8 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         "selected_tests": tests,
         "defect_count": len(defects),
         "defects": defects,
+        "duration": "00:00:00",
+        **lot_wafer_statistics(defects, tests, recipe),
         "classifier_execution": classifier_execution,
         "feature_vector_file": feature_vector_file,
         "nef_filtered_count": nef_filtered_count,

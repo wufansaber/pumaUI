@@ -322,16 +322,19 @@ class OpenInspectionRecipeDialog(QDialog):
         recipe_store: Optional[RecipeStore] = None,
         wafer_state: Optional[dict] = None,
         recipe: Optional[dict] = None,
+        recipes: Optional[list] = None,
+        bind_folders: bool = True,
     ):
         super().__init__(parent)
         self.recipe_store = recipe_store
         self.wafer_state = wafer_state
         self.bound_recipe = recipe
-        self.recipes = (
-            self.recipe_store.list_recipes()
-            if self.recipe_store is not None
-            else [dict(recipe) for recipe in self.RECIPES]
-        )
+        if recipes is not None:
+            self.recipes = [dict(item) for item in recipes]
+        elif self.recipe_store is not None:
+            self.recipes = self.recipe_store.list_recipes()
+        else:
+            self.recipes = [dict(item) for item in self.RECIPES]
         self.visible_recipes = []
         self.visible_columns = {key: key in self.DEFAULT_VISIBLE_COLUMN_KEYS for key, title in self.TABLE_COLUMNS}
         self.current_source = "local"
@@ -343,7 +346,8 @@ class OpenInspectionRecipeDialog(QDialog):
                 "path": r"D:\DATA\987KInspr0001\Usr\Recipes\300_180\Deep",
             }
         ]
-        self._bind_recipe_folders()
+        if bind_folders:
+            self._bind_recipe_folders()
         self.place_buttons = []
         self.selected_place = None
         self.selected_recipe = None

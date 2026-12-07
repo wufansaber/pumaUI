@@ -10,7 +10,7 @@ from puma_ui.modules.inspection_tests import TestsSetupDialog, default_test
 from puma_ui.modules.lot_plan import LotPlanDialog
 from puma_ui.modules.run_control import RunOneWaferDialog
 from puma_ui.modules.wafer_post_processing import WaferPostProcessingDialog
-from puma_ui.qt_compat import QApplication
+from puma_ui.qt_compat import QApplication, QTimer, Qt
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import click, close_workspace_page, process_events, visible_button
@@ -437,7 +437,8 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertGreater(self.window.setup_run_info.mapTo(self.window, self.window.setup_run_info.rect().topLeft()).x(), panel_left.x())
         self.assertTrue(self.window.setup_run_status_window.isVisible())
         self.assertEqual(self.window.setup_run_status_window.windowTitle(), "Run Status")
-        self.assertTrue(self.window.setup_run_lot_summary.isVisible())
+        self.assertFalse(self.window.lot_summary_action.isChecked())
+        self.assertFalse(self.window.setup_run_lot_summary.isVisible())
         self.assertEqual(self.window.setup_run_lot_summary.windowTitle(), "Lot Summary")
         self.assertEqual(self.window.setup_run_lot_summary.tally_value.text(), "Pass/Fail/Left:  0 / 0 / 1")
         click(self.window.setup_run_run_button)
@@ -447,11 +448,132 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertEqual(dialog.windowTitle(), "Run One Wafer Lot Plan")
         dialog.reject()
 
+        self.assertTrue(self.window.lot_summary_action.isCheckable())
+        self.window.lot_summary_action.setChecked(False)
+        process_events()
+        self.assertFalse(self.window.setup_run_lot_summary.isVisible())
+        self.window.lot_summary_action.setChecked(True)
+        process_events()
+        self.assertTrue(self.window.setup_run_lot_summary.isVisible())
+        job = {
+            "setup": {"lot_id": "123", "selected_tests": ["Test 1"]},
+            "cassette_slots": [18],
+            "inspection": "PUMA_9980_VALIDATION",
+            "device": "PUMA-DEMO-300",
+            "step": "METAL-1",
+        }
+        self.window._present_queue_lot_summary(job, self.recipe, [{
+            "status": "Complete",
+            "defect_count": 12,
+            "slot": 18,
+            "wafer_id": "W18",
+            "lot_id": "123",
+        }])
+        process_events()
+        self.assertIs(self.window.queue_lot_summary, self.window.setup_run_lot_summary)
+        self.assertTrue(self.window.lot_summary_action.isChecked())
+        self.assertTrue(self.window.setup_run_lot_summary.isVisible())
+        self.assertEqual(self.window.setup_run_lot_summary.tally_value.text(), "Pass/Fail/Left:  1 / 0 / 0")
+        self.window.lot_summary_action.setChecked(False)
+        process_events()
+        self.assertFalse(self.window.setup_run_lot_summary.isVisible())
+        defects = [
+            self.window.setup_run_info.defect_table.item(row, 1).text()
+            for row in range(4)
+        ]
+        wafers = [
+            self.window.setup_run_info.wafer_table.item(row, 1).text()
+            for row in range(4)
+        ]
+        self.assertEqual(defects, ["12", "12", "0", "12"])
+        self.assertEqual(wafers, ["1", "0", "1", "1"])
+        self.window.setup_run_status_window.close()
+        process_events()
+        self.assertFalse(self.window.setup_run_status_window.isVisible())
+
         self.recipe["test_setup_valid"] = False
         self.recipe["status"] = "Incomplete"
         self.window._set_current_recipe(self.recipe)
         self.assertTrue(self.window.setup_run_button.isEnabled())
         self.assertTrue(self.window.run_wafer_button.isEnabled())
+
+    def test_single_wafer_run_stays_on_setup_run_and_job_run_uses_the_run_page(self):
+        class Active:
+            finished = False
+            paused = False
+            progress_value = 40
+            current_repeat = 1
+            recipe = {"tests": []}
+            setup = {"slot": 4, "wafer_id": "@04", "lot_id": "LOT"}
+            defects = None
+
+            def _inspection_test_names(self):
+                return ["Test 1"]
+
+        active = Active()
+        self.window._scan_defect_key = (id(active), 1, "LOT", "@04")
+        self.window._scan_defect_points = [(0.0, 0.8)]
+        self.window.active_run_dialog = active
+        self.window._run_surface = None
+        self.window._ensure_setup_run_page()
+        self.window._refresh_setup_run_page()
+        self.assertGreater(self.window.setup_run_canvas._scan_swath, 0)
+        self.assertEqual(self.window.setup_run_info.wafer_value.text(), "@04")
+
+        self.window.show_run_command_column()
+        process_events()
+        run_page = self.window.workspace_pages["run_commands"]
+        self.assertIs(self.window.workspace_stack.currentWidget(), run_page)
+        self.window._run_surface = "run_commands"
+        self.window._refresh_setup_run_page()
+        self.assertGreater(run_page.canvas._scan_swath, 0)
+        self.assertEqual(run_page.info_panel.slot_value.text(), "4")
+        self.assertEqual(run_page.info_panel.wafer_value.text(), "@04")
+        self.assertEqual(self.window.setup_run_canvas._scan_swath, 0)
+
+        class Finished:
+            finished = True
+
+        self.window.active_run_dialog = None
+        self.window._operate_run_status(Finished())
+        self.assertIs(self.window.workspace_stack.currentWidget(), run_page)
+        self.window._run_surface = None
+        self.window._operate_run_status(Finished())
+        self.assertIs(
+            self.window.workspace_stack.currentWidget(),
+            self.window.workspace_pages["setup_run"],
+        )
+
+    def test_simulated_run_keeps_the_main_window_responsive(self):
+        self.window._ensure_setup_run_page()
+
+        class Status:
+            finished = False
+            paused = False
+            progress_value = 24
+            current_repeat = 1
+            recipe = {"tests": []}
+            setup = {"wafer_id": "@01", "lot_id": "L", "slot": 1}
+            defects = None
+
+            def _inspection_test_names(self):
+                return ["Test 1"]
+
+        status = Status()
+        self.window.active_run_dialog = status
+        self.window._scan_defect_key = (id(status), 1, "L", "@01")
+        self.window._scan_defect_points = [(0.0, 0.4)]
+        seen = []
+
+        def probe():
+            seen.append(self.window.setup_run_status_window.windowModality())
+            status.finished = True
+
+        QTimer.singleShot(40, probe)
+        self.window._operate_run_status(status)
+        self.assertEqual(seen, [Qt.NonModal])
+        self.assertFalse(self.window.setup_run_status_window.isVisible())
+        self.window.active_run_dialog = None
 
     def test_design_and_dbb_entries_stay_open_with_action_validation(self):
         self.assertTrue(self.window.design_registration_action.isEnabled())

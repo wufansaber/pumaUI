@@ -206,6 +206,16 @@ class SystemUtilitiesTests(unittest.TestCase):
         self.assertTrue(dialog.result_settings["auto_acquire"])
         self.assertEqual(dialog.result_settings["save_location"], "C:/Images")
 
+    def test_inspection_job_queue_is_cleared_when_the_application_opens(self):
+        self.store.save_job({"id": "left-over", "lot_id": "LOT-9", "status": "Waiting for Start"})
+        self.assertEqual(len(self.store.list_jobs()), 1)
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.assertEqual(window.recipe_store.list_jobs(), [])
+        reopened = RecipeStore(self.store.path)
+        self.assertEqual(reopened.list_jobs(), [])
+        window.close()
+
     def test_main_window_exposes_manual_utility_menus(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
             window = PumaMainWindow()
@@ -239,6 +249,26 @@ class SystemUtilitiesTests(unittest.TestCase):
             "Show Queue",
         ):
             self.assertIn(expected, all_actions)
+        window.close()
+
+    def test_daily_log_uses_the_current_log_viewer(self):
+        from puma_ui.modules.run_control import RunLogDialog
+
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.store.record_utility_event("Daily", "stage initialized", severity="Info")
+        directory = self.store.path.parent / "Daily Logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "ErrMsgDlg_sample.txt").write_text("Error Message: stage\n", encoding="utf-8")
+        entries = window._daily_log_entries()
+        self.assertTrue(any(item["message"] == "stage initialized" for item in entries))
+        self.assertTrue(any("Error Message: stage" in item["message"] for item in entries))
+        log = RunLogDialog("Daily Log", entries)
+        messages = [log.table.item(row, 0).text() for row in range(log.table.rowCount())]
+        self.assertEqual(log.heading.text(), "Daily Log")
+        self.assertIn("stage initialized", messages)
+        self.assertTrue(any("Error Message: stage" in message for message in messages))
+        self.assertEqual(log.ok_button.text(), "OK")
         window.close()
 
     def test_alarm_tabs_taxonomy_filter_details_and_remote_clear_permission(self):

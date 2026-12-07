@@ -180,6 +180,29 @@ class RecipeStoreTests(unittest.TestCase):
         recipe_file = json.loads(self.store_path.read_text(encoding="utf-8"))
         self.assertEqual(recipe_file["results"], [])
 
+    def test_a_new_result_does_not_reread_the_existing_result_file(self):
+        results_path = self.store_path.with_name("results.json")
+        results_path.write_text(
+            json.dumps({"results": [{"id": "old", "lot_id": "OLD", "defects": [{"id": 1}]}], "result_backups": []}),
+            encoding="utf-8",
+        )
+        self.store_path.write_text(
+            json.dumps({
+                "schema_version": SCHEMA_VERSION,
+                "recipes": [],
+                "result_index": [{"id": "old", "lot_id": "OLD", "defect_count": 1}],
+            }),
+            encoding="utf-8",
+        )
+        store = RecipeStore(self.store_path)
+        self.assertEqual(store.result_count(), 1)
+        results_path.write_text("{not-json", encoding="utf-8")
+        saved = store.save_result({"id": "new", "lot_id": "NEW", "defect_count": 3, "defects": [{"id": 9}]})
+        self.assertEqual(saved["lot_id"], "NEW")
+        self.assertEqual([item["id"] for item in store.result_summaries()], ["old", "new"])
+        self.assertEqual(store.get_result("new")["defects"], [{"id": 9}])
+        self.assertEqual(results_path.read_text(encoding="utf-8"), "{not-json")
+
 
 if __name__ == "__main__":
     unittest.main()

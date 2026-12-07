@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import tempfile
+import time
 from copy import deepcopy
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -24,10 +26,13 @@ from ...qt_compat import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QApplication,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMenuBar,
     QMessageBox,
+    QPrintDialog,
     QPainter,
     QPen,
     QPixmap,
@@ -55,6 +60,7 @@ from .models import (
     inspection_abort_settings,
     RESULTS300_ROOT,
     wafer_id_same_for_repeats,
+    format_elapsed,
     generate_inspection_result,
     manual_alignment_enabled,
     matching_result_ids,
@@ -97,6 +103,12 @@ def wafer_presence_from_runtime(runtime):
         if loaded_slot is not None and loaded_slot not in present:
             present.append(loaded_slot)
     return sorted(set(present)), loaded_slot, wafer_loaded
+
+
+def simulate_cassette_slots():
+    """Random cassette slots that already contain a wafer. Independent of the chuck."""
+    count = random.randint(1, 8)
+    return sorted(random.sample(range(1, 26), count))
 
 
 def _run_test_label(test, index):
@@ -481,14 +493,15 @@ class RunLotResultsDialog(QDialog):
 
 
 class RunOneWaferDialog(QDialog):
-    def __init__(self, recipe, previous=None, results=None, parent=None):
+    def __init__(self, recipe, previous=None, results=None, parent=None, *, loaded_wafer_id=""):
         super().__init__(parent)
         self.recipe = recipe
         self.state = default_run_setup(recipe)
         if isinstance(previous, dict):
             self.state.update(deepcopy(previous))
+        self.loaded_wafer_id = str(loaded_wafer_id or "")
         self.state["lot_id"] = ""
-        self.state["wafer_id"] = ""
+        self.state["wafer_id"] = self.loaded_wafer_id
         self.results = list(results or [])
         self._browsed_lot_id = ""
         self._results_path = ""
@@ -746,7 +759,8 @@ class RunOneWaferDialog(QDialog):
     def _collect(self):
         return {
             "lot_id": self.lot_id.text().strip(),
-            "wafer_id": self.wafer_id.text().strip(),
+            "wafer_id": self.wafer_id.text().strip() or self.loaded_wafer_id,
+            "loaded_on_chuck": bool(self.loaded_wafer_id),
             "selected_tests": [name for name, check in self.test_checks.items() if check.isChecked()],
             "repeat_test": self.repeat_test.isChecked(),
             "repeat_count": self.repeat_count.value() if self.repeat_test.isChecked() else 1,
@@ -1021,6 +1035,7 @@ class RunStatusDialog(QDialog):
         self.snapshot_open = False
         self.pending_next_repeat = False
         self.auto_start = auto_start
+        self._repeat_started = time.monotonic()
         self.failure_checked = False
         self.finished = False
         self.current_repeat = 1
@@ -1044,6 +1059,7 @@ class RunStatusDialog(QDialog):
             else None
         )
         self.setWindowTitle("Run Status")
+        self.setWindowFlag(Qt.WindowCloseButtonHint, False)
         self.resize(780, 610)
         self.setMinimumSize(700, 560)
         root = QVBoxLayout(self)
@@ -1303,7 +1319,7 @@ class RunStatusDialog(QDialog):
         self._print_completed_tests()
         if estimated >= self.defect_limit:
             result = generate_inspection_result(self.recipe, self.setup, repeat_index=self.current_repeat)
-            self.results.append(apply_high_defect_abort(
+            self._append_result(apply_high_defect_abort(
                 result,
                 self.defect_limit,
                 swath_limit=self.swath_limit,
@@ -1320,7 +1336,7 @@ class RunStatusDialog(QDialog):
                     "level": "Info",
                     "message": f"Print on Run: wafer map printed after {test_name}",
                 })
-            self.results.append(result)
+            self._append_result(result)
             if self.snapshot_open:
                 self.pending_next_repeat = self.current_repeat < self.total_repeats
                 self.timer.stop()
@@ -1332,8 +1348,16 @@ class RunStatusDialog(QDialog):
             else:
                 self._complete()
 
+    def _append_result(self, result):
+        started = getattr(self, "_repeat_started", None)
+        if started is not None:
+            result["duration"] = format_elapsed(time.monotonic() - started)
+        self.results.append(result)
+        return result
+
     def _start_next_repeat(self):
         self.pending_next_repeat = False
+        self._repeat_started = time.monotonic()
         self.current_repeat += 1
         self.progress_value = 0
         self.progress.setValue(0)
@@ -1384,6 +1408,12 @@ class RunStatusDialog(QDialog):
         self.abort_button.setEnabled(False)
         self.snapshot_button.setText("Review Results")
         self.finish_button.setEnabled(True)
+        self._allow_close()
+
+    def _allow_close(self):
+        self.setWindowFlag(Qt.WindowCloseButtonHint, True)
+        if self.isVisible():
+            self.show()
 
     def _toggle_pause(self):
         if self.finished:
@@ -1467,7 +1497,7 @@ class RunStatusDialog(QDialog):
     def _apply_abort_selection(self, selection):
         if selection in ("Abort Entire Run", "Abort entire run"):
             self.timer.stop()
-            self.results.append(
+            self._append_result(
                 generate_inspection_result(
                     self.recipe,
                     self.setup,
@@ -1481,11 +1511,12 @@ class RunStatusDialog(QDialog):
             self.snapshot_button.setEnabled(False)
             self.abort_button.setEnabled(False)
             self.finish_button.setEnabled(True)
+            self._allow_close()
         elif selection in (
             "Abort Current Wafer/Repeat and Continue",
             "Abort this Wafer/Repeat and continue with next Wafer/Repeat",
         ):
-            self.results.append(
+            self._append_result(
                 generate_inspection_result(
                     self.recipe,
                     self.setup,
@@ -1507,7 +1538,7 @@ class RunStatusDialog(QDialog):
             self.setup["transfer_hi_res"] = False
             self.message.setText("Hi-Res image grab disabled; inspection continues.")
         else:
-            self.results.append(
+            self._append_result(
                 generate_inspection_result(
                     self.recipe,
                     self.setup,
@@ -1620,7 +1651,7 @@ class RunStatusDialog(QDialog):
             "level": "Error",
             "message": result["failure_reason"],
         })
-        self.results.append(result)
+        self._append_result(result)
         self._append_log(f"Wafer unloaded after {label} failure. Continuing with the next wafer.")
         if self.current_repeat < self.total_repeats:
             self.current_repeat += 1
@@ -1648,36 +1679,17 @@ class RunStatusDialog(QDialog):
             "level": "Error",
             "message": result["failure_reason"],
         })
-        self.results.append(result)
+        self._append_result(result)
         self._complete()
         self.message.setText(f"Inspection failed: {label} was not recovered.")
         return False
 
     def closeEvent(self, event):
-        if self.finished:
-            event.accept()
-            return
-        answer = QMessageBox.question(
-            self,
-            "Run in Progress",
-            "Abort the active inspection run and close this window?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer == QMessageBox.Yes:
-            self.timer.stop()
-            self.results.append(
-                generate_inspection_result(
-                    self.recipe,
-                    self.setup,
-                    repeat_index=self.current_repeat,
-                    status="Aborted",
-                )
-            )
-            self.finished = True
-            event.accept()
-        else:
+        if not self.finished:
             event.ignore()
+            return
+        self.timer.stop()
+        event.accept()
 
 
 class JobSetupDialog(QDialog):
@@ -1728,8 +1740,12 @@ class JobSetupDialog(QDialog):
             or (self.job or {}).get("material_associated")
             or (self.job or {}).get("status") == "Running"
         )
+        self._repeat_overridden = False
+        self._slot_clipboard = None
+        self.lot_option_checks = {}
+        self._browsed_lots = set()
         self.setWindowTitle(self.PAGE_TITLES[0])
-        self.resize(980, 640)
+        self.resize(960, 900)
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
@@ -1770,6 +1786,7 @@ class JobSetupDialog(QDialog):
                 self.available_recipe, self.inspection_list, self.primary, self.material,
                 self.cassette, self.cassette_mode, self.slot_order, self.slot_order_edit, self.use_map, self.map_table,
                 self.repeat_count, self.read_wafer_id, self.plan_table, self.lot_table,
+                self.browse_lot_button,
                 self.auto_transfer, self.transfer_patches, self.transfer_hi_res, self.instant_review,
                 self.inspection_name, self.inspection_table, self.add_button, self.delete_button,
                 self.reset_button, self.browse_button, self.all_tests, self.all_slots, self.add_inspection_button,
@@ -1800,12 +1817,19 @@ class JobSetupDialog(QDialog):
         name_row = QHBoxLayout()
         name_row.addWidget(QLabel("Inspection Name"))
         self.inspection_name = QLineEdit()
-        self.inspection_name.textChanged.connect(lambda *_args: self._update_add_enabled())
+        self.inspection_name.setPlaceholderText("Type a recipe name")
+        self.inspection_name.textChanged.connect(self._inspection_name_changed)
         self.browse_button = QPushButton("Browse...")
         self.browse_button.clicked.connect(self._browse_inspection)
         name_row.addWidget(self.inspection_name, 1)
         name_row.addWidget(self.browse_button)
         group_layout.addLayout(name_row)
+        self.inspection_matches = QListWidget()
+        self.inspection_matches.setMaximumHeight(120)
+        self.inspection_matches.hide()
+        self.inspection_matches.itemClicked.connect(self._choose_inspection_match)
+        group_layout.addWidget(self.inspection_matches)
+        self._filling_inspection_name = False
         command_row = QHBoxLayout()
         command_row.addStretch(1)
         self.add_button = QPushButton("Add to List")
@@ -1849,13 +1873,7 @@ class JobSetupDialog(QDialog):
             return requested
         known = {recipe.get("id") for recipe in self.recipes}
         cached = [item for item in type(self)._inspection_cache_ids if item in known]
-        if cached:
-            return set(cached)
-        if self.recipes:
-            first = self.recipes[0].get("id")
-            type(self)._inspection_cache_ids = [first]
-            return {first}
-        return set()
+        return set(cached)
 
     def _cassette_page(self):
         page = QWidget()
@@ -1863,9 +1881,11 @@ class JobSetupDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("Use Cassette"))
         self.cassette_mode = QComboBox()
-        self.cassette_mode.addItems(["Use Material ID", "Port 1", "Port 2", "Pod 1"])
+        self.cassette_mode.addItems(["Use Material ID", "Port 1", "Port 2"])
         saved_mode = (self.job or {}).get("cassette_mode")
-        if saved_mode:
+        if saved_mode == "Pod 1":
+            saved_mode = "Port 1"
+        if saved_mode in ("Use Material ID", "Port 1", "Port 2"):
             self.cassette_mode.setCurrentText(saved_mode)
         elif (self.job or {}).get("material_id") or not self.job or (self.job or {}).get("status") == "Waiting for Material":
             self.cassette_mode.setCurrentText("Use Material ID")
@@ -1949,14 +1969,31 @@ class JobSetupDialog(QDialog):
         self.read_wafer_id.setChecked(bool((self.job or {}).get("read_wafer_id", False)))
         self.read_wafer_id.setVisible(self.wafer_id_system and self.wafer_id_read_enable)
         top.addWidget(self.read_wafer_id, 2, 0, 1, 2)
-        group_layout.addLayout(top)
-        self.repeat_count = QSpinBox(page)
+        self.repeat_count_label = QLabel("Repeat Count")
+        self.repeat_count = QSpinBox()
         self.repeat_count.setRange(1, 999)
-        self.repeat_count.setValue(int((self.job or {}).get("setup", {}).get("repeat_count", 1)))
-        self.repeat_count.hide()
+        self.repeat_count.setFixedWidth(64)
+        self.repeat_count.setValue(max(1, int((self.job or {}).get("setup", {}).get("repeat_count", 1) or 1)))
+        self.repeat_count.valueChanged.connect(self._apply_master_repeat)
+        top.addWidget(self.repeat_count_label, 2, 2)
+        top.addWidget(self.repeat_count, 2, 3)
+        group_layout.addLayout(top)
         self.plan_table = QTableWidget()
         self.plan_table.verticalHeader().setVisible(False)
+        self.plan_table.verticalHeader().setDefaultSectionSize(22)
+        self.plan_table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.plan_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.plan_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.plan_table.setWordWrap(False)
+        self.plan_table.setStyleSheet(
+            "QTableWidget::item { padding: 0px; }"
+            "QLineEdit, QComboBox { min-height: 16px; max-height: 18px; padding: 0 2px; }"
+        )
+        self.plan_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.plan_table.customContextMenuRequested.connect(self._lot_plan_menu)
+        self.plan_table.horizontalHeader().setContextMenuPolicy(Qt.CustomContextMenu)
+        self.plan_table.horizontalHeader().customContextMenuRequested.connect(self._test_header_menu)
         group_layout.addWidget(self.plan_table, 1)
         commands = QHBoxLayout()
         self.advanced_button = QPushButton("Show Advanced Columns >>")
@@ -1976,28 +2013,66 @@ class JobSetupDialog(QDialog):
     def _lot_id_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        self.lot_table = QTableWidget(0, 3)
-        self.lot_table.setHorizontalHeaderLabels(["Inspection", "Lot ID", "Result File Action"])
-        self.lot_table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.lot_table, 1)
+        self.lot_map_group = QGroupBox("Inspection - Lot ID Map")
+        group_layout = QVBoxLayout(self.lot_map_group)
+        group_layout.addWidget(QLabel(
+            "Enter Lot ID for each inspection or double click on the selected row to browse for Lot Ids."
+        ))
+        self.lot_table = QTableWidget(0, 7)
+        self.lot_table.setHorizontalHeaderLabels([
+            "Inspection",
+            "Lot ID",
+            "Result File Action",
+            "Auto Transfer",
+            "Transfer Patches",
+            "Transfer Hi-Res",
+            "Instant Review",
+        ])
+        self.lot_table.verticalHeader().setVisible(True)
+        self.lot_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.lot_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.lot_table.itemDoubleClicked.connect(self._browse_lot_id)
+        header = self.lot_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        group_layout.addWidget(self.lot_table, 1)
+        layout.addWidget(self.lot_map_group, 1)
         setup = (self.job or {}).get("setup", {})
+        settings = QGroupBox("Job Settings For All Lots")
+        grid = QGridLayout(settings)
         self.auto_transfer = QCheckBox("Auto Transfer")
         self.auto_transfer.setChecked(bool(setup.get("auto_transfer", True)))
         self.transfer_patches = QCheckBox("Transfer Patches")
         self.transfer_patches.setChecked(bool(setup.get("transfer_patches", False)))
-        self.transfer_hi_res = QCheckBox("Transfer Hi-Res Images")
-        self.transfer_hi_res.setChecked(bool(setup.get("transfer_hi_res", False)))
         self.instant_review = QCheckBox("Instant Review")
         self.instant_review.setChecked(bool(setup.get("instant_review", False)))
-        options = QHBoxLayout()
-        for control in (self.auto_transfer, self.transfer_patches, self.transfer_hi_res, self.instant_review):
-            options.addWidget(control)
-        options.addStretch(1)
-        layout.addLayout(options)
+        self.transfer_hi_res = QCheckBox("Transfer Hi-Res Images")
+        self.transfer_hi_res.setChecked(bool(setup.get("transfer_hi_res", False)))
+        grid.addWidget(self.auto_transfer, 0, 0)
+        grid.addWidget(self.transfer_patches, 0, 1)
+        grid.addWidget(self.instant_review, 1, 0)
+        grid.addWidget(self.transfer_hi_res, 1, 1)
+        bottom = QHBoxLayout()
+        bottom.addWidget(settings)
+        bottom.addStretch(1)
+        browse_column = QVBoxLayout()
+        browse_column.addWidget(QLabel("Browse for existing Lot Ids"))
+        self.browse_lot_button = QPushButton("Browse...")
+        self.browse_lot_button.clicked.connect(self._browse_lot_id)
+        browse_column.addWidget(self.browse_lot_button, 0, Qt.AlignRight)
+        bottom.addLayout(browse_column)
+        layout.addLayout(bottom)
         self.transfer_requirements = QLabel()
         self.transfer_requirements.setWordWrap(True)
         self.transfer_requirements.setStyleSheet("color: #555149;")
         layout.addWidget(self.transfer_requirements)
+        for key, box in (
+            ("auto_transfer", self.auto_transfer),
+            ("transfer_patches", self.transfer_patches),
+            ("transfer_hi_res", self.transfer_hi_res),
+            ("instant_review", self.instant_review),
+        ):
+            box.toggled.connect(lambda checked, option=key: self._apply_lot_option(option, checked))
         return page
 
     def _selected_recipes(self):
@@ -2024,6 +2099,111 @@ class JobSetupDialog(QDialog):
             if raw == self._recipe_path(recipe) or raw.lower() == str(recipe.get("inspection") or "").lower():
                 return recipe
         return None
+
+    def _fuzzy_recipe_score(self, recipe, query):
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return 0
+        fields = [
+            str(recipe.get("inspection") or ""),
+            str(recipe.get("device") or ""),
+            str(recipe.get("step") or ""),
+            self._recipe_path(recipe),
+        ]
+        best = 0
+        for field in fields:
+            lowered = field.lower()
+            if not lowered:
+                continue
+            if lowered == needle:
+                best = max(best, 300)
+            elif lowered.startswith(needle):
+                best = max(best, 200)
+            elif needle in lowered:
+                best = max(best, 120 - lowered.find(needle))
+            elif self._fuzzy_subsequence(needle, lowered):
+                best = max(best, 40)
+        return best
+
+    @staticmethod
+    def _fuzzy_subsequence(needle, haystack):
+        index = 0
+        for char in needle:
+            index = haystack.find(char, index)
+            if index < 0:
+                return False
+            index += 1
+        return True
+
+    def _set_inspection_name(self, text):
+        self._filling_inspection_name = True
+        self.inspection_name.setText(text)
+        if hasattr(self, "inspection_matches"):
+            self.inspection_matches.hide()
+        self._filling_inspection_name = False
+        self._update_add_enabled()
+
+    def _inspection_name_changed(self, text):
+        self._update_add_enabled()
+        if self._filling_inspection_name or not hasattr(self, "inspection_matches"):
+            return
+        self._show_inspection_matches(text)
+
+    def _show_inspection_matches(self, text):
+        query = str(text or "").strip()
+        self.inspection_matches.clear()
+        if not query:
+            self.inspection_matches.hide()
+            return
+        ranked = [
+            (self._fuzzy_recipe_score(recipe, query), recipe)
+            for recipe in self.recipes
+        ]
+        ranked = [item for item in ranked if item[0] > 0]
+        ranked.sort(key=lambda item: (-item[0], str(item[1].get("inspection") or "").lower()))
+        if not ranked:
+            self.inspection_matches.hide()
+            return
+        for _score, recipe in ranked[:12]:
+            item = QListWidgetItem(self._recipe_path(recipe))
+            item.setData(Qt.UserRole, recipe.get("id"))
+            self.inspection_matches.addItem(item)
+        self.inspection_matches.show()
+
+    def _choose_inspection_match(self, item):
+        if item is None:
+            return
+        recipe_id = item.data(Qt.UserRole)
+        recipe = next((recipe for recipe in self.recipes if recipe.get("id") == recipe_id), None)
+        if recipe is None:
+            return
+        self._set_inspection_name(self._recipe_path(recipe))
+
+    def _attached_recipe_store(self):
+        widget = self.parent()
+        while widget is not None:
+            store = getattr(widget, "recipe_store", None) or getattr(widget, "store", None)
+            if store is not None and hasattr(store, "list_recipes") and hasattr(store, "recipes_root"):
+                return store
+            widget = widget.parent() if hasattr(widget, "parent") else None
+        return None
+
+    def _adopt_browsed_recipe(self, chosen):
+        recipe = {
+            "id": chosen.get("id") or str(chosen.get("path") or chosen.get("inspection") or "browsed"),
+            "inspection": chosen.get("inspection") or "New",
+            "device": chosen.get("device", ""),
+            "step": chosen.get("step", ""),
+            "status": chosen.get("status") or "Valid",
+            "tests": chosen.get("tests") or [{"name": "Test 1", "mode": "Random"}],
+        }
+        self.recipes.append(recipe)
+        item = QListWidgetItem(recipe["inspection"])
+        item.setData(Qt.UserRole, recipe["id"])
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Unchecked)
+        self.inspection_list.addItem(item)
+        return recipe
 
     def _check_recipe(self, recipe_id, checked):
         for row in range(self.inspection_list.count()):
@@ -2074,27 +2254,28 @@ class JobSetupDialog(QDialog):
         self._selected_changed()
 
     def _browse_inspection(self):
-        filename, _selected = QFileDialog.getOpenFileName(self, "Open Inspection", "", "Inspection (*)")
-        if not filename:
+        from ..select_inspection import OpenInspectionRecipeDialog
+
+        store = self._attached_recipe_store()
+        dialog = OpenInspectionRecipeDialog(
+            self,
+            recipe_store=store,
+            recipe=self._recipe() or None,
+            recipes=None if store is not None else [dict(item) for item in self.recipes],
+            bind_folders=store is not None,
+        )
+        if _exec(dialog) != QDialog.Accepted or not getattr(dialog, "selected_recipe", None):
             return
-        path = Path(filename)
-        recipe = self._recipe_from_name(path.stem)
+        chosen = dialog.selected_recipe
+        recipe = next(
+            (item for item in self.recipes if chosen.get("id") and item.get("id") == chosen.get("id")),
+            None,
+        )
         if recipe is None:
-            recipe = {
-                "id": str(path),
-                "inspection": path.stem,
-                "device": path.parent.parent.name if path.parent.parent != path.parent else "",
-                "step": path.parent.name,
-                "status": "Valid",
-                "tests": [{"name": "Test 1", "mode": "Random"}],
-            }
-            self.recipes.append(recipe)
-            item = QListWidgetItem(recipe["inspection"])
-            item.setData(Qt.UserRole, recipe["id"])
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Unchecked)
-            self.inspection_list.addItem(item)
-        self.inspection_name.setText(self._recipe_path(recipe))
+            recipe = self._recipe_from_name(chosen.get("inspection")) or self._recipe_from_name(self._recipe_path(chosen))
+        if recipe is None:
+            recipe = self._adopt_browsed_recipe(chosen)
+        self._set_inspection_name(self._recipe_path(recipe))
         self._add_inspection()
 
     def _inspection_menu(self, position):
@@ -2144,7 +2325,7 @@ class JobSetupDialog(QDialog):
                 select_row = row
         if selected:
             self.inspection_table.selectRow(select_row)
-            self.inspection_name.setText(self._recipe_path(selected[select_row]))
+            self._set_inspection_name(self._recipe_path(selected[select_row]))
         self.inspection_table.blockSignals(False)
         self._update_add_enabled()
 
@@ -2161,7 +2342,7 @@ class JobSetupDialog(QDialog):
             self.primary.setCurrentIndex(index)
         recipe = next((item for item in self.recipes if item.get("id") == recipe_id), None)
         if recipe is not None:
-            self.inspection_name.setText(self._recipe_path(recipe))
+            self._set_inspection_name(self._recipe_path(recipe))
         self._updating = False
         self._update_add_enabled()
 
@@ -2245,25 +2426,21 @@ class JobSetupDialog(QDialog):
         self.plan_test_columns = test_columns
         test_count = max((len(self._recipe_tests(recipe)) for recipe in selected), default=0)
         self.plan_table.setColumnCount(6 + test_count)
+        for column in range(self.plan_table.columnCount()):
+            self.plan_table.setColumnHidden(column, False)
         self.plan_table.setRowCount(25)
         headers = ["Slot", "", "Wafer Id", "Run Order", "Inspection"]
         headers.extend(str(index) for index in range(1, test_count + 1))
         headers.append("Repeat")
         self.plan_table.setHorizontalHeaderLabels(headers)
         self.plan_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.plan_table.setWordWrap(False)
         header = self.plan_table.horizontalHeader()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        header.setMinimumSectionSize(22)
         self.test_column = 5
         self.repeat_column = 5 + test_count
-        for index in range(test_count):
-            header.setSectionResizeMode(self.test_column + index, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(self.repeat_column, QHeaderView.ResizeToContents)
         self.plan_table.setColumnHidden(self.repeat_column, not self._advanced)
         self.plan_checks = {}
         self.plan_wafer_ids = {}
@@ -2278,7 +2455,12 @@ class JobSetupDialog(QDialog):
             self.all_slots.addItem("")
             for recipe in selected:
                 self.all_slots.addItem(recipe.get("inspection", "New"), recipe.get("id"))
+            self.all_slots.setCurrentIndex(0)
             self.all_slots.blockSignals(False)
+        if not self._repeat_overridden:
+            self.repeat_count.blockSignals(True)
+            self.repeat_count.setValue(self._default_repeat_count())
+            self.repeat_count.blockSignals(False)
         for row, slot in enumerate(range(25, 0, -1)):
             stored = previous.get(slot, {})
             use = QCheckBox(self)
@@ -2288,6 +2470,10 @@ class JobSetupDialog(QDialog):
             if self.wafer_loaded and self.loaded_slot:
                 use.setEnabled(slot == self.loaded_slot and not self.read_only)
                 use.setChecked(slot == self.loaded_slot)
+            elif self.present_slots:
+                use.setEnabled(slot in self.present_slots and not self.read_only)
+                if slot not in self.present_slots:
+                    use.setChecked(False)
             use.blockSignals(False)
             use.toggled.connect(lambda _checked, s=slot: self._slot_toggled(s))
             self.plan_checks[slot] = use
@@ -2302,6 +2488,9 @@ class JobSetupDialog(QDialog):
                 presence.setPixmap(self._wafer_icon(loaded_here).pixmap(14, 14))
             self.plan_table.setCellWidget(row, 1, presence)
             wafer_id = QLineEdit(str(stored.get("wafer_id", "")))
+            wafer_id.setMinimumWidth(0)
+            has_wafer = loaded_here or slot in self.present_slots or not (self.present_slots or self.wafer_loaded)
+            wafer_id.setEnabled(has_wafer and not self.read_only)
             self.plan_wafer_ids[slot] = wafer_id
             self.plan_table.setCellWidget(row, 2, wafer_id)
             order = QLabel("")
@@ -2309,20 +2498,29 @@ class JobSetupDialog(QDialog):
             self.plan_run_orders[slot] = order
             self.plan_table.setCellWidget(row, 3, order)
             inspection = QComboBox()
+            inspection.setMinimumWidth(0)
+            inspection.setMinimumContentsLength(0)
+            size_policy = getattr(getattr(QComboBox, "SizeAdjustPolicy", QComboBox), "AdjustToMinimumContentsLengthWithIcon", None)
+            if size_policy is not None:
+                inspection.setSizeAdjustPolicy(size_policy)
             stored_ids = list(stored.get("inspection_ids") or [])
             inspection.blockSignals(True)
+            inspection.addItem("", None)
             for recipe in selected:
                 inspection.addItem(recipe.get("inspection", "New"), recipe.get("id"))
-            if stored_ids:
+            if has_wafer and stored_ids:
                 found = inspection.findData(stored_ids[0])
                 if found >= 0:
                     inspection.setCurrentIndex(found)
+            else:
+                inspection.setCurrentIndex(0)
+            inspection.setEnabled(has_wafer and not self.read_only)
             inspection.blockSignals(False)
             inspection.currentIndexChanged.connect(lambda _index, s=slot: self._slot_inspection_changed(s))
             self.plan_inspections[slot] = inspection
             self.plan_table.setCellWidget(row, 4, inspection)
             stored_tests = stored.get("tests") or {}
-            stored_inspections = set(stored_ids or [recipe.get("id") for recipe in selected])
+            stored_inspections = set(stored_ids) if stored_ids else set()
             for recipe, test_name in test_columns:
                 check = QCheckBox(self)
                 configured = stored_tests.get(recipe.get("id"))
@@ -2332,8 +2530,13 @@ class JobSetupDialog(QDialog):
             for index in range(test_count):
                 box = QCheckBox()
                 box.toggled.connect(lambda checked, s=slot, i=index: self._visible_test_toggled(s, i, checked))
+                holder = QWidget()
+                holder_layout = QHBoxLayout(holder)
+                holder_layout.setContentsMargins(0, 0, 0, 0)
+                holder_layout.setAlignment(Qt.AlignCenter)
+                holder_layout.addWidget(box)
                 visible.append(box)
-                self.plan_table.setCellWidget(row, self.test_column + index, box)
+                self.plan_table.setCellWidget(row, self.test_column + index, holder)
             self.plan_visible_tests[slot] = visible
             self._bind_slot_tests(slot)
             repeat = QSpinBox()
@@ -2341,6 +2544,8 @@ class JobSetupDialog(QDialog):
             repeat.setValue(int(stored.get("repeat_count", self.repeat_count.value())))
             self.plan_repeats[slot] = repeat
             self.plan_table.setCellWidget(row, self.repeat_column, repeat)
+            self.plan_table.setRowHeight(row, 22)
+        self._fit_lot_plan_columns()
         if (self.job or {}).get("remote"):
             self.slot_order.setCurrentText("Random")
             sequence = ",".join(
@@ -2349,6 +2554,173 @@ class JobSetupDialog(QDialog):
             if sequence:
                 self.slot_order_edit.setText(sequence)
         self._refresh_run_order()
+
+    def _primary_repeat_count(self, recipe=None):
+        recipe = self._recipe() if recipe is None else recipe
+        plan = (recipe or {}).get("lot_plan") or {}
+        values = []
+        for value in (plan.get("repeat_counts") or {}).values():
+            try:
+                values.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if values:
+            return max(1, max(values))
+        try:
+            return max(1, int(plan.get("repeat_count", 1) or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def _default_repeat_count(self):
+        plans = (self.job or {}).get("slot_plans") or []
+        planned = []
+        for item in plans:
+            try:
+                planned.append(int(item.get("repeat_count", 1)))
+            except (TypeError, ValueError):
+                continue
+        if self.job and planned:
+            return max(1, max(planned))
+        return self._primary_repeat_count()
+
+    def _apply_master_repeat(self, value):
+        if self._updating:
+            return
+        self._repeat_overridden = True
+        for slot, repeat in getattr(self, "plan_repeats", {}).items():
+            check = self.plan_checks.get(slot)
+            if check is not None and check.isEnabled():
+                repeat.setValue(int(value))
+
+    def _slot_at_row(self, row):
+        item = self.plan_table.item(row, 0) if hasattr(self, "plan_table") else None
+        if item is None:
+            return None
+        try:
+            return int(item.text())
+        except (TypeError, ValueError):
+            return None
+
+    def _lot_plan_menu(self, position):
+        index = self.plan_table.indexAt(position)
+        if not index.isValid() or index.column() != 0:
+            return
+        slot = self._slot_at_row(index.row())
+        if slot is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Copy", lambda: self._copy_slot(slot))
+        paste = menu.addAction("Paste", lambda: self._paste_slot(slot))
+        paste.setEnabled(bool(self._slot_clipboard) and self.plan_checks[slot].isEnabled())
+        menu.addAction("Populate", lambda: self._populate_from_slot(slot))
+        menu.exec(self.plan_table.viewport().mapToGlobal(position))
+
+    def _test_header_menu(self, position):
+        if not hasattr(self, "test_column"):
+            return
+        column = self.plan_table.horizontalHeader().logicalIndexAt(position)
+        if not (self.test_column <= column < self.repeat_column):
+            return
+        index = column - self.test_column
+        menu = QMenu(self)
+        menu.addAction("Select All", lambda: self._set_test_column(index, True))
+        menu.addAction("Deselect All", lambda: self._set_test_column(index, False))
+        menu.exec(self.plan_table.horizontalHeader().mapToGlobal(position))
+
+    def _set_test_column(self, index, checked):
+        for slot, boxes in getattr(self, "plan_visible_tests", {}).items():
+            check = self.plan_checks.get(slot)
+            if check is None or not check.isEnabled() or not (0 <= index < len(boxes)):
+                continue
+            if boxes[index].isEnabled():
+                boxes[index].setChecked(bool(checked))
+
+    def _copy_slot(self, slot):
+        combo = self.plan_inspections.get(slot)
+        tests = {
+            (recipe_id, name): check.isChecked()
+            for (item_slot, recipe_id, name), check in self.plan_test_checks.items()
+            if item_slot == slot
+        }
+        self._slot_clipboard = {
+            "wafer_id": self.plan_wafer_ids[slot].text(),
+            "inspection_id": combo.currentData() if combo is not None else None,
+            "repeat_count": self.plan_repeats[slot].value(),
+            "checked": self.plan_checks[slot].isChecked(),
+            "tests": tests,
+        }
+
+    def _paste_slot(self, slot):
+        if not self._slot_clipboard or not self.plan_checks[slot].isEnabled():
+            return
+        self._write_slot_plan(slot, self._slot_clipboard)
+        self._refresh_run_order()
+
+    def _populate_from_slot(self, slot):
+        self._copy_slot(slot)
+        for other, check in self.plan_checks.items():
+            if check.isEnabled():
+                self._write_slot_plan(other, self._slot_clipboard)
+        self._refresh_run_order()
+
+    def _write_slot_plan(self, slot, clip):
+        wafer_id = self.plan_wafer_ids.get(slot)
+        if wafer_id is not None and wafer_id.isEnabled():
+            wafer_id.setText(clip.get("wafer_id", ""))
+        combo = self.plan_inspections.get(slot)
+        if combo is not None:
+            found = combo.findData(clip.get("inspection_id"))
+            if found >= 0:
+                combo.setCurrentIndex(found)
+        repeat = self.plan_repeats.get(slot)
+        if repeat is not None:
+            repeat.setValue(int(clip.get("repeat_count", 1)))
+        check = self.plan_checks.get(slot)
+        if check is not None and check.isEnabled():
+            check.setChecked(bool(clip.get("checked")))
+        for (recipe_id, name), checked in (clip.get("tests") or {}).items():
+            model = self.plan_test_checks.get((slot, recipe_id, name))
+            if model is not None:
+                model.setChecked(bool(checked))
+        self._bind_slot_tests(slot)
+
+    def _fit_lot_plan_columns(self):
+        table = getattr(self, "plan_table", None)
+        if table is None or not hasattr(self, "test_column") or getattr(self, "_fitting_plan", False):
+            return
+        self._fitting_plan = True
+        try:
+            self._apply_lot_plan_column_widths(table)
+        finally:
+            self._fitting_plan = False
+
+    def _apply_lot_plan_column_widths(self, table):
+        test_count = self.repeat_column - self.test_column
+        viewport = table.viewport().width()
+        if viewport < 240:
+            viewport = max(self.width() - 72, 760)
+        slot_w, presence_w, order_w, test_w = 40, 24, 68, 34
+        repeat_hidden = table.isColumnHidden(self.repeat_column)
+        repeat_w = 0 if repeat_hidden else 58
+        fixed = slot_w + presence_w + order_w + (test_w * test_count) + repeat_w
+        remain = max(viewport - fixed - 4, 180)
+        wafer_w = max(72, remain * 2 // 5)
+        inspection_w = remain - wafer_w
+        header = table.horizontalHeader()
+        for column in range(table.columnCount()):
+            header.setSectionResizeMode(column, QHeaderView.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        table.setColumnWidth(0, slot_w)
+        table.setColumnWidth(1, presence_w)
+        table.setColumnWidth(2, wafer_w)
+        table.setColumnWidth(3, order_w)
+        table.setColumnWidth(4, max(inspection_w, 120))
+        for index in range(test_count):
+            table.setColumnWidth(self.test_column + index, max(test_w, 36))
+        if not repeat_hidden:
+            table.setColumnWidth(self.repeat_column, repeat_w)
+        header_height = header.height() or header.sizeHint().height() or 24
+        table.setFixedHeight(header_height + (22 * table.rowCount()) + 2)
 
     def _wafer_icon(self, loaded):
         pixmap = QPixmap(14, 14)
@@ -2435,17 +2807,20 @@ class JobSetupDialog(QDialog):
             return
         self._updating = True
         for slot, check in self.plan_checks.items():
-            if not check.isEnabled():
-                continue
-            allowed = not self.present_slots or slot in self.present_slots or (self.wafer_loaded and slot == self.loaded_slot)
+            combo = self.plan_inspections.get(slot)
+            allowed = check.isEnabled() and (
+                slot in self.present_slots or (self.wafer_loaded and slot == self.loaded_slot) or not (self.present_slots or self.wafer_loaded)
+            )
             if not allowed:
+                if combo is not None:
+                    combo.setCurrentIndex(0)
                 continue
             check.setChecked(True)
-            combo = self.plan_inspections.get(slot)
             if combo is not None:
                 found = combo.findData(recipe_id)
                 if found >= 0:
                     combo.setCurrentIndex(found)
+            self._bind_slot_tests(slot)
         self._updating = False
         self._apply_all_tests(self.all_tests.isChecked())
         self._refresh_run_order()
@@ -2519,22 +2894,13 @@ class JobSetupDialog(QDialog):
         self._bind_slot_tests(slot)
 
     def _add_inspection_batch(self):
-        menu = QMenu(self)
-        listed = {item.get("id") for item in self._selected_recipes()}
-        for recipe in self.recipes:
-            if recipe.get("id") in listed:
-                continue
-            menu.addAction(
-                recipe.get("inspection", "New"),
-                lambda _checked=False, recipe_id=recipe.get("id"): self._check_recipe(recipe_id, True),
-            )
-        if menu.actions():
-            menu.exec(self.add_inspection_button.mapToGlobal(self.add_inspection_button.rect().bottomLeft()))
+        self._browse_inspection()
 
     def _toggle_advanced(self):
         self._advanced = not self._advanced
         if hasattr(self, "repeat_column"):
             self.plan_table.setColumnHidden(self.repeat_column, not self._advanced)
+            self._fit_lot_plan_columns()
         self.advanced_button.setText("Hide Advanced Columns <<" if self._advanced else "Show Advanced Columns >>")
 
     def _cassette_mode_changed(self, text):
@@ -2576,31 +2942,131 @@ class JobSetupDialog(QDialog):
     def showEvent(self, event):  # noqa: N802 - Qt override
         super().showEvent(event)
         self._place_map_checkbox()
+        self._fit_lot_plan_columns()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt override
         super().resizeEvent(event)
         self._place_map_checkbox()
+        self._fit_lot_plan_columns()
 
     def _place_map_checkbox(self):
         return
+
+    def _centered_check(self, box):
+        holder = QWidget()
+        holder_layout = QHBoxLayout(holder)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setAlignment(Qt.AlignCenter)
+        holder_layout.addWidget(box)
+        return holder
+
+    def _apply_lot_option(self, key, checked):
+        if self._updating:
+            return
+        self._updating = True
+        for checks in self.lot_option_checks.values():
+            box = checks.get(key)
+            if box is not None:
+                box.setChecked(bool(checked))
+        self._updating = False
+
+    def _lot_option_checked(self, recipe_id, key):
+        box = (self.lot_option_checks.get(recipe_id) or {}).get(key)
+        if box is not None:
+            return box.isChecked()
+        return bool(getattr(self, key, None) and getattr(self, key).isChecked())
+
+    def _sync_lot_option_group(self, key):
+        if self._updating:
+            return
+        boxes = [
+            checks.get(key)
+            for checks in self.lot_option_checks.values()
+            if checks.get(key) is not None
+        ]
+        group = getattr(self, key, None)
+        if group is None or not boxes:
+            return
+        group.blockSignals(True)
+        group.setChecked(all(box.isChecked() for box in boxes))
+        group.blockSignals(False)
 
     def _rebuild_lot_ids(self, selected):
         if not hasattr(self, "lot_table"):
             return
         existing = (self.job or {}).get("lot_ids") or {}
+        saved_actions = (self.job or {}).get("result_file_actions") or {}
+        saved_options = (self.job or {}).get("inspection_options") or {}
         fallback = (self.job or {}).get("setup", {}).get("lot_id", "")
+        self.lot_option_checks = {}
         self.lot_table.setRowCount(0)
+        option_keys = ("auto_transfer", "transfer_patches", "transfer_hi_res", "instant_review")
         for recipe in selected:
             row = self.lot_table.rowCount()
             self.lot_table.insertRow(row)
-            name = QTableWidgetItem(recipe.get("inspection", "New"))
+            path = "\\".join(
+                part for part in (recipe.get("device"), recipe.get("step"), recipe.get("inspection", "New")) if part
+            )
+            name = QTableWidgetItem(path or recipe.get("inspection", "New"))
             name.setData(Qt.UserRole, recipe.get("id"))
             name.setFlags(name.flags() & ~Qt.ItemIsEditable)
             self.lot_table.setItem(row, 0, name)
-            self.lot_table.setItem(row, 1, QTableWidgetItem(str(existing.get(recipe.get("id"), fallback))))
+            lot_text = str(existing.get(recipe.get("id"), fallback))
+            lot_item = QTableWidgetItem(lot_text)
+            lot_item.setFlags((lot_item.flags() | Qt.ItemIsEnabled | Qt.ItemIsSelectable) & ~Qt.ItemIsEditable)
+            lot_field = QLineEdit(lot_text)
+            lot_field.setFrame(False)
+            lot_field.setReadOnly(self.read_only)
+            lot_field.textChanged.connect(lambda value, item=lot_item: item.setText(value))
+            self.lot_table.setItem(row, 1, lot_item)
+            self.lot_table.setCellWidget(row, 1, lot_field)
             action = QComboBox()
             action.addItems(["Create New", "Overwrite", "Append"])
+            stored_action = saved_actions.get(recipe.get("id"))
+            if stored_action:
+                found = action.findText(stored_action)
+                if found >= 0:
+                    action.setCurrentIndex(found)
             self.lot_table.setCellWidget(row, 2, action)
+            options = saved_options.get(recipe.get("id")) or {}
+            self.lot_option_checks[recipe.get("id")] = {}
+            for column, key in enumerate(option_keys, start=3):
+                box = QCheckBox()
+                box.setChecked(bool(options.get(key, getattr(self, key).isChecked())))
+                box.toggled.connect(lambda _checked, option=key: self._sync_lot_option_group(option))
+                self.lot_option_checks[recipe.get("id")][key] = box
+                self.lot_table.setCellWidget(row, column, self._centered_check(box))
+
+    def _browse_lot_id(self, *_args):
+        if self.read_only or not hasattr(self, "lot_table"):
+            return
+        row = self.lot_table.currentRow()
+        if row < 0 and self.lot_table.rowCount():
+            self.lot_table.selectRow(0)
+            row = 0
+        if row < 0:
+            return
+        results = []
+        parent = self.parent()
+        store = getattr(parent, "store", None) or getattr(parent, "recipe_store", None)
+        if store is not None and hasattr(store, "result_summaries"):
+            results = store.result_summaries()
+        elif store is not None and hasattr(store, "list_results"):
+            results = store.list_results()
+        dialog = RunLotResultsDialog(results, self)
+        if _exec(dialog) != QDialog.Accepted or not dialog.selected_lot_id:
+            return
+        lot_item = self.lot_table.item(row, 1)
+        if lot_item is not None:
+            lot_item.setText(dialog.selected_lot_id)
+        lot_field = self.lot_table.cellWidget(row, 1)
+        if isinstance(lot_field, QLineEdit):
+            lot_field.setText(dialog.selected_lot_id)
+        action = self.lot_table.cellWidget(row, 2)
+        if action is not None:
+            action.setCurrentText("Overwrite")
+        recipe_id = self.lot_table.item(row, 0).data(Qt.UserRole)
+        self._browsed_lots.add(recipe_id)
 
     def _visible_pages(self):
         pages = [0, 1, 2, 3]
@@ -2649,8 +3115,8 @@ class JobSetupDialog(QDialog):
         messages = {
             0: "Add inspections to the list. The highlighted inspection is the primary inspection and runs first. The list is kept until Reset List or the program exits.",
             1: "Choose Use Material ID or a cassette. Select Use this Map to mark the slots expected to contain wafers. A loaded cassette that does not match that map is unloaded.",
-            2: "Choose the cassette, slots, wafer IDs, and inspections. Slot order follows JOB_RUN_ORDER unless you enter a random order. Run order is assigned from that sequence.",
-            3: "Enter a Lot ID for each inspection.",
+            2: "Select inspections and tests for each wafer. Repeat Count applies to every selected slot. Right-click a slot number to Copy, Paste, or Populate. Right-click a test heading to Select All or Deselect All. Wafer IDs for empty slots are disabled.",
+            3: "Enter a Lot ID for each inspection. Result File Action shows whether the results file is created, overwritten, or appended. Job Settings For All Lots apply Auto Transfer, Transfer Patches, Transfer Hi-Res Images, and Instant Review to every inspection.",
         }
         QMessageBox.information(self, "Help", messages.get(self.tabs.currentIndex(), "Job Setup Wizard"))
 
@@ -2689,6 +3155,13 @@ class JobSetupDialog(QDialog):
                 return
             lot_ids[recipe_id] = lot_id
             result_actions[recipe_id] = self.lot_table.cellWidget(row, 2).currentText()
+        inspection_options = {
+            recipe_id: {
+                key: self._lot_option_checked(recipe_id, key)
+                for key in ("auto_transfer", "transfer_patches", "transfer_hi_res", "instant_review")
+            }
+            for recipe_id in lot_ids
+        }
         slot_plans = []
         for slot in self._ordered_slots():
             if not self.plan_checks[slot].isChecked():
@@ -2722,12 +3195,12 @@ class JobSetupDialog(QDialog):
             self.validation.setText("Select at least one wafer slot and inspection test")
             self.tabs.setCurrentIndex(2)
             return
-        transfer_setup = {
-            "transfer_patches": self.transfer_patches.isChecked(),
-            "transfer_hi_res": self.transfer_hi_res.isChecked(),
-        }
         transfer_errors = []
         for selected_recipe in selected:
+            transfer_setup = {
+                "transfer_patches": self._lot_option_checked(selected_recipe.get("id"), "transfer_patches"),
+                "transfer_hi_res": self._lot_option_checked(selected_recipe.get("id"), "transfer_hi_res"),
+            }
             selected_test_names = sorted({
                 test_name
                 for plan in slot_plans
@@ -2750,10 +3223,10 @@ class JobSetupDialog(QDialog):
             "lot_id": lot_ids[recipe.get("id")],
             "repeat_test": any(item["repeat_count"] > 1 for item in slot_plans),
             "repeat_count": max(item["repeat_count"] for item in slot_plans),
-            "auto_transfer": self.auto_transfer.isChecked(),
-            "transfer_patches": self.transfer_patches.isChecked(),
-            "transfer_hi_res": self.transfer_hi_res.isChecked(),
-            "instant_review": self.instant_review.isChecked(),
+            "auto_transfer": self._lot_option_checked(recipe.get("id"), "auto_transfer"),
+            "transfer_patches": self._lot_option_checked(recipe.get("id"), "transfer_patches"),
+            "transfer_hi_res": self._lot_option_checked(recipe.get("id"), "transfer_hi_res"),
+            "instant_review": self._lot_option_checked(recipe.get("id"), "instant_review"),
         })
         inspection_ids = [item.get("id") for item in selected]
         material = self.material.text().strip()
@@ -2782,6 +3255,7 @@ class JobSetupDialog(QDialog):
             "cassette": cassette,
             "cassette_mode": mode,
             "slots": [item["slot"] for item in slot_plans],
+            "cassette_slots": sorted(self.present_slots),
             "slot_order": self.slot_order.currentText(),
             "slot_sequence": self.slot_order_edit.text().strip(),
             "slot_plans": slot_plans,
@@ -2790,6 +3264,8 @@ class JobSetupDialog(QDialog):
             "read_wafer_id": self.read_wafer_id.isChecked() and not self.read_wafer_id.isHidden(),
             "lot_ids": lot_ids,
             "result_file_actions": result_actions,
+            "inspection_options": inspection_options,
+            "confirm_result_action": bool(self._browsed_lots),
             "setup": setup,
             "status": status,
         })
@@ -2797,68 +3273,163 @@ class JobSetupDialog(QDialog):
         self.accept()
 
 
+def lot_result_file_name(result):
+    """Lot Results file name shown in Open Lot Result and Select Lot."""
+    explicit = result.get("file_name") or result.get("result_file") or result.get("path") or ""
+    if explicit:
+        return Path(str(explicit)).name
+    lot = str(result.get("lot_id") or "LotResult").strip() or "LotResult"
+    wafer = str(result.get("wafer_id") or "").strip()
+    stem = f"{lot}_{wafer}" if wafer else lot
+    return f"{stem}.001"
+
+
 class RunLogDialog(QDialog):
+    """Current Log viewer. Figure 9-21."""
+
+    COLUMNS = (
+        "Message",
+        "Time stamp",
+        "Application",
+        "Category",
+        "Thread",
+        "User",
+        "Error Code",
+        "Machine",
+    )
+
     def __init__(self, title, entries, parent=None):
         super().__init__(parent)
         self.log_title = title
         self.entries = deepcopy(entries)
         self.printed_path = ""
-        self.setWindowTitle("Run Log")
-        self.resize(720, 430)
+        self.printed_text = ""
+        self.setWindowTitle("KLA-Tencor Log Viewer [Connected to - localhost]")
+        self.resize(980, 560)
         layout = QVBoxLayout(self)
+        menu = QMenuBar(self)
+        file_menu = menu.addMenu("File")
+        file_menu.addAction("Print...", self._print)
+        file_menu.addAction("Print View", self._print)
+        edit_menu = menu.addMenu("Edit")
+        edit_menu.addAction("Copy", self._copy_selection)
+        menu.addMenu("View")
+        menu.addMenu("Computer")
+        menu.addMenu("Tools")
+        help_menu = menu.addMenu("Help")
+        help_menu.addAction("About Log Viewer", self._about)
+        layout.setMenuBar(menu)
         heading = QLabel(title)
         heading.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.heading = heading
         layout.addWidget(heading)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Time", "Level", "Message"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        for entry in entries:
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.verticalHeader().setVisible(True)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for entry in self.entries:
             row = self.table.rowCount()
             self.table.insertRow(row)
-            self.table.setItem(row, 0, QTableWidgetItem(str(entry.get("time", ""))))
-            self.table.setItem(row, 1, QTableWidgetItem(str(entry.get("level", "Info"))))
-            self.table.setItem(row, 2, QTableWidgetItem(str(entry.get("message", ""))))
+            for column, value in enumerate(self._entry_values(entry)):
+                self.table.setItem(row, column, QTableWidgetItem(value))
         layout.addWidget(self.table, 1)
-        print_button = QPushButton("Print...")
-        print_button.clicked.connect(self._print)
-        close = QPushButton("Close")
-        close.clicked.connect(self.accept)
+        self.print_button = QPushButton("Print")
+        self.print_button.clicked.connect(self._print)
+        self.ok_button = QPushButton("OK")
+        self.ok_button.clicked.connect(self.accept)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(print_button)
-        row.addWidget(close)
+        row.addWidget(self.print_button)
+        row.addWidget(self.ok_button)
         layout.addLayout(row)
 
+    @staticmethod
+    def _entry_values(entry):
+        entry = entry or {}
+        message = str(entry.get("message") or entry.get("detail") or "")
+        timestamp = str(entry.get("time") or entry.get("timestamp") or entry.get("created") or "")
+        application = str(entry.get("application") or "PumaUI")
+        category = str(entry.get("category") or entry.get("level") or entry.get("severity") or "Info")
+        thread = str(entry.get("thread") or "")
+        user = str(entry.get("user") or "Operator")
+        error_code = entry.get("error_code")
+        if error_code in (None, ""):
+            error_code = "0x0"
+        machine = str(entry.get("machine") or "PUMA9980")
+        return (message, timestamp, application, category, thread, user, str(error_code), machine)
+
+    def _printable_lines(self):
+        lines = [self.log_title, "=" * max(1, len(str(self.log_title)))]
+        lines.extend("\t".join(self._entry_values(entry)) for entry in self.entries)
+        return lines
+
+    def _copy_selection(self):
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        lines = []
+        for row in rows:
+            cells = []
+            for column in range(self.table.columnCount()):
+                item = self.table.item(row, column)
+                cells.append(item.text() if item else "")
+            lines.append("\t".join(cells))
+        if lines:
+            QApplication.clipboard().setText("\n".join(lines))
+
+    def _about(self):
+        QMessageBox.information(self, "Log Viewer", "Connected to localhost.")
+
     def _print(self):
-        path, _selected = QFileDialog.getSaveFileName(
-            self, "Print Run Log", f"{self.log_title or 'Run Log'}.txt", "Text Files (*.txt)"
-        )
-        if not path:
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setDocName(self.log_title or "Current Log")
+        setup = QPrintDialog(printer, self)
+        setup.setWindowTitle("Print Setup")
+        accepted = (setup.exec() if hasattr(setup, "exec") else setup.exec_()) == QDialog.Accepted
+        if not accepted:
             return
-        lines = [self.log_title, "=" * len(self.log_title)]
-        lines.extend(
-            f"{entry.get('time', '')}\t{entry.get('level', 'Info')}\t{entry.get('message', '')}"
-            for entry in self.entries
-        )
+        target = setup.printer() if hasattr(setup, "printer") else printer
+        self._paint_log(target)
+
+    def _paint_log(self, printer):
+        path = ""
+        if hasattr(printer, "outputFileName"):
+            path = str(printer.outputFileName() or "")
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and not path:
+            folder = Path(tempfile.gettempdir()) / "Puma9980UI" / "RunLog"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = str(folder / "current-log.pdf")
+            printer.setOutputFormat(QPrinter.PdfFormat)
+            printer.setOutputFileName(path)
+        painter = QPainter(printer)
         try:
-            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError as exc:
-            QMessageBox.warning(self, "Print Run Log", f"Unable to create printable log: {exc}")
-            return
+            if painter.isActive():
+                y = 80
+                for line in self._printable_lines():
+                    painter.drawText(60, y, str(line)[:240])
+                    y += 36
+        finally:
+            if painter.isActive():
+                painter.end()
+        self.printed_text = "\n".join(self._printable_lines())
+        if hasattr(printer, "outputFileName"):
+            path = str(printer.outputFileName() or path)
         self.printed_path = path
 
 
 class OpenLotResultRunLogDialog(QDialog):
-    def __init__(self, results, parent=None):
+    def __init__(self, results, parent=None, title="Open Lot Result"):
         super().__init__(parent)
         self.results = list(results or [])
         self.visible_results = []
         self.selected_result = None
-        self.setWindowTitle("Open Lot Result")
+        self.setWindowTitle(title)
         self.resize(820, 500)
         root = QVBoxLayout(self)
-        heading = QLabel("Open Lot Result - View Run Log")
+        heading = QLabel("Open Lot Result - View Run Log" if title == "Open Lot Result" else title)
         heading.setStyleSheet("font-size: 14px; font-weight: bold;")
         root.addWidget(heading)
         search_row = QHBoxLayout()
@@ -2870,12 +3441,17 @@ class OpenLotResultRunLogDialog(QDialog):
         self.match_count = QLabel()
         search_row.addWidget(self.match_count)
         root.addLayout(search_row)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Lot ID", "Wafer ID", "Inspection", "Created"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["File Name", "Lot ID", "Wafer ID", "Inspection", "Created"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSortingEnabled(False)
+        self.table.horizontalHeader().setSortIndicatorShown(True)
+        self.table.horizontalHeader().setSectionsClickable(True)
+        self.table.horizontalHeader().setSortIndicator(4, Qt.DescendingOrder)
+        self.table.horizontalHeader().sectionClicked.connect(self._sort_by_column)
         self.table.doubleClicked.connect(self._finish)
         root.addWidget(self.table, 1)
         buttons = QHBoxLayout()
@@ -2897,19 +3473,60 @@ class OpenLotResultRunLogDialog(QDialog):
             result
             for result in self.results
             if any(
-                fnmatchcase(str(result.get(key, "")).casefold(), pattern)
-                for key in ("lot_id", "wafer_id", "inspection")
+                fnmatchcase(str(value).casefold(), pattern)
+                for value in (
+                    lot_result_file_name(result),
+                    result.get("lot_id", ""),
+                    result.get("wafer_id", ""),
+                    result.get("inspection", ""),
+                )
             )
         ]
+        self._apply_result_sort()
         self.table.setRowCount(0)
         for result in self.visible_results:
             row = self.table.rowCount()
             self.table.insertRow(row)
-            for column, key in enumerate(("lot_id", "wafer_id", "inspection", "created")):
-                self.table.setItem(row, column, QTableWidgetItem(str(result.get(key, ""))))
+            values = (
+                lot_result_file_name(result),
+                result.get("lot_id", ""),
+                result.get("wafer_id", ""),
+                result.get("inspection", ""),
+                result.get("created", ""),
+            )
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(str(value)))
         if self.visible_results:
             self.table.selectRow(0)
         self.match_count.setText(f"{len(self.visible_results)} result(s)")
+
+    def _result_sort_value(self, result, column):
+        if column == 0:
+            return lot_result_file_name(result).casefold()
+        if column == 1:
+            return str(result.get("lot_id", "")).casefold()
+        if column == 2:
+            return str(result.get("wafer_id", "")).casefold()
+        if column == 3:
+            return str(result.get("inspection", "")).casefold()
+        return str(result.get("created") or result.get("completed") or "")
+
+    def _apply_result_sort(self):
+        header = self.table.horizontalHeader()
+        column = header.sortIndicatorSection()
+        if column < 0:
+            column = 4
+        reverse = header.sortIndicatorOrder() == Qt.DescendingOrder
+        self.visible_results.sort(key=lambda result: self._result_sort_value(result, column), reverse=reverse)
+
+    def _sort_by_column(self, column):
+        header = self.table.horizontalHeader()
+        if header.sortIndicatorSection() == column:
+            order = Qt.AscendingOrder if header.sortIndicatorOrder() == Qt.DescendingOrder else Qt.DescendingOrder
+        else:
+            order = Qt.DescendingOrder if column == 4 else Qt.AscendingOrder
+        header.setSortIndicator(column, order)
+        self._refresh()
 
     def _finish(self, *_args):
         row = self.table.currentRow()
@@ -2940,13 +3557,14 @@ class _QueuePortPanel(QFrame):
             layout.addWidget(label)
         layout.addStretch(1)
 
-    def set_state(self, *, inspection="", inspection_state="NotInUse", port_state="ReadyToLoad", material_id="", attention=False):
+    def set_state(self, *, inspection="", inspection_state="NotInUse", port_state="ReadyToLoad", material_id="", attention=False, highlighted=False):
         pixmap = QPixmap(48, 48)
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(QPen(QColor("#202020"), 3))
-        painter.setBrush(QColor("#0033e6") if inspection_state == "Inspecting" else QColor("#111111"))
+        self.wafer_color = "#0033e6" if inspection_state == "Inspecting" or highlighted else "#111111"
+        painter.setBrush(QColor(self.wafer_color))
         painter.drawEllipse(4, 4, 40, 40)
         painter.end()
         self.mark.setPixmap(pixmap)
@@ -2996,6 +3614,7 @@ class InspectionJobQueueDialog(QDialog):
         self.visible_jobs = []
         self._starting = False
         self._autostart_id = ""
+        self._pending_runnable = []
         self.setWindowTitle("Inspection Job Queue")
         self.resize(760, 640)
         root = QVBoxLayout(self)
@@ -3014,6 +3633,7 @@ class InspectionJobQueueDialog(QDialog):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.itemDoubleClicked.connect(lambda *_args: self._edit())
+        self.table.itemSelectionChanged.connect(self._job_selection_changed)
         root.addWidget(self.table, 1)
         self.add_button = QPushButton("Add Job")
         self.remove_button = QPushButton("Remove Job(s)")
@@ -3066,7 +3686,6 @@ class InspectionJobQueueDialog(QDialog):
         if not self.material_id_system:
             return
         jobs = self.store.list_jobs()
-        running = any(job.get("status") == "Running" for job in jobs)
         for port in self.ports:
             material = str(port.get("material_id") or "")
             if not material or not port.get("loaded"):
@@ -3081,9 +3700,6 @@ class InspectionJobQueueDialog(QDialog):
                 if job.get("status") == "Waiting for Material":
                     job["status"] = "Ready to Run"
                 self.store.save_job(job)
-                if not running and not self._autostart_id:
-                    self._autostart_id = job.get("id", "")
-                    running = True
 
     def _refresh(self):
         self._match_material()
@@ -3111,39 +3727,43 @@ class InspectionJobQueueDialog(QDialog):
                     item.setForeground(QBrush(QColor("#ffffff")))
                 self.table.setItem(row, column, item)
         selected_row = self.visible_jobs.index(running) if running in self.visible_jobs else (0 if self.visible_jobs else -1)
+        self.table.blockSignals(True)
         if selected_row >= 0:
             self.table.selectRow(selected_row)
-        self._show_ports(running)
+        self.table.blockSignals(False)
+        self._show_ports(self._selected() if selected_row >= 0 else None)
         running_now = running is not None
         self.start_button.setEnabled(not running_now)
         self.purge_button.setEnabled(bool(self.visible_jobs) and not running_now)
-        if self._autostart_id and not self._starting and running is None:
-            job_id = self._autostart_id
-            self._autostart_id = ""
-            match = next((job for job in self.visible_jobs if job.get("id") == job_id), None)
-            if match is not None:
-                self.table.selectRow(self.visible_jobs.index(match))
-                self._start()
 
-    def _show_ports(self, running):
+    def _job_selection_changed(self):
+        self._show_ports(self._selected())
+
+    def _show_ports(self, selected):
         attention = self.alarm
         for index, panel in enumerate(self.port_panels):
             port = self.ports[index] if index < len(self.ports) else {}
             name = port.get("name") or f"Port {index + 1}"
-            cassette = (running or {}).get("cassette") or "Port 1"
-            inspecting = running is not None and cassette == name
+            cassette = str((selected or {}).get("cassette") or "")
+            chosen = selected is not None and cassette == name
+            inspecting = chosen and selected.get("status") == "Running"
             loaded = bool(port.get("loaded") or inspecting)
-            idle_material = loaded and not inspecting
+            idle_material = bool(port.get("loaded")) and not inspecting
             if idle_material or self.alarm:
                 attention = True
             panel.set_state(
-                inspection=running.get("inspection", "") if inspecting else "",
-                inspection_state="Inspecting" if inspecting else "NotInUse",
+                inspection=selected.get("inspection", "") if chosen else "",
+                inspection_state=(
+                    "Inspecting" if inspecting else selected.get("status", "") if chosen else "NotInUse"
+                ),
                 port_state="CarrierPresentAndUnclamped" if loaded else "ReadyToLoad",
-                material_id=str(port.get("material_id") or (running.get("material_id", "") if inspecting else "")),
+                material_id=str(
+                    (selected.get("material_id") or port.get("material_id") or "")
+                    if chosen else (port.get("material_id") or "")
+                ),
                 attention=idle_material or self.alarm,
+                highlighted=chosen,
             )
-        selected = running or (self.visible_jobs[0] if self.visible_jobs else None)
         if selected:
             self.current_state.setText(
                 f"{selected.get('inspection', '')} | {selected.get('material_id') or 'No material'} | {selected.get('status', '')}"
@@ -3172,10 +3792,19 @@ class InspectionJobQueueDialog(QDialog):
                 "Load a cassette before queueing an inspection job. This system has no material ID reader.",
             )
             return
-        dialog = self._wizard()
+        slots = simulate_cassette_slots()
+        self.present_slots = list(slots)
+        self.loaded_slot = None
+        dialog = self._wizard(present_slots=slots)
         if _exec(dialog) == QDialog.Accepted and dialog.result_job:
-            self.store.save_job(dialog.result_job)
+            saved = self.store.save_job(dialog.result_job)
             self._refresh()
+            match = next(
+                (index for index, item in enumerate(self.visible_jobs) if item.get("id") == saved.get("id")),
+                None,
+            )
+            if match is not None:
+                self.table.selectRow(match)
 
     def _remove(self):
         jobs = self._selected_jobs()
@@ -3194,7 +3823,7 @@ class InspectionJobQueueDialog(QDialog):
         if answer != QMessageBox.Yes:
             return
         for job in jobs:
-            self.store.remove_job(job["id"])
+            self._drop_job(job)
         self._refresh()
 
     def _edit(self):
@@ -3257,36 +3886,141 @@ class InspectionJobQueueDialog(QDialog):
             if item.get("status") in ("Ready to Run", "Waiting for Start")
             and (item.get("material_id") or (self._loaded_without_reader() and item.get("material_associated")))
         ]
+        if self.isVisible():
+            self._pending_runnable = list(runnable)
+            self.accept()
+            return
         self._starting = True
         try:
             self._run_ready_jobs(runnable)
         finally:
             self._starting = False
-        if self._autostart_id:
-            self._refresh()
 
-    def _wizard(self, job=None, view_only=False):
+    def _wizard(self, job=None, view_only=False, present_slots=None):
+        if present_slots is None and isinstance(job, dict):
+            present_slots = job.get("cassette_slots") or job.get("slots") or []
+        if present_slots is None:
+            present_slots = []
         return JobSetupDialog(
             self.recipes,
             job,
             self,
             view_only=view_only,
             material_id_system=self.material_id_system,
-            wafer_loaded=self.wafer_on_chuck,
+            wafer_loaded=False,
             check_cassette_map=self.check_cassette_map,
             wafer_id_system=self.wafer_id_system,
             wafer_id_read_enable=self.wafer_id_read_enable,
             job_run_order=self.job_run_order,
-            present_slots=self.present_slots,
-            loaded_slot=self.loaded_slot,
+            present_slots=present_slots,
+            loaded_slot=None,
         )
+
+    def _drop_job(self, job):
+        remove = getattr(self.store, "remove_job", None)
+        if callable(remove):
+            remove(job.get("id"))
+            return
+        jobs = getattr(self.store, "jobs", None)
+        if isinstance(jobs, list) and job in jobs:
+            jobs.remove(job)
+
+    def _start_saved_job(self, job):
+        if not isinstance(job, dict):
+            return
+        if job.get("status") not in ("Ready to Run", "Waiting for Start"):
+            return
+        if not job.get("material_id") and not self._loaded_without_reader():
+            return
+        match = next(
+            (index for index, item in enumerate(self.visible_jobs) if item.get("id") == job.get("id")),
+            None,
+        )
+        if match is None:
+            return
+        self.table.selectRow(match)
+        self._start()
+
+    def request_cassette_unload(self, port_name):
+        name = port_name or "Port 1"
+        affected = [
+            job for job in self.visible_jobs
+            if job.get("status") not in ("Complete", "Cancelled", "Failed")
+            and (job.get("cassette") in (name, "", None) or job.get("status") == "Running")
+        ]
+        if not affected:
+            self._mark_port_unloaded(name)
+            return "unloaded"
+        choice = self._unload_choice()
+        if choice == "Cancel":
+            return "cancel"
+        if choice == "Delete and Unload":
+            for job in affected:
+                self._drop_job(job)
+        else:
+            for job in affected:
+                if job.get("status") == "Running":
+                    job["status"] = "Waiting for Material"
+                job["material_associated"] = False
+                self.store.save_job(job)
+        self._mark_port_unloaded(name)
+        self._refresh()
+        return "delete" if choice == "Delete and Unload" else "keep"
+
+    def _unload_choice(self):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Inspection Job Queue")
+        box.setText(
+            "A queued cassette was disturbed, removed, or an unload was requested. "
+            "Cancel the action, delete the inspection and unload, or keep the inspection and unload."
+        )
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.addButton("Delete and Unload", QMessageBox.DestructiveRole)
+        box.addButton("Keep and Unload", QMessageBox.AcceptRole)
+        _exec(box)
+        clicked = box.clickedButton()
+        return clicked.text() if clicked is not None else "Cancel"
+
+    def _mark_port_unloaded(self, name):
+        for port in self.ports:
+            if port.get("name") == name:
+                port["loaded"] = False
+                port["material_id"] = ""
+
+    def _confirm_result_file(self, job):
+        if not job.get("confirm_result_action"):
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Lot Results File")
+        box.setText(
+            "A lot results file already exists, or the lot plan no longer matches that file. "
+            "Append or Overwrite the lot results file?"
+        )
+        append = box.addButton("Append", QMessageBox.AcceptRole)
+        overwrite = box.addButton("Overwrite", QMessageBox.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+        _exec(box)
+        chosen = box.clickedButton()
+        if chosen is cancel or chosen is None:
+            return False
+        action = "Append" if chosen is append else "Overwrite"
+        actions = dict(job.get("result_file_actions") or {})
+        for recipe_id in list(job.get("inspection_ids") or []) or [job.get("recipe_id")]:
+            if recipe_id:
+                actions[recipe_id] = action
+        job["result_file_actions"] = actions
+        job["confirm_result_action"] = False
+        return True
 
     def _expected_map_rejects(self, job):
         if not job.get("use_expected_map"):
             return False
         try:
             expected = {int(slot) for slot in job.get("expected_cassette_map") or []}
-            present = {int(slot) for slot in self.present_slots}
+            recorded = job.get("cassette_slots")
+            source = recorded if recorded else self.present_slots
+            present = {int(slot) for slot in source}
         except (TypeError, ValueError):
             return False
         if not present or expected == present:
@@ -3310,7 +4044,9 @@ class InspectionJobQueueDialog(QDialog):
         for queued_job in runnable:
             if self._expected_map_rejects(queued_job):
                 continue
-            if self.wafer_on_chuck:
+            if not self._confirm_result_file(queued_job):
+                continue
+            if self.wafer_on_chuck and not queued_job.get("cassette_slots"):
                 queued_job["chuck_wafer_only"] = True
                 queued_job["unload_when_complete"] = False
             queued_job["status"] = "Running"

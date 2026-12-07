@@ -568,6 +568,11 @@ def ensure_demo_recipe(store, *, persist: bool = True) -> dict:
 
 def ensure_demo_review_results(store) -> list[dict]:
     """Seed deterministic Review examples while preserving all operator results."""
+    indexed = {item.get("id"): item for item in store.result_summaries()}
+    if all(result_id in indexed for result_id in DEMO_RESULT_IDS):
+        current = [indexed[result_id] for result_id in DEMO_RESULT_IDS]
+        if all(item.get("demo_content_version", DEMO_CONTENT_VERSION) == DEMO_CONTENT_VERSION for item in current):
+            return current
     existing = {item.get("id"): item for item in store.list_results()}
     recipe = demo_recipe()
     review_test_name = recipe["tests"][0]["name"]

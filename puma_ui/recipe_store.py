@@ -324,15 +324,62 @@ class RecipeStore:
         return self.path.with_name("results.json")
 
     def _result_summary(self, item: dict) -> dict:
-        return {
+        summary = {
             "id": item.get("id", ""),
             "lot_id": item.get("lot_id", ""),
             "wafer_id": item.get("wafer_id", ""),
             "inspection": item.get("inspection", ""),
+            "device": item.get("device", ""),
+            "step": item.get("step", ""),
+            "recipe_id": item.get("recipe_id", ""),
+            "scribe_id": item.get("scribe_id", ""),
             "status": item.get("status", ""),
             "defect_count": item.get("defect_count", 0),
             "created": item.get("created", ""),
+            "completed": item.get("completed", ""),
+            "is_demo": bool(item.get("is_demo", False)),
+            "review_recent": bool(item.get("review_recent", False)),
+            "source_format": item.get("source_format", ""),
+            "path": item.get("path", ""),
+            "demo_content_version": item.get("demo_content_version", ""),
         }
+        selected_tests = item.get("selected_tests")
+        if isinstance(selected_tests, list):
+            summary["selected_tests"] = list(selected_tests)
+        return summary
+
+    def _result_shard_path(self, result_id: str) -> Path:
+        return self.path.parent / "results" / f"{result_id}.json"
+
+    def _read_result_shard(self, result_id: str) -> Optional[dict]:
+        path = self._result_shard_path(result_id)
+        if not result_id or not path.exists():
+            return None
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                payload = json.load(stream)
+        except (OSError, ValueError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _write_result_shard(self, result: dict) -> None:
+        result_id = str(result.get("id") or "")
+        if not result_id:
+            return
+        path = self._result_shard_path(result_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(result, stream, ensure_ascii=False, separators=(",", ":"))
+        temporary.replace(path)
+
+    def _results_are_compact(self) -> bool:
+        defects = 0
+        for item in self._results:
+            defects += len(item.get("defects") or [])
+            if defects > 20000:
+                return False
+        return True
 
     def _separate_result_storage(self):
         """Keep defect results out of the recipe file so opening the UI does not parse them."""
@@ -383,7 +430,30 @@ class RecipeStore:
                     results = payload["results"]
                 if isinstance(payload.get("result_backups"), list):
                     backups = payload["result_backups"]
-        self._results = results
+        by_id = {
+            item.get("id"): item
+            for item in results
+            if isinstance(item, dict) and item.get("id")
+        }
+        folder = self.path.parent / "results"
+        if folder.is_dir():
+            for shard in folder.glob("*.json"):
+                try:
+                    with shard.open("r", encoding="utf-8") as stream:
+                        payload = json.load(stream)
+                except (OSError, ValueError, TypeError):
+                    continue
+                if isinstance(payload, dict) and payload.get("id"):
+                    by_id[payload["id"]] = payload
+        index_ids = [
+            item.get("id")
+            for item in (self._data.get("result_index") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        if index_ids:
+            self._results = [by_id[item_id] for item_id in index_ids if item_id in by_id]
+        else:
+            self._results = list(by_id.values())
         self._result_backups = backups
         self._results_loaded = True
 
@@ -403,10 +473,27 @@ class RecipeStore:
             json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
         temporary.replace(path)
 
-    def _persist_results(self):
+    def _persist_results(self, changed_ids=None, removed_ids=None):
         self._sync_result_index()
-        self._write_results_file()
+        if self._results_are_compact():
+            self._write_results_file()
+        else:
+            for item_id in removed_ids or []:
+                shard = self._result_shard_path(str(item_id))
+                if shard.exists():
+                    try:
+                        shard.unlink()
+                    except OSError:
+                        pass
+            for item in self._results:
+                if changed_ids is None or item.get("id") in changed_ids:
+                    self._write_result_shard(item)
         self.flush()
+
+    def load_result_records(self) -> list[dict]:
+        """Loaded result bodies. Callers must not mutate the returned objects."""
+        self._ensure_results()
+        return self._results
 
     def result_count(self) -> int:
         if self._results_loaded:
@@ -682,6 +769,9 @@ class RecipeStore:
         return deepcopy(self._results)
 
     def get_result(self, result_id: str) -> Optional[dict]:
+        shard = self._read_result_shard(result_id)
+        if shard is not None:
+            return deepcopy(shard)
         self._ensure_results()
         result = next(
             (item for item in self._results if item.get("id") == result_id),
@@ -690,10 +780,19 @@ class RecipeStore:
         return deepcopy(result) if result else None
 
     def save_result(self, result: dict) -> dict:
-        self._ensure_results()
         saved = deepcopy(result)
         saved.setdefault("id", uuid4().hex)
         saved.setdefault("created", _now())
+        if not self._results_loaded:
+            index = [
+                item for item in (self._data.get("result_index") or [])
+                if isinstance(item, dict) and item.get("id") != saved["id"]
+            ]
+            index.append(self._result_summary(saved))
+            self._data["result_index"] = index
+            self._write_result_shard(saved)
+            self.flush()
+            return deepcopy(saved)
         existing = next(
             (item for item in self._results if item.get("id") == saved["id"]),
             None,
@@ -703,10 +802,26 @@ class RecipeStore:
         else:
             existing.clear()
             existing.update(saved)
-        self._persist_results()
+        self._persist_results(changed_ids={saved["id"]})
         return deepcopy(saved)
 
     def delete_result(self, result_id: str) -> bool:
+        if not self._results_loaded:
+            index = [
+                item for item in (self._data.get("result_index") or [])
+                if isinstance(item, dict)
+            ]
+            if not any(item.get("id") == result_id for item in index):
+                return False
+            self._data["result_index"] = [item for item in index if item.get("id") != result_id]
+            shard = self._result_shard_path(result_id)
+            if shard.exists():
+                try:
+                    shard.unlink()
+                except OSError:
+                    pass
+            self.flush()
+            return True
         self._ensure_results()
         result = next(
             (item for item in self._results if item.get("id") == result_id),
@@ -715,7 +830,7 @@ class RecipeStore:
         if result is None:
             return False
         self._results.remove(result)
-        self._persist_results()
+        self._persist_results(changed_ids=set(), removed_ids={result_id})
         return True
 
     def overwrite_results(self, result_ids: Iterable[str], new_results: Iterable[dict], *, backup=False) -> list[dict]:

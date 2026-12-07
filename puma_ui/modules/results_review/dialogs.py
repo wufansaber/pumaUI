@@ -2435,7 +2435,7 @@ class SelectLotResultsDialog(QDialog):
     def _refresh(self, *_args):
         query = self.search.text().strip().lower()
         self.results = []
-        for result in reversed(self.store.list_results()):
+        for result in reversed(self.store.result_summaries()):
             if self.source.currentText() == "Recent Items" and not result.get("review_recent"):
                 continue
             if self.source.currentText() == "Demo Data" and not result.get("is_demo"):
@@ -2530,6 +2530,12 @@ class SelectLotResultsDialog(QDialog):
         result = self._selected()
         if result is None:
             return
+        if result.get("id") and "defects" not in result:
+            full = self.store.get_result(result["id"])
+            if not full:
+                QMessageBox.warning(self, "Select Lot Results", "The selected Lot Result file could not be read.")
+                return
+            result = full
         selected = deepcopy(result)
         selected["review_mode"] = mode or self.review_mode.currentText()
         selected["review_recent"] = True
