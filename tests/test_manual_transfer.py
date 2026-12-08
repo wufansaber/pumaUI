@@ -6,8 +6,15 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from puma_ui.modules.wafer_handling.dialog import WaferHandlingDialog
+from puma_ui.modules.wafer_handling.dialog import (
+    CLEAR_LASER_SENSITIVE_WARNING,
+    SELECT_LASER_SENSITIVE_WARNING,
+    WaferHandlingDialog,
+    default_laser_power_sensitive,
+    new_recipe_laser_power_sensitive,
+)
 from puma_ui.modules.wafer_handling.operation import semi_wafer_id
+from puma_ui.qt_compat import QMessageBox
 from puma_ui.qt_compat import QApplication
 
 
@@ -165,3 +172,83 @@ class ManualTransferTests(unittest.TestCase):
         dialog._load_wafer()
         self.assertTrue(dialog.wafer_loaded)
         self.assertEqual(dialog.wafer_ids[1][25], "")
+
+    def test_laser_sensitive_checkbox_follows_the_recipe_and_warns(self):
+        insensitive = _dialog(recipe={"wafer_properties": {"laser_power_sensitive": False}})
+        self.assertFalse(insensitive.laser_sensitive.isChecked())
+        with patch.object(QMessageBox, "warning") as warning:
+            insensitive.laser_sensitive.setChecked(True)
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1], "Selecting Laser Power Sensitive - Warning")
+        self.assertEqual(warning.call_args.args[2], SELECT_LASER_SENSITIVE_WARNING)
+        with patch.object(QMessageBox, "warning") as restored:
+            insensitive.laser_sensitive.setChecked(False)
+        restored.assert_not_called()
+
+        sensitive = _dialog(recipe={"wafer_properties": {"laser_power_sensitive": True}})
+        self.assertTrue(sensitive.laser_sensitive.isChecked())
+        with patch.object(QMessageBox, "warning") as warning:
+            sensitive.laser_sensitive.setChecked(False)
+        self.assertEqual(warning.call_args.args[1], "Clearing Laser Power Sensitive - Warning")
+        self.assertEqual(warning.call_args.args[2], CLEAR_LASER_SENSITIVE_WARNING)
+
+    def test_laser_sensitive_default_uses_wafer_recipe_or_config(self):
+        recipe = {"wafer_properties": {"laser_power_sensitive": False}}
+        self.assertFalse(default_laser_power_sensitive(
+            wafer_loaded=False, wafer_sensitive=True, recipe=recipe, config_sensitive=True,
+        ))
+        self.assertTrue(default_laser_power_sensitive(
+            wafer_loaded=True, wafer_sensitive=True, recipe={"inspection": "New"}, config_sensitive=False,
+        ))
+        self.assertFalse(default_laser_power_sensitive(
+            wafer_loaded=False, wafer_sensitive=None, recipe={"inspection": "New"}, config_sensitive=False,
+        ))
+        self.assertTrue(new_recipe_laser_power_sensitive(
+            wafer_loaded=True, wafer_sensitive=True, config_sensitive=False,
+        ))
+        self.assertFalse(new_recipe_laser_power_sensitive(
+            wafer_loaded=False, wafer_sensitive=True, config_sensitive=False,
+        ))
+        dialog = _dialog(
+            state={"wafer_loaded": True, "laser_power_sensitive": True},
+            recipe={"inspection": "New"},
+            config_laser_sensitive=False,
+        )
+        self.assertTrue(dialog.laser_sensitive.isChecked())
+
+    def test_unload_shows_message_then_another_slot_can_be_loaded(self):
+        default_recipe = _dialog(recipe={"inspection": "New", "wafer_properties": {"type": "Patterned"}})
+        self.assertEqual(default_recipe.load_wafer_button.text(), "Load\nWafer")
+        self.assertEqual(default_recipe.load_align_button.toolTip(), "Load + Align Wafer")
+        self.assertFalse(default_recipe.load_align_button.isEnabled())
+        self.assertTrue(default_recipe.load_wafer_button.isEnabled())
+
+        dialog = WaferHandlingDialog()
+        dialog._load_wafer()
+        dialog.finish_slot_animation()
+        self.assertTrue(dialog._unload_wafer())
+        self.assertEqual(dialog.operation_status_dialog.message.text(), "Unloading a Wafer")
+        self.assertEqual(dialog.slot_states[1][25], "Unloading")
+        self.assertTrue(dialog.wafer_loaded)
+        dialog.finish_slot_animation()
+        self.assertFalse(dialog.wafer_loaded)
+        self.assertEqual(dialog.slot_states[1][25], "Present")
+        dialog.select_slot(1, 10)
+        self.assertTrue(dialog._load_wafer())
+        dialog.finish_slot_animation()
+        self.assertEqual(dialog.slot_states[1][10], "Loaded")
+        self.assertEqual(dialog.wafer_source_slot, 10)
+
+    def test_automatic_wafer_recovery_maps_the_selected_carrier_and_stores_the_slot(self):
+        dialog = _dialog()
+        dialog.select_slot(1, 12)
+        dialog._load_wafer()
+        dialog.select_port(2)
+        self.assertTrue(dialog._automatic_recovery())
+        self.assertFalse(dialog.wafer_loaded)
+        self.assertTrue(dialog.carrier_mapped[2])
+        self.assertEqual(dialog.slot_states[2][12], "Present")
+        self.assertEqual(dialog.slot_states[1][12], "Absent")
+        self.assertEqual(dialog.recovered_port, 2)
+        self.assertEqual(dialog.recovered_slot, 12)
+        self.assertEqual(dialog.result_state()["recovered_slot"], 12)

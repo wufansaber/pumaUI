@@ -126,6 +126,63 @@ class MatchingStack(QStackedWidget):
         return result
 
 
+def recipe_laser_power_sensitive(recipe) -> Optional[bool]:
+    """The Wafer Properties mark, or None when the recipe does not set one."""
+    properties = (recipe or {}).get("wafer_properties") if isinstance(recipe, dict) else None
+    if isinstance(properties, dict) and "laser_power_sensitive" in properties:
+        return bool(properties.get("laser_power_sensitive"))
+    return None
+
+
+def config_laser_power_sensitive(preferences=None, config_path=None) -> bool:
+    from ..run_control.models import config_tag
+
+    value = config_tag(preferences, "LASER_POWER_SENSITIVE", "1", config_path)
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def default_laser_power_sensitive(
+    *,
+    wafer_loaded: bool,
+    wafer_sensitive: Optional[bool],
+    recipe,
+    config_sensitive: bool,
+) -> bool:
+    """Checkbox default for Wafer Handling.
+
+    A loaded wafer with no recipe mark uses the wafer. Otherwise a recipe mark
+    wins. With neither a wafer nor a recipe mark, Config.xml supplies the value.
+    """
+    mark = recipe_laser_power_sensitive(recipe)
+    if wafer_loaded and mark is None:
+        if wafer_sensitive is None:
+            return bool(config_sensitive)
+        return bool(wafer_sensitive)
+    if mark is not None:
+        return mark
+    return bool(config_sensitive)
+
+
+def new_recipe_laser_power_sensitive(
+    *,
+    wafer_loaded: bool,
+    wafer_sensitive: Optional[bool],
+    config_sensitive: bool,
+) -> bool:
+    """New inspection recipes follow the loaded wafer, otherwise Config.xml."""
+    if wafer_loaded and wafer_sensitive is not None:
+        return bool(wafer_sensitive)
+    return bool(config_sensitive)
+
+
+SELECT_LASER_SENSITIVE_WARNING = (
+    "Setting wafer laser power sensitive relocates reference die and may cause light retrain."
+)
+CLEAR_LASER_SENSITIVE_WARNING = (
+    "Marking wafer laser power insensitive may cause damage to the wafer!"
+)
+
+
 class WaferIdEntryDialog(QDialog):
     """Prompt for a wafer ID after a read failure, or unload the wafer."""
 
@@ -171,6 +228,7 @@ class WaferHandlingDialog(QDialog):
         operation_timeout_ms: int = 12000,
         transfer_settings: Optional[dict] = None,
         wafer_id_settings: Optional[dict] = None,
+        config_laser_sensitive: Optional[bool] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Wafer Handling")
@@ -199,9 +257,12 @@ class WaferHandlingDialog(QDialog):
             )
         )
         self.wafer_type = (recipe or {}).get("wafer_properties", {}).get("type", "Patterned")
-        self.recipe_laser_sensitive = bool(
-            (recipe or {}).get("wafer_properties", {}).get("laser_power_sensitive", True)
-        )
+        self._recipe = recipe if isinstance(recipe, dict) else None
+        self.recipe_laser_mark = recipe_laser_power_sensitive(self._recipe)
+        self.config_laser_sensitive = True if config_laser_sensitive is None else bool(config_laser_sensitive)
+        self.wafer_laser_sensitive = None
+        self.recovered_port = None
+        self.recovered_slot = None
         self.layer_types = [dict(layer) for layer in DEFAULT_WAFER_PROPERTIES["layer_types"]]
         if isinstance(state, dict):
             self.selected_port = int(state.get("selected_port", self.selected_port))
@@ -238,6 +299,12 @@ class WaferHandlingDialog(QDialog):
             source_port = state.get("wafer_source_port")
             self.wafer_source_port = source_port if source_port in LOAD_PORTS else None
             self.wafer_source_slot = state.get("wafer_source_slot") if self.wafer_source_port else None
+            if "laser_power_sensitive" in state:
+                self.wafer_laser_sensitive = bool(state.get("laser_power_sensitive"))
+            if state.get("recovered_slot") is not None:
+                self.recovered_slot = int(state.get("recovered_slot"))
+                recovered_port = state.get("recovered_port")
+                self.recovered_port = recovered_port if recovered_port in LOAD_PORTS else None
         runtime_state = state or {}
         self.read_wafer_id = bool(runtime_state.get("read_wafer_id", False))
         self.required_orientation = str(runtime_state.get("required_orientation", "180"))
@@ -252,6 +319,13 @@ class WaferHandlingDialog(QDialog):
             or self.wafer_id_settings.get("operator_load_read")
         ):
             self.read_wafer_id = True
+        self.recipe_laser_sensitive = default_laser_power_sensitive(
+            wafer_loaded=self.wafer_loaded,
+            wafer_sensitive=self.wafer_laser_sensitive,
+            recipe=self._recipe,
+            config_sensitive=self.config_laser_sensitive,
+        )
+        self._laser_baseline = self.recipe_laser_mark if self.recipe_laser_mark is not None else self.recipe_laser_sensitive
         self.transfer_settings = normalize_transfer_settings(transfer_settings)
         self.manual_transfers = {}
         self.transfer_blink_on = False
@@ -277,7 +351,7 @@ class WaferHandlingDialog(QDialog):
         self._fit_within_host()
 
     def result_state(self) -> dict:
-        return {
+        state = {
             "selected_port": self.selected_port,
             "carrier_loaded": dict(self.carrier_loaded),
             "carrier_mapped": dict(self.carrier_mapped),
@@ -294,6 +368,12 @@ class WaferHandlingDialog(QDialog):
             "last_transfer_outcome": self.last_transfer_outcome,
             "last_transfer_error": self.last_transfer_error,
         }
+        if self.wafer_laser_sensitive is not None:
+            state["laser_power_sensitive"] = self.wafer_laser_sensitive
+        if self.recovered_slot is not None:
+            state["recovered_port"] = self.recovered_port
+            state["recovered_slot"] = self.recovered_slot
+        return state
 
     def _build_ui(self):
         self.setStyleSheet(
@@ -407,9 +487,11 @@ class WaferHandlingDialog(QDialog):
 
         row = QHBoxLayout()
         row.setSpacing(4)
-        self.load_wafer_button = self._operation_button("Load", "load")
+        self.load_wafer_button = self._operation_button("Load\nWafer", "load")
+        self.load_wafer_button.setToolTip("Load Wafer")
         self.load_wafer_button.clicked.connect(self._load_wafer)
-        self.load_align_button = self._operation_button("Load &&\nAlign", "load-align")
+        self.load_align_button = self._operation_button("Load +\nAlign", "load-align")
+        self.load_align_button.setToolTip("Load + Align Wafer")
         self.load_align_button.clicked.connect(self._load_and_align)
         self.align_button = self._operation_button("Align", "align")
         self.align_button.clicked.connect(self._align_wafer)
@@ -425,7 +507,11 @@ class WaferHandlingDialog(QDialog):
         self.unload_wafer_button.clicked.connect(self._unload_wafer)
         layout.addWidget(self.unload_wafer_button)
 
-        self.recovery_button = QPushButton("Automatic Recovery")
+        self.recovery_button = QPushButton("Automatic Wafer Recovery")
+        self.recovery_button.setToolTip(
+            "Use only when Unload Wafer cannot return the wafer. "
+            "The robot maps the selected carrier and stores the slot number."
+        )
         self.recovery_button.setIcon(self._recovery_icon())
         self.recovery_button.setIconSize(QSize(18, 18))
         self.recovery_button.clicked.connect(self._automatic_recovery)
@@ -702,7 +788,8 @@ class WaferHandlingDialog(QDialog):
         if self.wafer_loaded and self.wafer_source_port == port_number:
             QMessageBox.warning(
                 self, "Unload Carrier",
-                "Unload the wafer from the chuck before removing its carrier.",
+                "Never remove a carrier while a wafer from that carrier is on the chuck. "
+                "Unload the wafer before removing the carrier.",
             )
             self._set_status("Carrier unload blocked while its wafer is on the chuck.")
             return
@@ -958,6 +1045,7 @@ class WaferHandlingDialog(QDialog):
             self.wafer_source_port = port
             self.wafer_source_slot = slot
             self.slot_states[port][slot] = "Aligned" if align else "Loaded"
+            self.wafer_laser_sensitive = self.laser_sensitive.isChecked()
             if not self._assign_wafer_id(port, slot):
                 return
             self.last_transfer_outcome = "Completed"
@@ -1116,7 +1204,7 @@ class WaferHandlingDialog(QDialog):
         }
         self.slot_states[port][slot] = phases[0]
         self.operation_status.setText(phases[0])
-        self._set_status(phases[0])
+        self._set_status(operation_status_text(phases[0], 0, self._slot_phase_ms()))
         self._refresh_all()
         if self.operation.duration_ms == 0:
             self._complete_slot_animation()
@@ -1143,6 +1231,7 @@ class WaferHandlingDialog(QDialog):
             self._set_status(sequence["phases"][phase_index])
             self._refresh_all()
         phase_elapsed = sequence["elapsed_ms"] - phase_index * self._slot_phase_ms()
+        self._set_status(operation_status_text(sequence["phases"][phase_index], phase_elapsed, self._slot_phase_ms()))
         self._show_operation_status(sequence["phases"][phase_index], phase_elapsed)
         row = self.port_panels[port].slot_buttons[slot]
         row.pulse = min(1.0, phase_elapsed / 360.0)
@@ -1218,30 +1307,78 @@ class WaferHandlingDialog(QDialog):
     def _sequence_active(self) -> bool:
         return self._sequence is not None
 
+    def _map_carrier_for_recovery(self, port: int):
+        """The recovery robot maps the selected carrier before placing the wafer."""
+        self.carrier_loaded[port] = True
+        self.carrier_mapped[port] = True
+        for slot in range(1, 26):
+            if self.slot_states[port].get(slot) in {None, "Absent"}:
+                self.slot_states[port][slot] = "Present"
+        if self.selected_slots.get(port) is None:
+            self.selected_slots[port] = 25
+
     def _automatic_recovery(self):
         if not self.wafer_loaded:
             self._set_status("Automatic recovery found no wafer on the chuck.")
-            return
-        port = self.wafer_source_port or self.selected_port
-        slot = self.wafer_source_slot or self.selected_slots.get(port) or 25
-        if not self.carrier_loaded.get(port):
-            self.load_carrier(port)
-        self.slot_states[port][slot] = "Present"
-        self.wafer_loaded = False
-        self.wafer_aligned = False
-        self.wafer_source_port = None
-        self.wafer_source_slot = None
-        self._refresh_all()
-        self._set_status(f"Automatic recovery returned the wafer to Port {port}, Slot {slot}.")
+            return False
+        if self.operation.active or self._sequence_active:
+            self._set_status("A wafer operation is already in progress.")
+            return False
+        port = self.selected_port if self.selected_port in LOAD_PORTS else 1
+        slot = self.wafer_source_slot
+        if slot is None:
+            slot = self.selected_slots.get(port) or self.recovered_slot or 25
+        slot = int(slot)
+        source_port = self.wafer_source_port
+        source_slot = self.wafer_source_slot
+        self._map_carrier_for_recovery(port)
+        self.recovered_port = port
+        self.recovered_slot = slot
+
+        def finish():
+            if (
+                source_port in LOAD_PORTS
+                and source_slot is not None
+                and (source_port != port or int(source_slot) != slot)
+            ):
+                self.slot_states[source_port][int(source_slot)] = "Absent"
+            self.slot_states[port][slot] = "Present"
+            self.wafer_loaded = False
+            self.wafer_aligned = False
+            self.wafer_source_port = None
+            self.wafer_source_slot = None
+            self.recovered_port = port
+            self.recovered_slot = slot
+            self.last_transfer_outcome = "Completed"
+            self.last_transfer_error = ""
+            self.operation_status.setText("Unloaded")
+            self._refresh_all()
+            self._set_status(
+                f"Automatic wafer recovery stored slot {slot} and returned the wafer to Port {port}."
+            )
+
+        self._play_slot_animation(port, slot, ["Unloading"], finish)
+        return True
 
     def _laser_sensitive_changed(self, checked):
-        if checked == self.recipe_laser_sensitive:
+        if checked == self._laser_baseline:
+            if self.wafer_loaded:
+                self.wafer_laser_sensitive = checked
             return
-        action = "selected" if checked else "cleared"
-        QMessageBox.warning(
-            self, "Laser Power Sensitive",
-            f"Laser Power Sensitive was {action} for this session and differs from the active recipe.",
-        )
+        if checked:
+            QMessageBox.warning(
+                self,
+                "Selecting Laser Power Sensitive - Warning",
+                SELECT_LASER_SENSITIVE_WARNING,
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Clearing Laser Power Sensitive - Warning",
+                CLEAR_LASER_SENSITIVE_WARNING,
+            )
+        if self.wafer_loaded:
+            self.wafer_laser_sensitive = checked
 
     def _set_orientation(self, label: str):
         degrees = label.split("(")[-1].rstrip(")")
@@ -1305,8 +1442,11 @@ class WaferHandlingDialog(QDialog):
         QMessageBox.information(
             self,
             "Wafer Handling Help",
-            "Select a port and wafer slot, then use Load, Load & Align, Align, or Unload Wafer. "
-            "A source carrier cannot be removed while its wafer is on the chuck.",
+            "Select a wafer slot, then click Load Wafer. Load + Align Wafer is available only "
+            "when the inspection recipe has defined alignment points. Unload Wafer shows "
+            "Unloading a Wafer until the wafer is back in the carrier. Use Automatic Wafer "
+            "Recovery only when Unload Wafer cannot return the wafer. Do not remove a carrier "
+            "while its wafer is on the chuck.",
         )
 
     def _refresh_all(self):

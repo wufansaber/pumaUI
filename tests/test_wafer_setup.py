@@ -15,6 +15,7 @@ from puma_ui.qt_compat import (
     QDialog,
     QDoubleSpinBox,
     QEvent,
+    QMenuBar,
     QMessageBox,
     QPushButton,
     QSlider,
@@ -24,6 +25,16 @@ from puma_ui.qt_compat import (
 )
 from puma_ui.interaction_guard import WheelEditGuard, install_wheel_edit_guard
 from manual_ui_helpers import QTest
+
+
+def _image_samples(image) -> tuple:
+    if image is None or image.width() < 80 or image.height() < 80:
+        return tuple()
+    return tuple(
+        image.pixel(x, y)
+        for y in range(60, image.height() - 40, 28)
+        for x in range(60, image.width() - 40, 36)
+    )
 from puma_ui.main_window import CareAreasPreview, PumaMainWindow, SamplePlanPreview
 from puma_ui.modules.image_display.dialog import AdvancedOpticsDialog, ImageDisplayWindow
 from puma_ui.modules.defect_data.dialogs import (
@@ -1776,6 +1787,101 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(dialog.optics_controls["Pixel Size"].currentText(), "SL8686")
         self.assertEqual(dialog.optics_focus.text(), "0.125 um")
         self.assertEqual(dialog.optics_table.item(2, 3).text(), "2.30")
+        self.assertEqual(dialog.optics_table.item(0, 6).checkState(), Qt.Checked)
+        dialog.preset_step_radio.setChecked(True)
+        self.assertFalse(dialog.custom_motion_step.isEnabled())
+        dialog.custom_step_radio.setChecked(True)
+        self.assertFalse(dialog.preset_step_radio.isChecked())
+        self.assertTrue(dialog.custom_motion_step.isEnabled())
+        self.assertFalse(dialog.motion_step.isEnabled())
+
+    def test_optics_changes_apply_only_to_the_next_acquired_image(self):
+        dialog = ImageDisplayWindow()
+        dialog.apply_stage(1200.0, -40.0)
+        dialog._acquire_image()
+        first = dialog.current_image.currentText()
+        self.assertIn("1200", first)
+        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
+        self.assertEqual(dialog.viewport.capture["x"], 1200.0)
+        dialog.optics_controls["Pixel Size"].setCurrentText("SL8686")
+        dialog.optics_controls["Incidence"].setCurrentText("Normal")
+        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
+        self.assertEqual(dialog.viewport.capture["optics"]["incidence"], "Oblique")
+        self.assertIn("next acquired", dialog.status_label.text())
+        dialog._acquire_image()
+        second = dialog.current_image.currentText()
+        self.assertNotEqual(first, second)
+        self.assertEqual(dialog.captured_images[second]["optics"]["pixel_size"], "SL8686")
+        self.assertEqual(dialog.captured_images[second]["optics"]["incidence"], "Normal")
+        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
+        dialog.current_image.setCurrentText(first)
+        self.assertEqual(dialog.viewport.capture["optics"]["pixel_size"], "SL8685")
+
+    def test_stage_motion_pans_a_real_wafer_photograph(self):
+        from puma_ui.modules.image_display.wafer_field import field_crop, wafer_field_pixmap
+
+        field = wafer_field_pixmap()
+        self.assertIsNotNone(field)
+        self.assertFalse(field.isNull())
+        self.assertGreater(field.width(), 1400)
+        self.assertLess(field.width(), 1900)
+        from puma_ui.modules.image_display.wafer_field import motion_arrow_icon
+
+        dialog_for_arrows = ImageDisplayWindow()
+        arrows = [
+            button
+            for button in dialog_for_arrows.relative_motion_panel.findChildren(QPushButton)
+            if not button.icon().isNull()
+        ]
+        self.assertEqual(len(arrows), 8)
+        self.assertFalse(motion_arrow_icon(0, -1).isNull())
+        origin = field_crop(0, 0, field.width(), field.height(), 480, 360)
+        moved_right = field_crop(500, 0, field.width(), field.height(), 480, 360)
+        moved_up = field_crop(0, -500, field.width(), field.height(), 480, 360)
+        moved_up_right = field_crop(500, -500, field.width(), field.height(), 480, 360)
+        self.assertGreater(moved_right[0], origin[0])
+        self.assertLess(moved_up[1], origin[1])
+        self.assertGreater(moved_up_right[0], origin[0])
+        self.assertLess(moved_up_right[1], origin[1])
+
+        dialog = ImageDisplayWindow()
+        dialog.resize(980, 760)
+        dialog.show()
+        QApplication.processEvents()
+        before = _image_samples(dialog.viewport.grab().toImage())
+        dialog._move_stage(1, -1)
+        QApplication.processEvents()
+        after = _image_samples(dialog.viewport.grab().toImage())
+        self.assertNotEqual(before, after)
+        self.assertEqual(dialog.viewport.stage_x, 500.0)
+        self.assertEqual(dialog.viewport.stage_y, -500.0)
+
+    def test_alignment_view_menu_opens_a_resizable_image_snapshot(self):
+        dialog = AlignmentMenuDialog(alignment_state={"mode": "DF"})
+        dialog.image_display.apply_stage(-250.0, 80.0)
+        dialog.image_display.optics_controls["Polarization"].setCurrentText("S-POL")
+        image_action = None
+        for menu_bar in dialog.findChildren(QMenuBar):
+            for top in menu_bar.actions():
+                menu = top.menu()
+                if menu is None or top.text() != "View":
+                    continue
+                for action in menu.actions():
+                    if action.text() == "Image Display" and action.isEnabled():
+                        image_action = action
+        self.assertIsNotNone(image_action)
+        image_action.trigger()
+        window = dialog.image_display_window
+        self.assertIsNotNone(window)
+        self.assertTrue(window.isVisible())
+        self.assertGreater(window.maximumWidth(), window.width())
+        self.assertGreater(window.maximumHeight(), window.height())
+        self.assertIn("S-POL", window.status_label.text())
+        self.assertEqual(window.x_edit.text(), "-250.000")
+        self.assertEqual(window.y_edit.text(), "80.000")
+        window._move_stage(1, 0)
+        self.assertEqual(dialog.image_display.x_edit.text(), "250.000")
+        window.close()
 
     def test_alignment_workspace_embeds_image_display_as_right_screen(self):
         dialog = AlignmentMenuDialog(alignment_state={"mode": "DF"})
@@ -3043,6 +3149,30 @@ EndOfFile;
             dialog._mark_site()
         warning.assert_called_once()
         self.assertEqual(dialog.marked_sites, [])
+
+    def test_darkfield_rejects_bow_tie_and_array_corners(self):
+        from puma_ui.modules.wafer_alignment.dialogs import alignment_site_verdict
+
+        accepted, guidance = alignment_site_verdict("Random geometry corner", "DF")
+        self.assertTrue(accepted)
+        self.assertIn("recommended", guidance)
+        rejected, message = alignment_site_verdict("Bow-tie (DSW)", "DF")
+        self.assertFalse(rejected)
+        self.assertIn("Darkfield", message)
+        self.assertTrue(alignment_site_verdict("Bow-tie (DSW)", "BF")[0])
+        self.assertFalse(alignment_site_verdict("Array corner", "DF")[0])
+
+        dialog = SelectAlignmentSitesDialog("DF")
+        dialog.wafer_view.stage_position = (-1800.0, 1200.0)
+        dialog.site_pattern.setCurrentText("Bow-tie (DSW)")
+        with patch("puma_ui.modules.wafer_alignment.dialogs.QMessageBox.warning") as warning:
+            dialog._mark_site()
+        warning.assert_called_once()
+        self.assertEqual(dialog.marked_sites, [])
+        dialog.site_pattern.setCurrentText("Random geometry corner")
+        dialog._mark_site()
+        self.assertEqual(len(dialog.marked_sites), 1)
+        self.assertEqual(dialog.site_patterns[0], "Random geometry corner")
 
     def test_alignment_actions_follow_recipe_prerequisites(self):
         new_recipe = AlignmentMenuDialog(alignment_state={})

@@ -110,6 +110,10 @@ from .modules.recipe_lifecycle import (
 from .modules.select_inspection import OpenInspectionRecipeDialog
 from .modules.wafer_alignment import AlignmentMenuDialog
 from .modules.wafer_handling import WaferHandlingDialog
+from .modules.wafer_handling.dialog import (
+    config_laser_power_sensitive,
+    new_recipe_laser_power_sensitive,
+)
 from .modules.wafer_map import WaferMapSetupDialog
 from .modules.wafer_properties import WaferPropertiesDialog
 from .modules.wafer_properties.dialogs import normalize_wafer_properties
@@ -636,6 +640,7 @@ class PumaMainWindow(QMainWindow):
             "wafer_aligned": False,
             "required_orientation": "180",
         }
+        self._apply_new_recipe_laser_default(self.current_recipe)
         self.recipe_overview_sections = {}
         self.recipe_overview_groups = {}
         self.recipe_overview_rows = {}
@@ -3027,13 +3032,17 @@ class PumaMainWindow(QMainWindow):
             )
         else:
             callback = actions.get(title)
-        if callback and title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
+        if title == "Alignment" and callback:
+            callback = self._guard_loaded_link("Alignment", callback)
+        elif callback and title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
             callback = self._guard_loaded_aligned_link(title, callback)
         label = ActionLabel(display_text or title, callback)
         label.setProperty("heading", True)
         if callback:
             tip = f"Open {display_text or title}"
-            if title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
+            if title == "Alignment":
+                tip += ". Available after a wafer is loaded. Blank wafers skip alignment."
+            elif title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
                 tip += ". Available after the wafer is loaded and aligned."
             label.setToolTip(tip)
             if context is not None:
@@ -4138,7 +4147,9 @@ class PumaMainWindow(QMainWindow):
         if prompt_result != QMessageBox.Ok:
             return False
         self._recipe_loaded_from_library = False
-        self._set_current_recipe(self.recipe_store.new_recipe(), message="Inspection: New")
+        recipe = self.recipe_store.new_recipe()
+        self._apply_new_recipe_laser_default(recipe)
+        self._set_current_recipe(recipe, message="Inspection: New")
         if self._active_route_key != "setup":
             self._navigate_to("setup")
         self.inspection_status_label.setText(
@@ -7054,7 +7065,7 @@ class PumaMainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Wafer Alignment",
-                "Blank wafers do not require alignment.",
+                "Blank wafers do not require alignment. Continue with Inspection Setup.",
             )
             return False
         if not self.wafer_runtime_state.get("wafer_loaded"):
@@ -7105,7 +7116,7 @@ class PumaMainWindow(QMainWindow):
                 self.current_recipe["dirty"] = True
                 self._set_current_recipe(
                     self.current_recipe,
-                    message="Wafer alignment updated; save required",
+                    message="Wafer alignment complete. Proceed to Wafer Map setup.",
                 )
             else:
                 self.statusBar().showMessage("Wafer Alignment closed without changes", 5000)
@@ -7292,6 +7303,22 @@ class PumaMainWindow(QMainWindow):
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self.statusBar().showMessage("Sample Plan wafermap closed")
 
+    def _config_laser_power_sensitive(self) -> bool:
+        preferences = self.recipe_store.get_preferences()
+        config_path = self.recipe_store.path.with_name("config.xml")
+        return config_laser_power_sensitive(preferences, config_path)
+
+    def _apply_new_recipe_laser_default(self, recipe: dict):
+        runtime = self.wafer_runtime_state or {}
+        wafer_loaded = bool(runtime.get("wafer_loaded"))
+        wafer_sensitive = runtime.get("laser_power_sensitive") if wafer_loaded and "laser_power_sensitive" in runtime else None
+        properties = recipe.setdefault("wafer_properties", {})
+        properties["laser_power_sensitive"] = new_recipe_laser_power_sensitive(
+            wafer_loaded=wafer_loaded,
+            wafer_sensitive=None if wafer_sensitive is None else bool(wafer_sensitive),
+            config_sensitive=self._config_laser_power_sensitive(),
+        )
+
     def open_wafer_handling(self):
         preferences = self.recipe_store.get_preferences()
         config_path = self.recipe_store.path.with_name("config.xml")
@@ -7305,6 +7332,7 @@ class PumaMainWindow(QMainWindow):
                 preferences.get("equipment_constants"),
                 config_path,
             ),
+            config_laser_sensitive=self._config_laser_power_sensitive(),
         )
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         result_state = dialog.result_state()
@@ -7328,6 +7356,15 @@ class PumaMainWindow(QMainWindow):
             return
 
         self.image_display_window = ImageDisplayWindow(self)
+        self.image_display_window.setSizeGripEnabled(True)
+        alignment_page = getattr(self, "workspace_pages", {}).get("alignment")
+        source = getattr(alignment_page, "image_display", None)
+        if source is not None:
+            self.image_display_window.set_alignment_mode(source.alignment_mode)
+            self.image_display_window.apply_stage(source.x_edit.text(), source.y_edit.text())
+            self.image_display_window.apply_optics_snapshot(source.optics_snapshot())
+            self.image_display_window.stage_position_changed = alignment_page._mirror_image_display_stage
+            self.image_display_window._acquire_image()
         self.image_display_window.show()
         self.statusBar().showMessage("Image Display Window opened")
 
@@ -7470,7 +7507,6 @@ class PumaMainWindow(QMainWindow):
                 dot.set_status(status)
 
     _LOADED_ALIGNED_OVERVIEW_LINKS = {
-        "Alignment",
         "Die Layout",
         "Wafer Map",
         "Fourier Filter",
@@ -7482,6 +7518,15 @@ class PumaMainWindow(QMainWindow):
     def _wafer_is_loaded_and_aligned(self) -> bool:
         runtime = getattr(self, "wafer_runtime_state", None) or {}
         return bool(runtime.get("wafer_loaded") and runtime.get("wafer_aligned"))
+
+    def _guard_loaded_link(self, title: str, callback):
+        def open_link(*_args, title=title, callback=callback):
+            if not (getattr(self, "wafer_runtime_state", None) or {}).get("wafer_loaded"):
+                self.statusBar().showMessage(f"Load a wafer before opening {title}.")
+                return
+            return callback()
+
+        return open_link
 
     def _guard_loaded_aligned_link(self, title: str, callback):
         def open_link(*_args, title=title, callback=callback):

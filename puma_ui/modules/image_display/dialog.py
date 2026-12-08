@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Optional
 
 from .simulated_images import pixmap_for_alignment_image
+from .wafer_field import field_crop, motion_arrow_icon, wafer_field_pixmap
 from ...qt_compat import (
     QColor,
     QComboBox,
@@ -23,6 +24,7 @@ from ...qt_compat import (
     QPen,
     QPushButton,
     QRadioButton,
+    QSize,
     QSpinBox,
     QStyle,
     QTableWidget,
@@ -61,6 +63,7 @@ class ImageDisplayWindow(QDialog):
         else:
             self.resize(960, 790)
             self.setMinimumSize(900, 700)
+            self.setSizeGripEnabled(True)
         self.image_count = 0
         self.available_images = ["1 (Left)", "2 (Right)", "3 (Center)", *SIMULATED_ALIGNMENT_IMAGES]
         self.cycle_images = ["Sim Cross Mark 1 (DF)", "Sim Cross Mark 2 (DF)", "Sim Cross Mark 3 (BF)"]
@@ -68,6 +71,9 @@ class ImageDisplayWindow(QDialog):
         self.use_current_optics_for_alignment = False
         self.loaded_optics_source = "Current Machine"
         self.advanced_optics_state = None
+        self.captured_images = {}
+        self.stage_position_changed = None
+        self._optics_notify = False
         self.cycle_timer = QTimer(self)
         self.cycle_timer.timeout.connect(self._cycle_next_image)
         self._build_ui()
@@ -142,6 +148,8 @@ class ImageDisplayWindow(QDialog):
         content.addWidget(self._image_panel(), 1)
         root.addLayout(content, 1)
         root.addWidget(self._status_strip())
+        self._connect_optics_notifications()
+        self._sync_step_controls()
         self._display_current_image(self.current_image.currentText())
 
     def _menu_bar(self) -> QMenuBar:
@@ -167,7 +175,9 @@ class ImageDisplayWindow(QDialog):
             lambda: QMessageBox.information(
                 self,
                 "Image Display Help",
-                "Use Acquire to capture the simulated stage image and the arrow controls to move the stage.",
+                "Acquire stores a snapshot at the current stage position using the current optics. "
+                "Relative Motion moves the stage by the user-defined step or the selected step. "
+                "Optics changes apply to the next acquired image.",
             ),
         )
         return menu
@@ -238,7 +248,7 @@ class ImageDisplayWindow(QDialog):
     def _relative_motion_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("groupPanel")
-        panel.setFixedHeight(150 if self.embedded else 250)
+        panel.setFixedHeight(150 if self.embedded else 268)
         layout = QVBoxLayout(panel)
         if self.embedded:
             layout.setContentsMargins(6, 3, 6, 4)
@@ -249,26 +259,33 @@ class ImageDisplayWindow(QDialog):
         layout.addWidget(QLabel("Relative Motion"))
 
         grid = QGridLayout()
-        grid.setSpacing(2)
+        grid.setSpacing(1)
+        side = 22 if self.embedded else 36
         moves = [
-            (0, 0, "\\", -1, -1),
-            (0, 1, "^", 0, -1),
-            (0, 2, "/", 1, -1),
-            (1, 0, "<", -1, 0),
-            (1, 2, ">", 1, 0),
-            (2, 0, "/", -1, 1),
-            (2, 1, "v", 0, 1),
-            (2, 2, "\\", 1, 1),
+            (0, 0, -1, -1),
+            (0, 1, 0, -1),
+            (0, 2, 1, -1),
+            (1, 0, -1, 0),
+            (1, 2, 1, 0),
+            (2, 0, -1, 1),
+            (2, 1, 0, 1),
+            (2, 2, 1, 1),
         ]
-        for row, column, text, dx, dy in moves:
-            button = QPushButton(text)
-            button.setFixedSize(28, 22 if self.embedded else 25)
-            button.setStyleSheet("color: #0b20d0; font-weight: 700;")
+        arrow_style = (
+            "QPushButton { background: #d9d6cc; border: 1px solid #8d897f; padding: 1px; }"
+            "QPushButton:pressed { background: #c5d7ee; }"
+        )
+        for row, column, dx, dy in moves:
+            button = QPushButton("")
+            button.setFixedSize(side, side)
+            button.setIcon(motion_arrow_icon(dx, dy))
+            button.setIconSize(QSize(side - 6, side - 6))
+            button.setStyleSheet(arrow_style)
             button.clicked.connect(lambda checked=False, dx=dx, dy=dy: self._move_stage(dx, dy))
             grid.addWidget(button, row, column)
         center = QFrame()
-        center.setFixedSize(28, 22 if self.embedded else 25)
-        center.setStyleSheet("background: #d6d2c8; border: 1px solid #aaa69c;")
+        center.setFixedSize(side, side)
+        center.setStyleSheet("background: #d9d6cc; border: 1px solid #8d897f;")
         grid.addWidget(center, 1, 1)
         grid.setColumnStretch(3, 1)
         layout.addLayout(grid)
@@ -277,10 +294,10 @@ class ImageDisplayWindow(QDialog):
         self.custom_step_radio = QRadioButton()
         fixed_row.addWidget(self.custom_step_radio)
         self.custom_motion_step = QDoubleSpinBox()
-        self.custom_motion_step.setDecimals(3)
-        self.custom_motion_step.setRange(0.001, 100000.0)
+        self.custom_motion_step.setDecimals(6)
+        self.custom_motion_step.setRange(0.0, 100000.0)
         self.custom_motion_step.setValue(100.0)
-        self.custom_motion_step.setSuffix(" um")
+        self.custom_motion_step.setSuffix(" µm")
         fixed_row.addWidget(self.custom_motion_step, 1)
         layout.addLayout(fixed_row)
 
@@ -289,7 +306,7 @@ class ImageDisplayWindow(QDialog):
         self.preset_step_radio.setChecked(True)
         step_row.addWidget(self.preset_step_radio)
         self.motion_step = QComboBox()
-        self.motion_step.addItems(["500 um", "250 um", "100 um", "50 um"])
+        self.motion_step.addItems(["500 µm", "250 µm", "100 µm", "50 µm"])
         step_row.addWidget(self.motion_step, 1)
         layout.addLayout(step_row)
         layout.addStretch(1)
@@ -330,8 +347,8 @@ class ImageDisplayWindow(QDialog):
         form.addWidget(self.optics_focus, 4, 1)
         layout.addLayout(form)
 
-        self.optics_table = QTableWidget(3, 6)
-        self.optics_table.setHorizontalHeaderLabels(["Ch", "On", "Pol", "Light", "IRIS", "Mode"])
+        self.optics_table = QTableWidget(3, 7)
+        self.optics_table.setHorizontalHeaderLabels(["Ch", "On", "Pol", "Light", "IRIS", "Mode", "Use FF"])
         self.optics_table.verticalHeader().setVisible(False)
         if self.embedded:
             self.optics_table.horizontalHeader().setFixedHeight(18)
@@ -341,14 +358,14 @@ class ImageDisplayWindow(QDialog):
         else:
             self.optics_table.setFixedHeight(92)
         rows = [
-            ["1", "x", "S", "9.99", "OPEN", "DDark"],
-            ["2", "x", "S", "9.99", "OPEN", "DDark"],
-            ["3", "x", "S", "9.99", "OPEN", "Dark"],
+            ["1", "", "S", "9.99", "OPEN", "DDark", ""],
+            ["2", "", "S", "9.99", "OPEN", "DDark", ""],
+            ["3", "", "S", "9.99", "OPEN", "Dark", ""],
         ]
         for row, values in enumerate(rows):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                if column == 1:
+                if column in (1, 6):
                     item.setCheckState(Qt.Checked)
                     item.setText("")
                 self.optics_table.setItem(row, column, item)
@@ -479,8 +496,12 @@ class ImageDisplayWindow(QDialog):
         layout.addStretch(1)
         self.status_label = QLabel("X =")
         layout.addWidget(self.status_label)
-        layout.addWidget(QLabel("Y ="))
-        layout.addWidget(QLabel("Intensity ="))
+        self.cursor_x_label = QLabel("X =")
+        self.cursor_y_label = QLabel("Y =")
+        self.cursor_intensity_label = QLabel("Intensity =")
+        layout.addWidget(self.cursor_x_label)
+        layout.addWidget(self.cursor_y_label)
+        layout.addWidget(self.cursor_intensity_label)
         return strip
 
     def _move_stage(self, dx: int, dy: int):
@@ -491,13 +512,26 @@ class ImageDisplayWindow(QDialog):
             step = float(step_text)
         x = self._field_value(self.x_edit) + dx * step
         y = self._field_value(self.y_edit) + dy * step
-        self.x_edit.setText(f"{x:.3f}")
-        self.y_edit.setText(f"{y:.3f}")
+        self.apply_stage(x, y)
         self.status_label.setText(f"Stage X = {x:.3f} um   Y = {y:.3f} um")
 
+    def apply_stage(self, x_value, y_value):
+        x_number = float(x_value)
+        y_number = float(y_value)
+        self.x_edit.setText(f"{x_number:.3f}")
+        self.y_edit.setText(f"{y_number:.3f}")
+        if hasattr(self, "viewport"):
+            self.viewport.set_stage(x_number, y_number)
+        callback = getattr(self, "stage_position_changed", None)
+        if callable(callback) and not getattr(self, "_reporting_stage", False):
+            self._reporting_stage = True
+            try:
+                callback(x_number, y_number)
+            finally:
+                self._reporting_stage = False
+
     def _reset_stage(self):
-        self.x_edit.setText("0.000")
-        self.y_edit.setText("0.000")
+        self.apply_stage(0.0, 0.0)
         self.status_label.setText("Stage X = 0.000 um   Y = 0.000 um")
 
     def _toggle_highlight(self):
@@ -541,6 +575,8 @@ class ImageDisplayWindow(QDialog):
         if not enabled_channels:
             QMessageBox.warning(self, "Acquire", "Select at least one channel in the On column.")
             return
+        snapshot = deepcopy(self.optics_snapshot())
+        position = (x, y)
         labels = []
         channel_names = {1: "Left", 2: "Right", 3: "Center"}
         for channel in enabled_channels:
@@ -550,13 +586,28 @@ class ImageDisplayWindow(QDialog):
             )
             labels.append(label)
             self.available_images.append(label)
+            self.captured_images[label] = {"optics": deepcopy(snapshot), "x": position[0], "y": position[1]}
             self.current_image.addItem(label)
         self.current_image.setCurrentText(labels[-1])
-        self.status_label.setText(f"Acquired {len(labels)} channel image(s)")
+        self.status_label.setText(
+            f"Snapshot at X = {x:.3f} um, Y = {y:.3f} um using {snapshot['pixel_size']}, "
+            f"{snapshot['incidence']}, {snapshot['polarization']}"
+        )
         self.viewport.highlight = not self.viewport.highlight
         self.viewport.update()
 
     def _display_current_image(self, image_name: str):
+        capture = self.captured_images.get(image_name) if hasattr(self, "captured_images") else None
+        if capture:
+            self.viewport.set_capture(image_name, capture)
+            if hasattr(self, "status_label"):
+                optics = capture["optics"]
+                self.status_label.setText(
+                    f"Snapshot at X = {capture['x']:.3f} um, Y = {capture['y']:.3f} um "
+                    f"using {optics['pixel_size']}, {optics['incidence']}, {optics['polarization']}"
+                )
+            return
+        self.viewport.clear_capture()
         self.viewport.set_image(image_name)
         if image_name and hasattr(self, "status_label"):
             photo = self.viewport.simulated_pixmap
@@ -662,7 +713,7 @@ class ImageDisplayWindow(QDialog):
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted and dialog.result_settings:
             self.advanced_optics_state = deepcopy(dialog.result_settings)
-            self.status_label.setText("Advanced inspection optics updated")
+            self.status_label.setText("Optics settings will be used for the next acquired image.")
 
     def _load_optics_source(self):
         source = self.optics_source.currentText()
@@ -701,6 +752,86 @@ class ImageDisplayWindow(QDialog):
             self.optics_table.item(row, 3).setText(light)
         self.loaded_optics_source = source
         self.status_label.setText(f"Loaded optics from {source}")
+
+    def _sync_step_controls(self):
+        custom = self.custom_step_radio.isChecked()
+        self.custom_motion_step.setEnabled(custom)
+        self.motion_step.setEnabled(not custom)
+
+    def _connect_optics_notifications(self):
+        for control in self.optics_controls.values():
+            control.currentTextChanged.connect(self._optics_settings_changed)
+        self.optics_focus.editingFinished.connect(self._optics_settings_changed)
+        self.optics_table.itemChanged.connect(self._optics_settings_changed)
+        self.custom_step_radio.toggled.connect(lambda _checked: self._sync_step_controls())
+        self.preset_step_radio.toggled.connect(lambda _checked: self._sync_step_controls())
+        self._optics_notify = True
+
+    def _optics_settings_changed(self, *_args):
+        if not getattr(self, "_optics_notify", False) or not hasattr(self, "status_label"):
+            return
+        self.status_label.setText("Optics settings will be used for the next acquired image.")
+
+    def optics_snapshot(self) -> dict:
+        channels = []
+        for row in range(self.optics_table.rowCount()):
+            channels.append(
+                {
+                    "on": self.optics_table.item(row, 1).checkState() == Qt.Checked,
+                    "polarization": self.optics_table.item(row, 2).text(),
+                    "light": self.optics_table.item(row, 3).text(),
+                    "iris": self.optics_table.item(row, 4).text(),
+                    "mode": self.optics_table.item(row, 5).text(),
+                    "use_ff": self.optics_table.item(row, 6).checkState() == Qt.Checked,
+                }
+            )
+        return {
+            "pixel_size": self.optics_controls["Pixel Size"].currentText(),
+            "sample_rate": self.optics_controls["Sample Rate"].currentText(),
+            "incidence": self.optics_controls["Incidence"].currentText(),
+            "polarization": self.optics_controls["Polarization"].currentText(),
+            "focus": self.optics_focus.text(),
+            "channels": channels,
+            "advanced": deepcopy(self.advanced_optics_state),
+            "source": self.loaded_optics_source,
+        }
+
+    def apply_optics_snapshot(self, snapshot: dict):
+        notify = self._optics_notify
+        self._optics_notify = False
+        try:
+            self.optics_controls["Pixel Size"].setCurrentText(snapshot["pixel_size"])
+            self.optics_controls["Sample Rate"].setCurrentText(snapshot["sample_rate"])
+            self.optics_controls["Incidence"].setCurrentText(snapshot["incidence"])
+            self.optics_controls["Polarization"].setCurrentText(snapshot["polarization"])
+            self.optics_focus.setText(snapshot["focus"])
+            for row, channel in enumerate(snapshot.get("channels") or []):
+                if row >= self.optics_table.rowCount():
+                    break
+                self.optics_table.item(row, 1).setCheckState(
+                    Qt.Checked if channel.get("on", True) else Qt.Unchecked
+                )
+                self.optics_table.item(row, 2).setText(str(channel.get("polarization", "S")))
+                self.optics_table.item(row, 3).setText(str(channel.get("light", "9.99")))
+                self.optics_table.item(row, 4).setText(str(channel.get("iris", "OPEN")))
+                self.optics_table.item(row, 5).setText(str(channel.get("mode", "DDark")))
+                self.optics_table.item(row, 6).setCheckState(
+                    Qt.Checked if channel.get("use_ff", True) else Qt.Unchecked
+                )
+            self.advanced_optics_state = deepcopy(snapshot.get("advanced"))
+            self.loaded_optics_source = str(snapshot.get("source") or self.loaded_optics_source)
+        finally:
+            self._optics_notify = notify
+
+    def _report_image_cursor(self, x_value: float, y_value: float):
+        seed = int(x_value * 17 + y_value * 31)
+        capture = getattr(self.viewport, "capture", None)
+        if capture:
+            seed += sum(ord(character) for character in str(capture["optics"].get("pixel_size", "")))
+        intensity = seed % 4096
+        self.cursor_x_label.setText(f"X = {x_value:.1f}")
+        self.cursor_y_label.setText(f"Y = {y_value:.1f}")
+        self.cursor_intensity_label.setText(f"Intensity = {intensity}")
 
     def _use_for_alignment(self):
         self.use_current_optics_for_alignment = True
@@ -1324,12 +1455,54 @@ class ImageViewport(QWidget):
         self.zoom_percent = 100
         self.alignment_mode = "DF"
         self.bf_magnification = "Low Mag"
+        self.capture = None
+        self.stage_x = 0.0
+        self.stage_y = 0.0
+        self.follow_stage = True
+        self.setMouseTracking(True)
+
+    def set_stage(self, x_value: float, y_value: float):
+        x_number = float(x_value)
+        y_number = float(y_value)
+        moved = abs(x_number - self.stage_x) > 0.001 or abs(y_number - self.stage_y) > 0.001
+        self.stage_x = x_number
+        self.stage_y = y_number
+        if moved:
+            self.follow_stage = True
+        self.update()
 
     def set_image(self, image_name: str):
+        self.capture = None
         self.current_image_name = image_name
         self.simulated_pixmap = pixmap_for_alignment_image(image_name)
         self.highlight = image_name.endswith("(Center)") or self._is_simulated_alignment_image()
         self.update()
+
+    def set_capture(self, image_name: str, capture: dict):
+        self.current_image_name = image_name
+        self.capture = capture
+        self.follow_stage = False
+        self.simulated_pixmap = None
+        self.highlight = True
+        self.update()
+
+    def clear_capture(self):
+        self.capture = None
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        display = self._owning_display()
+        if display is not None:
+            display._report_image_cursor(500.0 * pos.x() / max(1, self.width()), 500.0 * pos.y() / max(1, self.height()))
+        super().mouseMoveEvent(event)
+
+    def _owning_display(self):
+        widget = self.parent()
+        while widget is not None:
+            if hasattr(widget, "_report_image_cursor") and hasattr(widget, "optics_snapshot"):
+                return widget
+            widget = widget.parent()
+        return None
 
     def set_alignment_view(self, mode: str, magnification: str = "Low Mag"):
         self.alignment_mode = "BF" if str(mode).upper() == "BF" else "DF"
@@ -1348,7 +1521,11 @@ class ImageViewport(QWidget):
             extra_y = int(base_rect.height() * (scale - 1.0) / 2)
             rect = base_rect.adjusted(-extra_x, -extra_y, extra_x, extra_y)
             painter.fillRect(rect, self._background_for_image())
-            if self.simulated_pixmap is not None and not self.simulated_pixmap.isNull():
+            if self._paint_wafer_field(painter, rect):
+                pass
+            elif self.capture:
+                self._paint_simulated_alignment_image(painter, rect)
+            elif self.simulated_pixmap is not None and not self.simulated_pixmap.isNull():
                 self._paint_simulated_photo(painter, rect)
             elif self._is_simulated_alignment_image():
                 self._paint_simulated_alignment_image(painter, rect)
@@ -1381,6 +1558,41 @@ class ImageViewport(QWidget):
         finally:
             painter.end()
 
+    def _view_stage(self) -> tuple[float, float]:
+        if self.capture and not self.follow_stage:
+            return float(self.capture.get("x", 0.0)), float(self.capture.get("y", 0.0))
+        return self.stage_x, self.stage_y
+
+    def _paint_wafer_field(self, painter: QPainter, rect) -> bool:
+        field = wafer_field_pixmap()
+        if field is None or field.isNull() or rect.width() < 2 or rect.height() < 2:
+            return False
+        stage_x, stage_y = self._view_stage()
+        left, top, source_width, source_height = field_crop(
+            stage_x,
+            stage_y,
+            field.width(),
+            field.height(),
+            rect.width(),
+            rect.height(),
+            self.zoom_percent,
+            high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
+        )
+        painter.drawPixmap(
+            rect.left(),
+            rect.top(),
+            rect.width(),
+            rect.height(),
+            field,
+            left,
+            top,
+            source_width,
+            source_height,
+        )
+        painter.setPen(QPen(QColor("#f4f4f4"), 1))
+        painter.drawText(rect.left() + 12, rect.bottom() - 16, "Wafer")
+        return True
+
     def _paint_simulated_photo(self, painter: QPainter, rect):
         scaled = self.simulated_pixmap.scaled(
             rect.size(),
@@ -1407,7 +1619,23 @@ class ImageViewport(QWidget):
         return self.current_image_name.startswith("Sim Cross Mark")
 
     def _paint_simulated_alignment_image(self, painter: QPainter, rect):
-        seed = sum(ord(character) for character in self.current_image_name)
+        seed_text = self.current_image_name
+        if self.capture:
+            optics = self.capture.get("optics") or {}
+            seed_text += "|".join(
+                [
+                    str(optics.get("pixel_size", "")),
+                    str(optics.get("sample_rate", "")),
+                    str(optics.get("incidence", "")),
+                    str(optics.get("polarization", "")),
+                    str(optics.get("focus", "")),
+                    str(self.capture.get("x", "")),
+                    str(self.capture.get("y", "")),
+                ]
+            )
+            for channel in optics.get("channels") or []:
+                seed_text += f"{channel.get('on')}|{channel.get('light')}|{channel.get('mode')}|{channel.get('use_ff')}"
+        seed = sum(ord(character) for character in seed_text)
         dark_field = self.alignment_mode != "BF" and (
             "(DF)" in self.current_image_name or "Capture" in self.current_image_name
         )
@@ -1472,6 +1700,15 @@ class ImageViewport(QWidget):
             rect.bottom() - 18,
             f"{view_name} | Cross mark X {mark_x - rect.center().x()} px, Y {mark_y - rect.center().y()} px",
         )
+        if self.capture:
+            optics = self.capture.get("optics") or {}
+            painter.drawText(
+                rect.left() + 12,
+                rect.top() + 36,
+                f"Snapshot X {float(self.capture.get('x', 0.0)):.3f}  "
+                f"Y {float(self.capture.get('y', 0.0)):.3f}  "
+                f"{optics.get('pixel_size', '')}  {optics.get('incidence', '')}",
+            )
 
     def _background_for_image(self) -> QColor:
         if self.alignment_mode == "BF":

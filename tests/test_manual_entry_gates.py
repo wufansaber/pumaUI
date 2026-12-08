@@ -10,7 +10,7 @@ from puma_ui.modules.inspection_tests import TestsSetupDialog, default_test
 from puma_ui.modules.lot_plan import LotPlanDialog
 from puma_ui.modules.run_control import RunOneWaferDialog
 from puma_ui.modules.wafer_post_processing import WaferPostProcessingDialog
-from puma_ui.qt_compat import QApplication, QTimer, Qt
+from puma_ui.qt_compat import QApplication, QLabel, QTimer, Qt
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import click, close_workspace_page, process_events, visible_button
@@ -275,6 +275,27 @@ class ManualEntryGateTests(unittest.TestCase):
         warning.assert_not_called()
         care_dialog.assert_called_once()
         close_workspace_page(self.window, "End")
+
+    def test_loaded_wafer_can_open_alignment_before_it_is_aligned(self):
+        label = self.window.overview_action_labels["Alignment"]
+        self.window.wafer_runtime_state.update({"wafer_loaded": False, "wafer_aligned": False})
+        label.activate()
+        self.assertIn("Load a wafer", self.window.statusBar().currentMessage())
+
+        self.window.wafer_runtime_state.update({"wafer_loaded": True, "wafer_aligned": False})
+        label.activate()
+        page = self.window.workspace_pages.get("alignment")
+        self.assertIsNotNone(page)
+        self.assertFalse(self.window.wafer_runtime_state.get("wafer_aligned"))
+        guide = page.findChild(QLabel, "alignmentGuidelines")
+        self.assertIn("bow-tie", guide.text())
+        close_workspace_page(self.window, "End")
+
+        self.window.current_recipe.setdefault("wafer_properties", {})["type"] = "Blank"
+        with patch("puma_ui.main_window.QMessageBox.information") as information:
+            self.assertFalse(self.window.open_alignment_menu())
+        information.assert_called_once()
+        self.assertIn("Inspection Setup", information.call_args.args[2])
 
     def test_open_tests_page_refreshes_completed_live_map_and_alignment(self):
         loaded = self.store.save_recipe({

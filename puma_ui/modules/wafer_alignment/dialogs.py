@@ -14,6 +14,7 @@ from ...qt_compat import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenuBar,
     QMessageBox,
     QPainter,
     QPen,
@@ -30,6 +31,39 @@ from ...qt_compat import (
     QWidget,
 )
 from ...widgets import ClassicButton
+
+
+ALIGNMENT_SITE_PATTERNS = (
+    "Random geometry corner",
+    "Array corner",
+    "Bow-tie (DSW)",
+    "Repeating geometry",
+)
+
+
+def alignment_site_verdict(pattern: str, mode: str = "DF") -> tuple[bool, str]:
+    """Darkfield site rules for the Puma 9980. Brightfield may use a bow-tie."""
+    kind = str(pattern or "").strip().lower()
+    darkfield = str(mode or "DF").upper() != "BF"
+    if "bow" in kind:
+        if darkfield:
+            return (
+                False,
+                "The bow-tie pattern on DSW is not a good alignment site on a Darkfield tool. Do not select this site.",
+            )
+        return True, "The bow-tie pattern can be used on a Brightfield tool."
+    if "array" in kind:
+        return (
+            False,
+            "Corners of array geometry are not recommended. The repeating signal is a poor alignment target.",
+        )
+    if "repeat" in kind:
+        return False, "Do not select a site close to repeating geometry."
+    if "random" in kind:
+        if darkfield:
+            return True, "Random geometry corners are recommended alignment targets on Darkfield."
+        return True, "A random geometry corner is a valid Brightfield alignment target."
+    return True, "Select a unique site with enough pattern in the optics state used for alignment."
 
 
 ALIGNMENT_QUALITY_ROWS = ("correlation", "uniqueness", "sharpness", "feature")
@@ -165,6 +199,7 @@ class AlignmentMenuDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
+        layout.addWidget(self._alignment_menu())
 
         header = QHBoxLayout()
         title = QLabel("Alignment")
@@ -237,6 +272,14 @@ class AlignmentMenuDialog(QDialog):
         ):
             button.setMinimumHeight(58)
         controls_layout.addLayout(actions)
+        guidelines = QLabel(
+            "Alignment on this system is done in Darkfield. Use Image Display to acquire an "
+            "inspection image before choosing a site. Random geometry corners are recommended. "
+            "Do not select a bow-tie (DSW) site or an array corner."
+        )
+        guidelines.setWordWrap(True)
+        guidelines.setObjectName("alignmentGuidelines")
+        controls_layout.addWidget(guidelines)
 
         summary_title = QLabel("Current Alignment")
         summary_title.setObjectName("alignmentSectionTitle")
@@ -291,6 +334,42 @@ class AlignmentMenuDialog(QDialog):
         self.workspace_splitter.setSizes([410, 1030])
         layout.addWidget(self.workspace_splitter, 1)
         self._refresh_action_states()
+
+    def _alignment_menu(self) -> QMenuBar:
+        menu = QMenuBar(self)
+        view_menu = menu.addMenu("View")
+        view_menu.addAction("Image Display", self._show_image_display_window)
+        return menu
+
+    def _show_image_display_window(self):
+        existing = getattr(self, "image_display_window", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    self._set_alignment_status("Image Display window opened")
+                    return existing
+            except RuntimeError:
+                existing = None
+        source = self.image_display
+        owner = self.window() if self.window() is not None else self
+        window = ImageDisplayWindow(owner, alignment_mode=source.alignment_mode)
+        window.setSizeGripEnabled(True)
+        window.set_alignment_mode(source.alignment_mode)
+        window.apply_stage(source.x_edit.text(), source.y_edit.text())
+        window.apply_optics_snapshot(source.optics_snapshot())
+        window.stage_position_changed = self._mirror_image_display_stage
+        window._acquire_image()
+        window.show()
+        self.image_display_window = window
+        self._set_alignment_status("Image Display window opened")
+        return window
+
+    def _mirror_image_display_stage(self, x_value: float, y_value: float):
+        if not hasattr(self, "image_display"):
+            return
+        self.image_display.apply_stage(x_value, y_value)
 
     def _has_alignment_sites(self) -> bool:
         return bool(
@@ -540,6 +619,13 @@ class AlignmentMenuDialog(QDialog):
             self._set_alignment_status("Optics updated and retrained")
 
     def _open_manual_alignment(self):
+        if not (self.manual_alignment_enabled and self.alignment_failed):
+            QMessageBox.warning(
+                self,
+                "Manual Alignment",
+                "Manual alignment is available only when it is enabled and wafer alignment has failed.",
+            )
+            return
         available = self.alignment_state.get("sites_defined") or (
             self.alignment_result and self.alignment_result.get("sites_defined")
         )
@@ -1449,6 +1535,8 @@ class SelectAlignmentSitesDialog(QDialog):
         )
         self.current_simulated_image = self.simulated_images[0]
         self.generated_image_count = 0
+        self.site_patterns = ["", ""]
+        self.inspection_image_acquired = False
         self.use_pattern_matching = True
         self.high_precision_alignment = False
         self.setWindowTitle("Select Alignment Sites")
@@ -1583,6 +1671,7 @@ class SelectAlignmentSitesDialog(QDialog):
         layout.setSpacing(8)
 
         layout.addWidget(self._select_sites_orientation_group())
+        layout.addWidget(self._alignment_guidelines())
 
         title = QLabel("Site Coordinates")
         title.setStyleSheet("color: #1641d8;")
@@ -1753,7 +1842,51 @@ class SelectAlignmentSitesDialog(QDialog):
     def _adjust_focus(self, delta: float):
         self.focus_spin.setValue(self.focus_spin.value() + delta)
 
+    def _alignment_guidelines(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        title = QLabel("Site Pattern")
+        title.setStyleSheet("color: #1641d8;")
+        layout.addWidget(title)
+        self.site_pattern = QComboBox()
+        self.site_pattern.addItems(list(ALIGNMENT_SITE_PATTERNS))
+        self.site_pattern.currentTextChanged.connect(self._site_pattern_changed)
+        layout.addWidget(self.site_pattern)
+        self.site_guidance = QLabel()
+        self.site_guidance.setWordWrap(True)
+        layout.addWidget(self.site_guidance)
+        acquire = QPushButton("Acquire Inspection Image")
+        acquire.clicked.connect(self._acquire_inspection_image)
+        layout.addWidget(acquire)
+        self._site_pattern_changed(self.site_pattern.currentText())
+        return box
+
+    def _site_pattern_changed(self, pattern: str):
+        acceptable, message = alignment_site_verdict(pattern, self.mode)
+        color = "#1d6b32" if acceptable else "#9a2b2b"
+        if hasattr(self, "site_guidance"):
+            self.site_guidance.setText(message)
+            self.site_guidance.setStyleSheet(f"color: {color};")
+
+    def _acquire_inspection_image(self):
+        self.inspection_image_acquired = True
+        if hasattr(self, "image_display"):
+            self.image_display.viewport.setFocus()
+            self.image_display.viewport.update()
+        self.instruction_label.setText(
+            "Inspection image acquired. Confirm the site is unique in Darkfield before marking it."
+            if self.mode != "BF"
+            else "Inspection image acquired. Confirm the site has a unique pattern before marking it."
+        )
+
     def _mark_site(self):
+        pattern = self.site_pattern.currentText() if hasattr(self, "site_pattern") else "Random geometry corner"
+        acceptable, message = alignment_site_verdict(pattern, self.mode)
+        if not acceptable:
+            QMessageBox.warning(self, "Alignment Site", message)
+            return
         x_value, y_value = self.wafer_view.stage_position
         if not self._inside_alignment_box(x_value, y_value):
             QMessageBox.warning(
@@ -1789,6 +1922,8 @@ class SelectAlignmentSitesDialog(QDialog):
         else:
             self.marked_sites.append((x_value, y_value))
         self.site_images[row] = image_name
+        if row < len(self.site_patterns):
+            self.site_patterns[row] = pattern
         self.aligned = False
         self.wafer_view.marked_sites = list(self.marked_sites)
         self.site_table.setItem(row, 1, QTableWidgetItem(f"{x_value:.3f}"))
@@ -1924,6 +2059,7 @@ class SelectAlignmentSitesDialog(QDialog):
             field.blockSignals(True)
             field.setText(f"{value:.3f}")
             field.blockSignals(False)
+        self.image_display.viewport.set_stage(x_value, y_value)
         self.image_display.status_label.setText(
             f"Stage X = {x_value:.3f} um   Y = {y_value:.3f} um"
         )
