@@ -9,6 +9,7 @@ from .modules.inspection_tests import default_test
 from .modules.lot_plan import default_lot_plan_state
 from .modules.run_control import default_run_setup, generate_inspection_result
 from .modules.wafer_post_processing import default_wpp_state
+from .modules.wafer_properties.dialogs import normalize_wafer_properties
 
 
 DEMO_RECIPE_ID = "puma-demo-recipe"
@@ -83,10 +84,11 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
     wafer_properties.setdefault("type", "Patterned")
     wafer_properties.setdefault("diameter_mm", 300)
     wafer_properties.setdefault("laser_power_sensitive", False)
-    wafer_properties.setdefault("laser_power_factor", 0.035)
+    wafer_properties.setdefault("laser_power_factor", "0.03500")
     wafer_properties.setdefault("layer", prepared.get("step", "Layer1"))
     wafer_properties.setdefault("dark_wafer_auto_focus", False)
-    wafer_properties.setdefault("wafer_darkness_level", 0)
+    wafer_properties.setdefault("wafer_darkness_level", "Dark")
+    prepared["wafer_properties"] = normalize_wafer_properties(wafer_properties)
 
     if not prepared.get("alignment"):
         prepared["alignment"] = _demo_alignment()
@@ -474,7 +476,7 @@ def virtual_figure_recipe() -> dict:
             "laser_power_factor": "0.03500",
             "layer": "-",
             "dark_wafer_auto_focus": False,
-            "wafer_darkness_level": "Level 1",
+            "wafer_darkness_level": "Dark",
         },
         "alignment": {
             "mode": "DF",

@@ -285,8 +285,12 @@ class DieCornerMap(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setFixedSize(118, 118)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
         self.zoom_callback = None
+        self.setToolTip("Low mag die corner image. Click the magnifier to enlarge it.")
+
+    def _over_magnifier(self, pos) -> bool:
+        return pos.x() >= self.width() - 24 and pos.y() >= self.height() - 24
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
@@ -312,8 +316,13 @@ class DieCornerMap(QWidget):
             painter.end()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if self.zoom_callback:
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if self.zoom_callback and self._over_magnifier(pos):
             self.zoom_callback()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self.setCursor(Qt.PointingHandCursor if self._over_magnifier(pos) else Qt.ArrowCursor)
 
 
 class WaferDisk(QWidget):

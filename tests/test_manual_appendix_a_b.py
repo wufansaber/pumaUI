@@ -196,6 +196,18 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
             [action.text() for action in setup_run.menu().actions()],
             ["Run One Wafer", "View Current Run Log", "Snapshot Review"],
         )
+        setup_labels = [action.text() for action in setup_action.menu().actions() if action.text()]
+        self.assertEqual(setup_labels[:8], [
+            "Select Inspection",
+            "Wafer",
+            "Tests",
+            "Lot Plan",
+            "Wafer Post Processing",
+            "Setup Run",
+            "Save Inspection",
+            "Recipe Generation...",
+        ])
+        self.assertIn("End", setup_labels)
         self.assertTrue({
             "Inspection Queue", "Lot Plan", "Snapshot Review", "View Run Log",
         }.issubset(actions("Run")))
@@ -220,6 +232,28 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
         self.assertTrue({"Review Toolbar", "Review Image Toolbar"}.issubset(
             {action.text() for action in toolbar_action.menu().actions()}
         ))
+
+    def test_main_menu_setup_selects_an_existing_recipe(self):
+        window = self.make_window()
+        self.assertEqual(window._active_route_key, "home")
+        with patch.object(window, "open_inspection_recipe") as open_recipe:
+            window.home_setup_button.click()
+            process_events()
+            open_recipe.assert_not_called()
+            window.left_nav_buttons["select_inspection"].click()
+            process_events()
+        open_recipe.assert_called_once()
+        self.assertEqual(window._active_route_key, "setup")
+        self.assertFalse(window.left_navigation.isHidden())
+        self.assertEqual(
+            window.left_nav_buttons["recipe_generation"].toolTip(),
+            "Define AutoLearn-Ready recipes. Recipe Generation is part of the XP option.",
+        )
+        with patch("puma_ui.main_window.XPRecipeGeneratorDialog") as generator:
+            generator.return_value.exec.return_value = QDialog.Rejected
+            generator.return_value.generated_recipes = []
+            window.left_nav_buttons["recipe_generation"].click()
+        generator.assert_called_once()
 
     def test_review_toolbar_visibility_controls_are_reversible(self):
         dialog = ReviewWorkspace(review_result())

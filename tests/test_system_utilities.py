@@ -24,10 +24,13 @@ from puma_ui.modules.system_status import (
     SendLotsDialog,
     SoftwareOptionsDialog,
     SystemLogDialog,
+    WaferHandlerConfigDialog,
     normalized_data_transfer,
     normalized_equipment_constants,
+    transfer_timer_error,
+    wafer_id_session_settings,
 )
-from puma_ui.qt_compat import QApplication, QMessageBox, Qt
+from puma_ui.qt_compat import QApplication, QLabel, QMessageBox, Qt
 from puma_ui.recipe_store import RecipeStore, SCHEMA_VERSION
 
 
@@ -145,12 +148,48 @@ class SystemUtilitiesTests(unittest.TestCase):
 
     def test_equipment_constants_dialog_returns_all_tabs(self):
         dialog = EquipmentConstantsDialog()
-        self.assertEqual(dialog.tabs.count(), 4)
+        self.assertEqual(dialog.tabs.count(), 5)
+        self.assertEqual(dialog.tabs.tabText(4), "Carrier/Wafer ID")
+        self.assertEqual(dialog.controls["production_read_wafer_id"].text(), "WaferIdReadEnable (Read wafer ID)")
         dialog.controls["device_name"].setText("SIM-9980")
         dialog.controls["poll_delay"].setValue(20)
+        dialog.controls["production_read_wafer_id"].setChecked(True)
         dialog._finish()
         self.assertEqual(dialog.result_constants["device_name"], "SIM-9980")
         self.assertEqual(dialog.result_constants["poll_delay"], 20)
+        self.assertTrue(dialog.result_constants["production_read_wafer_id"])
+
+    def test_wafer_handler_config_rejects_zero_timer_without_pushbutton(self):
+        self.assertIn("LOAD_TRANSFER_COMPLETION_TIMER", transfer_timer_error({
+            "MANUAL_LOAD_PORT_TRANSFER_TIMERS": "1",
+            "LOAD_PORT_UI_PRESENT": "0",
+            "LOAD_TRANSFER_COMPLETION_TIMER": "0",
+            "UNLOAD_TRANSFER_COMPLETION_TIMER": "15",
+        }))
+        dialog = WaferHandlerConfigDialog({"config_xml": {}})
+        labels = [label.text() for label in dialog.findChildren(QLabel)]
+        self.assertTrue(any("Wafer Handler > General" in text for text in labels))
+        self.assertEqual(dialog.load_port_ui.text(), "Load Port UI Present")
+        dialog.timers.setChecked(True)
+        dialog.load_port_ui.setChecked(False)
+        dialog.load_timer.setValue(0)
+        with patch.object(QMessageBox, "warning"):
+            dialog._finish()
+        self.assertIsNone(dialog.result_config)
+        dialog.load_port_ui.setChecked(True)
+        dialog.unload_timer.setValue(8)
+        dialog.abort_timer.setValue(0)
+        dialog.wafer_id_system.setChecked(True)
+        dialog._finish()
+        self.assertEqual(dialog.result_config["LOAD_PORT_UI_PRESENT"], "1")
+        self.assertEqual(dialog.result_config["LOAD_TRANSFER_COMPLETION_TIMER"], "0")
+        self.assertEqual(dialog.result_config["WAFER_ID_SYSTEM"], "1")
+        settings = wafer_id_session_settings(
+            {"config_xml": dialog.result_config},
+            {"production_read_wafer_id": True},
+        )
+        self.assertTrue(settings["system_configured"])
+        self.assertTrue(settings["read_enable"])
 
     def test_transfer_queue_retries_and_deletes_selected_lots(self):
         items = [{"id": "q1", "lot_id": "LOT-1", "wafer_id": "W01", "status": "Failed", "error": "Offline"}]

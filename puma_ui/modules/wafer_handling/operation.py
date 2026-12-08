@@ -1,10 +1,81 @@
 from __future__ import annotations
 
+from datetime import datetime
 from math import ceil
 from time import monotonic
 from typing import Callable, Optional
 
-from ...qt_compat import QTimer
+from ...qt_compat import QDialog, QHBoxLayout, QLabel, QPushButton, Qt, QTimer, QVBoxLayout
+
+
+def semi_wafer_id(port: int, slot: int, when: datetime | None = None) -> str:
+    """SEMI-style wafer ID: lot (year, quarter, batch) plus the wafer number.
+
+    One load port shares a lot. The wafer number is that wafer's place in the
+    lot, W01 through W25. The batch serial keeps each port's lot unique.
+    Example shape: WAF-2026Q4-0481-W03.
+    """
+    moment = when or datetime.now()
+    quarter = (moment.month - 1) // 3 + 1
+    batch = 480 + int(port)
+    wafer_number = max(1, min(25, int(slot)))
+    return f"WAF-{moment.year}Q{quarter}-{batch:04d}-W{wafer_number:02d}"
+
+
+def operation_status_text(phase: str, phase_elapsed: int, phase_ms: int) -> str:
+    """Operator message for one transfer phase.
+
+    Loading includes flat/notch find, then Wafer Center Find. The center-find
+    message is the one shown while the slot is still marked Loading.
+    """
+    if phase == "Loading":
+        if phase_elapsed < max(1, phase_ms) * 0.55:
+            return "Loading a Wafer"
+        return "Locating Wafer Center..."
+    if phase == "Aligning":
+        return "Aligning Wafer"
+    if phase == "Unloading":
+        return "Unloading a Wafer"
+    return phase or "Wafer Operation"
+
+
+class WaferOperationStatusDialog(QDialog):
+    """Status window shown while a wafer is loading, centering, or unloading."""
+
+    def __init__(self, on_cancel, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Status")
+        self.setModal(False)
+        self.setWindowModality(Qt.NonModal)
+        self.setFixedSize(420, 148)
+        self._on_cancel = on_cancel
+        self.setStyleSheet(
+            "QDialog { background: #f4f0e4; font-family: Arial, Helvetica, sans-serif; font-size: 11px; }"
+            "QPushButton { background: #e7e5dc; border: 1px solid #77736b; min-height: 24px; padding: 2px 12px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        self.message = QLabel("Loading a Wafer")
+        self.message.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.message, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setFixedSize(96, 28)
+        self.cancel_button.clicked.connect(self._cancel)
+        buttons.addWidget(self.cancel_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+    def show_message(self, text: str):
+        self.message.setText(text)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+
+    def _cancel(self):
+        if self._on_cancel:
+            self._on_cancel()
 
 
 class TimedWaferOperation:

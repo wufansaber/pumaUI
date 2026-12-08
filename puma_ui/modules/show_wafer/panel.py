@@ -32,7 +32,12 @@ from ...widgets import (
     wafer_disk_with_notch,
     wafer_thumbnail_kind,
 )
-from ..wafer_handling.operation import TimedWaferOperation
+from ..wafer_handling.operation import (
+    TimedWaferOperation,
+    WaferOperationStatusDialog,
+    operation_status_text,
+    semi_wafer_id,
+)
 
 LOAD_PORTS = (1, 2)
 _LAMP_ON = "#3cbf4a"
@@ -618,21 +623,30 @@ class ShowWaferPanel(QFrame):
         load.setIcon(_pixmap_icon("cassette", 28))
         load.setIconSize(QSize(22, 22))
         load.setFixedHeight(36)
-        load.clicked.connect(lambda checked=False, value=port_number: self.load_selected_wafer(value))
+        load.clicked.connect(lambda checked=False, value=port_number: self._load_carrier(value))
         unload = QPushButton("Unload")
         unload.setIcon(_pixmap_icon("cassette", 28))
         unload.setIconSize(QSize(22, 22))
         unload.setFixedHeight(36)
-        unload.clicked.connect(lambda checked=False, value=port_number: self.unload_selected_wafer(value))
+        unload.clicked.connect(lambda checked=False, value=port_number: self._unload_carrier(value))
         commands.addWidget(load)
         commands.addWidget(unload)
         layout.addLayout(commands)
 
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        mark = QLabel("▶")
+        mark.setStyleSheet("color: #2b5fd9; font-size: 13px; font-weight: 700;")
+        mark.setFixedWidth(14)
         tab = QPushButton(f"Port {port_number}")
         tab.setCheckable(True)
         tab.setFixedHeight(22)
         tab.clicked.connect(lambda checked=False, value=port_number: self.select_port(value))
-        layout.addWidget(tab, alignment=Qt.AlignHCenter)
+        tab_row.addStretch(1)
+        tab_row.addWidget(mark)
+        tab_row.addWidget(tab)
+        tab_row.addStretch(1)
+        layout.addLayout(tab_row)
 
         cassette = QFrame()
         cassette.setObjectName("showCassette")
@@ -684,6 +698,7 @@ class ShowWaferPanel(QFrame):
         self.port_controls[port_number] = {
             "load": load,
             "unload": unload,
+            "mark": mark,
             "tab": tab,
             "stack": stack,
             "slots": slots,
@@ -834,7 +849,7 @@ class ShowWaferPanel(QFrame):
             self.wafer_source_slot = slot
             self.slot_states[port][slot] = "Aligned" if align else "Loaded"
             if self.read_wafer_id:
-                self.wafer_ids[port][slot] = f"W{port}-{slot:02d}"
+                self.wafer_ids[port][slot] = semi_wafer_id(port, slot)
             self.last_transfer_outcome = "Completed"
             self.last_transfer_error = ""
             final = "Aligned" if align else "Loaded"
@@ -922,6 +937,7 @@ class ShowWaferPanel(QFrame):
             "phases": list(phases),
             "index": 0,
             "elapsed_ms": 0,
+            "previous_state": self.slot_states[port].get(slot, "Present"),
             "finish": finish,
         }
         self.slot_states[port][slot] = phases[0]
@@ -930,6 +946,7 @@ class ShowWaferPanel(QFrame):
         if self.operation.duration_ms == 0:
             self._complete_slot_animation()
             return
+        self._show_operation_status(phases[0], 0)
         self._sequence_timer.start()
 
     def _tick_slot_animation(self):
@@ -950,6 +967,7 @@ class ShowWaferPanel(QFrame):
             self._set_status(sequence["phases"][phase_index])
             self._refresh()
         phase_elapsed = sequence["elapsed_ms"] - phase_index * self._slot_phase_ms()
+        self._show_operation_status(sequence["phases"][phase_index], phase_elapsed)
         row = self.port_controls[port]["slots"][slot]
         row.pulse = min(1.0, phase_elapsed / 360.0)
         row.update()
@@ -982,10 +1000,35 @@ class ShowWaferPanel(QFrame):
         self._sequence_timer.stop()
         self._complete_slot_animation()
 
+    def _show_operation_status(self, phase: str, phase_elapsed: int):
+        if not hasattr(self, "operation_status_dialog"):
+            self.operation_status_dialog = WaferOperationStatusDialog(self._cancel_slot_animation, self)
+        self.operation_status_dialog.show_message(
+            operation_status_text(phase, phase_elapsed, self._slot_phase_ms())
+        )
+
+    def _hide_operation_status(self):
+        dialog = getattr(self, "operation_status_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.hide()
+
+    def _cancel_slot_animation(self):
+        sequence = self._sequence
+        if not sequence:
+            self._hide_operation_status()
+            return
+        self._sequence_timer.stop()
+        self._sequence = None
+        self.slot_states[sequence["port"]][sequence["slot"]] = sequence.get("previous_state", "Present")
+        self._hide_operation_status()
+        self._refresh()
+        self._set_status("Wafer operation cancelled.")
+
     def _complete_slot_animation(self):
         sequence = self._sequence
         self._sequence = None
         self._sequence_timer.stop()
+        self._hide_operation_status()
         if sequence:
             sequence["finish"]()
 
@@ -1020,17 +1063,11 @@ class ShowWaferPanel(QFrame):
             selected_slot = self.selected_slots[port_number]
             mapped = bool(self.carrier_mapped.get(port_number)) and loaded
             controls["tab"].setChecked(selected)
-            controls["tab"].setText(("▶ " if selected else "") + f"Port {port_number}")
-            selected_is_loaded = (
-                loaded
-                and self.wafer_loaded
-                and self.wafer_source_port == port_number
-                and self.wafer_source_slot == selected_slot
-            )
-            controls["load"].setEnabled(
-                mapped and selected_slot is not None and not active and not self.wafer_loaded
-            )
-            controls["unload"].setEnabled(selected_is_loaded and not active)
+            controls["tab"].setText(f"Port {port_number}")
+            controls["mark"].setVisible(selected)
+            wafer_from_port = self.wafer_loaded and self.wafer_source_port == port_number
+            controls["load"].setEnabled(not loaded and not active)
+            controls["unload"].setEnabled(loaded and not active and not wafer_from_port)
             controls["stack"].setCurrentIndex(0 if mapped else 1)
             controls["lamps"][0].setStyleSheet(_lamp_style(loaded))
             controls["lamps"][1].setStyleSheet(_lamp_style(mapped))

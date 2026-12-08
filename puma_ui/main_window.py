@@ -20,6 +20,9 @@ from .modules.design_based_binning import DBBSetupDialog, DBBViewDialog, DBCSetu
 from .modules.image_display import AdvancedOpticsDialog, ImageDisplayWindow
 from .modules.inspection_matching import InspectionMatchingUtilityDialog
 from .modules.inspection_tests import SamplePlanColorsDialog, TestsSetupDialog
+from .modules.inspection_tests.fourier import fourier_channel_training_score
+from .modules.inspection_tests.light_training import light_channel_metrics
+from .modules.inspection_tests.sample_plan import inspectable_die_count
 from .modules.lot_plan import LotPlanDialog
 from .modules.results_review import (
     KlarfMatchDialog,
@@ -72,6 +75,9 @@ from .modules.system_status import (
     SoftwareOptionsDialog,
     SystemLogDialog,
     TransferConfigurationDialog,
+    WaferHandlerConfigDialog,
+    load_port_transfer_settings,
+    wafer_id_session_settings,
     BackupArchiveRestoreDialog,
     CarrierManagementDialog,
     ControlJobManagementDialog,
@@ -106,6 +112,7 @@ from .modules.wafer_alignment import AlignmentMenuDialog
 from .modules.wafer_handling import WaferHandlingDialog
 from .modules.wafer_map import WaferMapSetupDialog
 from .modules.wafer_properties import WaferPropertiesDialog
+from .modules.wafer_properties.dialogs import normalize_wafer_properties
 from .modules.xp_offline import (
     CAGEditorDialog,
     GDS2CAConverterDialog,
@@ -136,6 +143,7 @@ from .qt_compat import (
     QLabel,
     QMainWindow,
     QMenu,
+    QMenuBar,
     QMessageBox,
     QPainter,
     QPainterPath,
@@ -362,8 +370,7 @@ class CareAreasPreview(QWidget):
         self.zoom_callback = zoom_callback
         self.show_magnifier = show_magnifier
         self.setFixedSize(width, height)
-        if zoom_callback:
-            self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
@@ -413,11 +420,19 @@ class CareAreasPreview(QWidget):
         finally:
             painter.end()
 
+    def _over_magnifier(self, pos) -> bool:
+        return self.show_magnifier and pos.x() >= self.width() - 28 and pos.y() >= self.height() - 30
+
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if self.zoom_callback:
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if self.zoom_callback and self._over_magnifier(pos):
             self.zoom_callback()
         if event is not None:
             event.accept()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self.setCursor(Qt.PointingHandCursor if self._over_magnifier(pos) else Qt.ArrowCursor)
 
 
 class SamplePlanPreview(QWidget):
@@ -426,8 +441,7 @@ class SamplePlanPreview(QWidget):
         self.zoom_callback = zoom_callback
         self.show_magnifier = show_magnifier
         self.setFixedSize(size, size)
-        if zoom_callback:
-            self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
@@ -474,11 +488,76 @@ class SamplePlanPreview(QWidget):
         finally:
             painter.end()
 
+    def _over_magnifier(self, pos) -> bool:
+        return self.show_magnifier and pos.x() >= self.width() - 28 and pos.y() >= self.height() - 28
+
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if self.zoom_callback:
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if self.zoom_callback and self._over_magnifier(pos):
             self.zoom_callback()
         if event is not None:
             event.accept()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self.setCursor(Qt.PointingHandCursor if self._over_magnifier(pos) else Qt.ArrowCursor)
+
+
+class NoiseBoxStrip(QWidget):
+    """Stacked PILO noise-box images shown in the recipe overview."""
+
+    def __init__(self, zoom_callback=None, parent=None, show_magnifier: bool = True):
+        super().__init__(parent)
+        self.zoom_callback = zoom_callback
+        self.show_magnifier = show_magnifier
+        self.setFixedSize(78 if show_magnifier else 150, 118 if show_magnifier else 220)
+        self.setMouseTracking(True)
+        if show_magnifier:
+            self.setToolTip("Click the magnifier to view the PILO Noise Box images")
+
+    def _over_magnifier(self, pos) -> bool:
+        return self.show_magnifier and pos.x() >= self.width() - 24 and pos.y() >= self.height() - 24
+
+    def paintEvent(self, event):  # noqa: N802 - Qt override
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            left = 8
+            top = 4
+            width = self.width() - (28 if self.show_magnifier else 16)
+            bar_height = max(8, (self.height() - (22 if self.show_magnifier else 12)) // 6)
+            for index in range(6):
+                y = top + index * (bar_height + 2)
+                gradient_top = 245 - index * 28
+                gradient_bottom = max(20, gradient_top - 70)
+                painter.fillRect(left, y, width, bar_height, QColor(gradient_top, gradient_top, gradient_top))
+                painter.fillRect(
+                    left,
+                    y + bar_height // 2,
+                    width,
+                    bar_height - bar_height // 2,
+                    QColor(gradient_bottom, gradient_bottom, gradient_bottom),
+                )
+                painter.setPen(QPen(QColor("#6a6a6a"), 1))
+                painter.drawRect(left, y, width, bar_height)
+            if self.show_magnifier:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
+                glass_x = self.width() - 18
+                glass_y = self.height() - 18
+                painter.drawEllipse(glass_x, glass_y, 9, 9)
+                painter.drawLine(glass_x + 7, glass_y + 7, glass_x + 13, glass_y + 13)
+        finally:
+            painter.end()
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if self.zoom_callback and self._over_magnifier(pos):
+            self.zoom_callback()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self.setCursor(Qt.PointingHandCursor if self._over_magnifier(pos) else Qt.ArrowCursor)
 
 
 class OverviewPreviewDialog(QDialog):
@@ -771,15 +850,11 @@ class PumaMainWindow(QMainWindow):
             lambda: self._navigate_to("wafer_post_processing")
         )
         setup_menu.addAction(wafer_post_processing)
-        self.dbb_setup_action = QAction("Design Based Binning...", self)
-        self.dbb_setup_action.triggered.connect(self.open_dbb_setup)
-        setup_menu.addAction(self.dbb_setup_action)
-        sizing_recipe = QAction("Sizing...", self)
-        sizing_recipe.triggered.connect(self.open_sizing_recipe_setup)
-        setup_menu.addAction(sizing_recipe)
         xp_generation = QAction("Recipe Generation...", self)
+        xp_generation.setToolTip(
+            "Define AutoLearn-Ready recipes. Recipe Generation is part of the XP option."
+        )
         xp_generation.triggered.connect(self.open_xp_recipe_generation)
-        setup_menu.addAction(xp_generation)
         setup_run_menu = setup_menu.addMenu("Setup Run")
         run_one = QAction("Run One Wafer", self)
         run_one.triggered.connect(self.open_run_one_wafer)
@@ -790,6 +865,17 @@ class PumaMainWindow(QMainWindow):
         self.snapshot_review_action.triggered.connect(self.open_latest_snapshot)
         setup_run_menu.addAction(self.snapshot_review_action)
         setup_menu.addAction(save_inspection)
+        setup_menu.addAction(xp_generation)
+        end_setup = QAction("End", self)
+        end_setup.setToolTip("Return to the main menu.")
+        end_setup.triggered.connect(lambda: self._navigate_to("home"))
+        setup_menu.addAction(end_setup)
+        self.dbb_setup_action = QAction("Design Based Binning...", self)
+        self.dbb_setup_action.triggered.connect(self.open_dbb_setup)
+        setup_menu.addAction(self.dbb_setup_action)
+        sizing_recipe = QAction("Sizing...", self)
+        sizing_recipe.triggered.connect(self.open_sizing_recipe_setup)
+        setup_menu.addAction(sizing_recipe)
 
         run_menu = menu.addMenu("Run")
         queue = QAction("Inspection Queue", self)
@@ -1696,8 +1782,9 @@ class PumaMainWindow(QMainWindow):
 
     def _show_setup_view(self):
         self._activate_workspace_page("setup")
+        selected_test = f"Test {getattr(self, 'selected_test_index', 0) + 1}"
         for name, section in self.recipe_overview_sections.items():
-            section.set_expanded(name in {"Recipe Properties", "Wafer Layout"})
+            section.set_expanded(name in {"Recipe Properties", "Wafer Layout", selected_test})
         self.overview_scroll.verticalScrollBar().setValue(0)
         self.overview_scroll.horizontalScrollBar().setValue(0)
         self.statusBar().showMessage("Main recipe overview")
@@ -1751,7 +1838,7 @@ class PumaMainWindow(QMainWindow):
             ),
             "setup_run": ("Setup Run", "setup", self._show_setup_run_page),
             "recipe_generation": (
-                "Recipe Generation", "setup", self.open_recipe_generation,
+                "Recipe Generation", "setup", self.open_xp_recipe_generation,
             ),
         }
 
@@ -2463,20 +2550,21 @@ class PumaMainWindow(QMainWindow):
         layout.setSpacing(8)
 
         items = [
-            ("Select\nInspection", False, True, "select_inspection"),
-            ("Wafer", True, True, "wafer"),
-            ("Tests", True, True, "tests"),
-            ("Lot Plan", False, True, "lot_plan"),
-            ("Wafer Post\nProcessing", False, True, "wafer_post_processing"),
-            ("Setup Run", True, True, "setup_run"),
-            ("Save\nInspection", False, True, None),
-            ("Recipe Generation", False, True, "recipe_generation"),
+            ("Select\nInspection", False, True, "select_inspection", "Select an inspection recipe file."),
+            ("Wafer", True, True, "wafer", "Select wafer orientation and type (patterned or blank), perform wafer alignment, and define a wafermap."),
+            ("Tests", True, True, "tests", "Define parameters for each test, define Care Areas, set light and focus and define a sample plan."),
+            ("Lot Plan", False, True, "lot_plan", "Define a lot plan by assigning tests and the number of repeats for the wafers you want to inspect in each carrier."),
+            ("Wafer Post\nProcessing", False, True, "wafer_post_processing", "Set up defect clustering, sampling, and repeater defect analysis parameters."),
+            ("Setup Run", True, True, "setup_run", "Run one wafer and review results during setup."),
+            ("Save\nInspection", False, True, None, "Name and save recipes to the system."),
+            ("Recipe Generation", False, True, "recipe_generation", "Define AutoLearn-Ready recipes. Recipe Generation is part of the XP option."),
         ]
         self.left_nav_buttons = {}
-        for label, arrow, enabled, route_key in items:
+        for label, arrow, enabled, route_key, tip in items:
             button = ClassicButton(label)
             button.setEnabled(enabled)
             button.setFocusPolicy(Qt.NoFocus)
+            button.setToolTip(tip)
             button.setCheckable(route_key is not None)
             if route_key == "wafer":
                 button.clicked.connect(self.open_wafer_menu)
@@ -2484,7 +2572,7 @@ class PumaMainWindow(QMainWindow):
             elif route_key == "setup_run":
                 button.clicked.connect(self.open_setup_run_menu)
             elif route_key == "recipe_generation":
-                button.clicked.connect(self.open_recipe_generation)
+                button.clicked.connect(self.open_xp_recipe_generation)
             elif route_key:
                 button.clicked.connect(
                     lambda checked=False, key=route_key: self._navigate_to(key)
@@ -2508,7 +2596,7 @@ class PumaMainWindow(QMainWindow):
         layout.addStretch(1)
         end = ClassicButton("End")
         end.setFixedHeight(40)
-        end.setToolTip("Close current menu")
+        end.setToolTip("Return to the main menu.")
         end.clicked.connect(lambda: self._navigate_to("home"))
         self.end_button = end
         layout.addWidget(SubmenuButtonRow(end))
@@ -2523,8 +2611,8 @@ class PumaMainWindow(QMainWindow):
         drawer.setStyleSheet(
             """
             QFrame#waferNavigationDrawer {
-                background: #e2dfd7;
-                border-right: 1px solid #8a867e;
+                background: #cfcbc2;
+                border-right: 2px solid #77746c;
             }
             QLabel#waferDrawerTitle {
                 color: #222222;
@@ -2539,32 +2627,12 @@ class PumaMainWindow(QMainWindow):
             QPushButton#waferDrawerClose:hover {
                 background: #cbc7bd;
             }
-            QPushButton[drawerRoute="true"] {
-                background: #d7d4cc;
-                border-top: 1px solid #ffffff;
-                border-left: 1px solid #ffffff;
-                border-right: 1px solid #77736b;
-                border-bottom: 1px solid #77736b;
-                color: #111111;
-                min-height: 42px;
-                padding: 4px 14px;
-                text-align: left;
-                font-size: 10px;
-                font-weight: 600;
-            }
-            QPushButton[drawerRoute="true"]:hover {
-                background: #f0eee7;
-            }
-            QPushButton[drawerRoute="true"]:checked {
-                background: #f7f5ee;
-                border-left: 3px solid #c58e00;
-            }
             """
         )
 
         layout = QVBoxLayout(drawer)
-        layout.setContentsMargins(14, 14, 14, 12)
-        layout.setSpacing(9)
+        layout.setContentsMargins(8, 14, 6, 12)
+        layout.setSpacing(8)
         header = QHBoxLayout()
         title = QLabel("Wafer Setup")
         title.setObjectName("waferDrawerTitle")
@@ -2580,21 +2648,21 @@ class PumaMainWindow(QMainWindow):
         layout.addLayout(header)
 
         self.wafer_drawer_buttons = {}
-        for label, route_key in (
-            ("Wafer Properties", "wafer_properties"),
-            ("Alignment", "alignment"),
-            ("Wafer Map", "wafer_map"),
-            ("Select Defect Data", "select_defect_data"),
+        for label, arrow, route_key in (
+            ("Wafer\nProperties", False, "wafer_properties"),
+            ("Alignment", True, "alignment"),
+            ("Wafer Map", True, "wafer_map"),
+            ("Select Defect\nData", True, "select_defect_data"),
         ):
-            button = QPushButton(f"{label}    >")
-            button.setProperty("drawerRoute", True)
+            button = ClassicButton(label)
+            button.setFocusPolicy(Qt.NoFocus)
             button.setCheckable(True)
-            button.setToolTip(f"Open {label} in the main workspace")
+            button.setToolTip(f"Open {label.replace(chr(10), ' ')}")
             button.clicked.connect(
                 lambda checked=False, key=route_key: self._open_wafer_drawer_route(key)
             )
             self.wafer_drawer_buttons[route_key] = button
-            layout.addWidget(button)
+            layout.addWidget(SubmenuButtonRow(button, arrow))
         layout.addStretch(1)
 
         self._wafer_drawer_open = False
@@ -2624,7 +2692,7 @@ class PumaMainWindow(QMainWindow):
         if expanded:
             self.wafer_drawer.show()
         self.wafer_drawer_animation.setStartValue(self.wafer_drawer.maximumWidth())
-        self.wafer_drawer_animation.setEndValue(246 if expanded else 0)
+        self.wafer_drawer_animation.setEndValue(148 if expanded else 0)
         self.wafer_drawer_animation.start()
 
     def _finish_wafer_drawer_animation(self):
@@ -2716,8 +2784,9 @@ class PumaMainWindow(QMainWindow):
         setup = QPushButton("Set Up")
         setup.setProperty("homeCommand", True)
         setup.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
-        setup.setToolTip("Select, set up, or modify an inspection recipe")
-        setup.clicked.connect(lambda: self._navigate_to("setup"))
+        setup.setToolTip("Open the Set Up menu. Choose Select Inspection to open an existing recipe.")
+        setup.clicked.connect(self.open_setup_menu)
+        self.home_setup_button = setup
         command_layout.addWidget(setup)
 
         run = QPushButton("Run")
@@ -2922,7 +2991,6 @@ class PumaMainWindow(QMainWindow):
             "Alignment": lambda: self._navigate_to("alignment"),
             "Registration Sites": lambda: self._navigate_to("registration_sites"),
             "Die Layout": lambda: self._navigate_to("wafer_map"),
-            "Die Corner": lambda: self.open_die_corner_zoom(),
             "Wafer Map": lambda: self._navigate_to("wafer_map"),
             "Design Files": lambda: self.open_design_registration(),
             "Test Properties": lambda: self._navigate_to("tests"),
@@ -2945,6 +3013,7 @@ class PumaMainWindow(QMainWindow):
             "Care Areas", "Sample Plan",
         }:
             modules = {
+                "Illumination Level Optimization": "light_level",
                 "Fourier Filter": "fourier_filter",
                 "Light Level Sensitivity": "light_level",
                 "Sensitivity": "sensitivity",
@@ -2958,10 +3027,15 @@ class PumaMainWindow(QMainWindow):
             )
         else:
             callback = actions.get(title)
+        if callback and title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
+            callback = self._guard_loaded_aligned_link(title, callback)
         label = ActionLabel(display_text or title, callback)
         label.setProperty("heading", True)
         if callback:
-            label.setToolTip(f"Open {display_text or title}")
+            tip = f"Open {display_text or title}"
+            if title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
+                tip += ". Available after the wafer is loaded and aligned."
+            label.setToolTip(tip)
             if context is not None:
                 self.overview_action_labels[(title, context["index"])] = label
                 if context["index"] == 0:
@@ -2990,11 +3064,11 @@ class PumaMainWindow(QMainWindow):
             [
                 ("Diameter", "300 mm"),
                 ("Wafer Type", "Patterned"),
-                ("Orientation", "Down"),
+                ("Orientation", "Down (180 deg.)"),
                 ("Align Mark", "Notched"),
                 ("Laser Power Sensitive", "Yes"),
                 ("Dark Wafer", "No"),
-                ("Wafer Darkness Level", "Level 1"),
+                ("Wafer Darkness Level", "Dark"),
                 ("Laser Power Factor", "0.03500"),
                 ("Layer", "-"),
             ],
@@ -3152,9 +3226,20 @@ class PumaMainWindow(QMainWindow):
                 ("", ""),
                 ("Region :", "R3"),
                 ("Filters Defined", "No"),
+                ("", ""),
+                ("Region :", "R4"),
+                ("Filters Defined", "No"),
+                ("", ""),
+                ("Region :", "R5"),
+                ("Filters Defined", "No"),
             ],
             width=160,
         )
+        illumination = context["groups"]["Illumination Level Optimization"]
+        noise_preview = NoiseBoxStrip(zoom_callback=self.open_noise_box_zoom)
+        noise_preview.hide()
+        context["noise_box_preview"] = noise_preview
+        illumination.layout().insertWidget(1, noise_preview, alignment=Qt.AlignHCenter)
         self._add_care_areas_group(grid, 1, 3)
         self._add_sample_plan_group(grid, 1, 4)
         self._building_test_context = None
@@ -3277,7 +3362,13 @@ class PumaMainWindow(QMainWindow):
             line.addWidget(name)
             line.addWidget(val)
             line.addStretch(1)
-            layout.addLayout(line)
+            if title == "Defect Filters" and label:
+                holder = QWidget()
+                holder.setLayout(line)
+                context.setdefault("defect_filter_rows", {}).setdefault(label, []).append(holder)
+                layout.addWidget(holder)
+            else:
+                layout.addLayout(line)
         if not push_to_bottom:
             layout.addStretch(1)
         grid.addWidget(group, row_index, column)
@@ -3389,7 +3480,7 @@ class PumaMainWindow(QMainWindow):
         preview = CareAreasPreview(
             zoom_callback=self.open_care_area_zoom
         )
-        preview.setToolTip("Click to view the enlarged Care Area image")
+        preview.setToolTip("Click the magnifier to view the enlarged Care Area image")
         self.overview_care_previews.append(preview)
         layout.addWidget(preview, alignment=Qt.AlignLeft | Qt.AlignTop)
         border_label, group_count_label = self._add_overview_metric_form(
@@ -3418,7 +3509,7 @@ class PumaMainWindow(QMainWindow):
         preview = SamplePlanPreview(
             zoom_callback=self.open_sample_plan_zoom
         )
-        preview.setToolTip("Click to view the enlarged Sample Plan wafermap")
+        preview.setToolTip("Click the magnifier to view the enlarged Sample Plan wafermap")
         layout.addWidget(preview, alignment=Qt.AlignLeft | Qt.AlignTop)
         sample_label, dies_label = self._add_overview_metric_form(
             layout,
@@ -3566,11 +3657,13 @@ class PumaMainWindow(QMainWindow):
         layout.addLayout(header)
 
         self.alignment_overview_labels = {}
+        self.alignment_angle_labels = {}
         self.alignment_detail_widgets = []
         for angle in (180, 90):
-            angle_label = QLabel(f"At {angle} deg")
+            angle_label = QLabel(f"Type at {angle}°")
             angle_label.setStyleSheet("font-weight: 600;")
             layout.addWidget(angle_label)
+            self.alignment_angle_labels[angle] = angle_label
             self.alignment_detail_widgets.append(angle_label)
             for field in ("Type", "DF Scores", "Uniqueness", "Sharpness", "Features"):
                 row = QHBoxLayout()
@@ -3963,6 +4056,10 @@ class PumaMainWindow(QMainWindow):
         painter.end()
         return pixmap
 
+    def open_setup_menu(self):
+        """Main Menu Set Up opens the Set Up menu. Select Inspection opens a recipe."""
+        return self._navigate_to("setup")
+
     def open_inspection_recipe(self):
         dialog = OpenInspectionRecipeDialog(
             self,
@@ -4178,12 +4275,15 @@ class PumaMainWindow(QMainWindow):
         state = self._xp_offline_state()
         if not state["offline_setup_enabled"]:
             QMessageBox.information(self, "XP Offline Setup", "Enable XP Offline Setup before using Recipe Generation.")
-            return
+            self._sync_left_nav_selection()
+            return False
         dialog = XPRecipeGeneratorDialog(self.recipe_store, self.current_recipe, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted and dialog.generated_recipes:
             self._save_xp_offline_state(state, f"Generated {len(dialog.generated_recipes)} AutoLearn-Ready recipe(s)")
             self.statusBar().showMessage(f"Generated {len(dialog.generated_recipes)} AutoLearn-Ready recipe(s)", 7000)
+        self._sync_left_nav_selection()
+        return False
 
     def open_manual_assist(self):
         dialog = ManualAssistDialog(self._xp_offline_state(), self.current_recipe, self)
@@ -6145,6 +6245,12 @@ class PumaMainWindow(QMainWindow):
         dialog.setWindowTitle(title)
         dialog.resize(620, 360)
         layout = QVBoxLayout(dialog)
+        if not smart:
+            menu_bar = QMenuBar(dialog)
+            tools_menu = menu_bar.addMenu("Tools")
+            config_editor = tools_menu.addAction("Config Editor...")
+            config_editor.triggered.connect(self._open_wafer_handler_config)
+            layout.addWidget(menu_bar)
         heading = QLabel(title)
         heading.setStyleSheet("font-size: 14px; font-weight: bold;")
         layout.addWidget(heading)
@@ -6175,6 +6281,15 @@ class PumaMainWindow(QMainWindow):
         layout.addStretch(1)
         layout.addLayout(buttons)
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+
+    def _open_wafer_handler_config(self):
+        preferences = self.recipe_store.get_preferences()
+        config_path = self.recipe_store.path.with_name("config.xml")
+        dialog = WaferHandlerConfigDialog(preferences, config_path, self)
+        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if result == QDialog.Accepted and dialog.result_config is not None:
+            self.recipe_store.update_preferences({"config_xml": dialog.result_config})
+            self.statusBar().showMessage("Wafer Handler configuration saved", 5000)
 
     def open_diagnostics_gui(self):
         self._open_diagnostics_surface("Diagnostics GUI")
@@ -7015,7 +7130,9 @@ class PumaMainWindow(QMainWindow):
             orientation_changed = properties.pop("orientation_changed", False)
             type_changed = properties.pop("type_changed", False)
             updated = deepcopy(self.current_recipe)
-            updated["wafer_properties"] = properties
+            merged = deepcopy(updated.get("wafer_properties") or {})
+            merged.update(properties)
+            updated["wafer_properties"] = normalize_wafer_properties(merged)
             self._apply_wafer_property_dependencies(
                 updated, orientation_changed=orientation_changed, type_changed=type_changed,
                 old_orientation=old_orientation,
@@ -7148,6 +7265,15 @@ class PumaMainWindow(QMainWindow):
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self.statusBar().showMessage("Wafer Map image closed")
 
+    def open_noise_box_zoom(self):
+        dialog = OverviewPreviewDialog(
+            "PILO Noise Box Images",
+            NoiseBoxStrip(show_magnifier=False),
+            self,
+        )
+        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self.statusBar().showMessage("PILO Noise Box images closed")
+
     def open_care_area_zoom(self):
         dialog = OverviewPreviewDialog(
             "Care Area Image",
@@ -7167,10 +7293,18 @@ class PumaMainWindow(QMainWindow):
         self.statusBar().showMessage("Sample Plan wafermap closed")
 
     def open_wafer_handling(self):
+        preferences = self.recipe_store.get_preferences()
+        config_path = self.recipe_store.path.with_name("config.xml")
         dialog = WaferHandlingDialog(
             self,
             state=self.wafer_runtime_state,
             recipe=self.current_recipe,
+            transfer_settings=load_port_transfer_settings(preferences, config_path),
+            wafer_id_settings=wafer_id_session_settings(
+                preferences,
+                preferences.get("equipment_constants"),
+                config_path,
+            ),
         )
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         result_state = dialog.result_state()
@@ -7273,8 +7407,9 @@ class PumaMainWindow(QMainWindow):
         self._set_label_group_values(self.recipe_property_labels, recipe_updates)
         self._set_label_group_values(self.creation_property_labels, creation_updates)
         self._set_label_group_values(self.load_save_status_labels, status_updates)
-        wafer_properties = recipe.get("wafer_properties")
-        self._apply_wafer_properties(wafer_properties or {})
+        stored_wafer_properties = recipe.get("wafer_properties")
+        recipe["wafer_properties"] = normalize_wafer_properties(stored_wafer_properties or {})
+        self._apply_wafer_properties(recipe["wafer_properties"])
         wafer_map = recipe.get("wafer_map") or {}
         self._apply_wafer_map_to_overview(wafer_map)
         tests = list(recipe.get("tests") or [{}])
@@ -7305,7 +7440,8 @@ class PumaMainWindow(QMainWindow):
             ),
             invalid=bool(recipe.get("alignment_failed")),
         )
-        blank_wafer = (wafer_properties or {}).get("type") == "Blank"
+        wafer_properties = recipe.get("wafer_properties") or {}
+        blank_wafer = wafer_properties.get("type") == "Blank"
         die_ready = blank_wafer or bool(wafer_map.get("die_pattern_defined"))
         geometry_invalid = bool(wafer_map.get("die_corner_adjustment_required"))
         die_status = self._overview_component_status(
@@ -7318,7 +7454,7 @@ class PumaMainWindow(QMainWindow):
             ready=die_ready,
             invalid=geometry_invalid,
         )
-        wafer_status = "valid" if recipe.get("status") == "Valid" and wafer_properties else "incomplete"
+        wafer_status = "valid" if recipe.get("status") == "Valid" and stored_wafer_properties else "incomplete"
         if hasattr(self, "load_save_status_combo"):
             combo_index = self.load_save_status_combo.findText(str(load_save_status or "Incomplete"))
             self.load_save_status_combo.setCurrentIndex(combo_index if combo_index >= 0 else 0)
@@ -7332,6 +7468,31 @@ class PumaMainWindow(QMainWindow):
             dot = self.overview_status_dots.get(name)
             if dot:
                 dot.set_status(status)
+
+    _LOADED_ALIGNED_OVERVIEW_LINKS = {
+        "Alignment",
+        "Die Layout",
+        "Wafer Map",
+        "Fourier Filter",
+        "Illumination Level Optimization",
+        "Light Level Sensitivity",
+        "Care Areas",
+    }
+
+    def _wafer_is_loaded_and_aligned(self) -> bool:
+        runtime = getattr(self, "wafer_runtime_state", None) or {}
+        return bool(runtime.get("wafer_loaded") and runtime.get("wafer_aligned"))
+
+    def _guard_loaded_aligned_link(self, title: str, callback):
+        def open_link(*_args, title=title, callback=callback):
+            if not self._wafer_is_loaded_and_aligned():
+                self.statusBar().showMessage(
+                    f"Load and align the wafer before opening {title}."
+                )
+                return
+            return callback()
+
+        return open_link
 
     @staticmethod
     def _overview_component_status(explicit_status, *, ready: bool, invalid: bool = False) -> str:
@@ -7363,6 +7524,11 @@ class PumaMainWindow(QMainWindow):
                 if label is not None:
                     label.setText(str(value))
                     label.setToolTip(str(value))
+            header = getattr(self, "alignment_angle_labels", {}).get(angle)
+            if header is not None:
+                header.setText(
+                    f"Type {mode} at {angle}°" if mode else f"Type at {angle}°"
+                )
 
     def _apply_registration_sites_to_overview(self, recipe):
         sites = list(recipe.get("registration_sites") or [])
@@ -7394,6 +7560,56 @@ class PumaMainWindow(QMainWindow):
         return text
 
     @staticmethod
+    def _wafer_map_length(value) -> str:
+        """Same 3-decimal length text the wafer map screen prints."""
+        try:
+            return f"{float(value):.3f}"
+        except (TypeError, ValueError):
+            return "0.000"
+
+    @staticmethod
+    def _overview_focus_offset(test, optics) -> str:
+        if isinstance(test, dict) and "focus_offset" in test:
+            value = test.get("focus_offset")
+        else:
+            value = (optics or {}).get("focus_offset", 0)
+        try:
+            return f"{float(value):.3f} um"
+        except (TypeError, ValueError):
+            return f"{value} um"
+
+    @staticmethod
+    def _overview_rbb_recipe(test) -> str:
+        recipe_name = str((test or {}).get("rbb_recipe") or "").strip()
+        if recipe_name:
+            return recipe_name
+        classifier = (test or {}).get("dbb_classifier") or {}
+        if isinstance(classifier, dict):
+            return str(classifier.get("name") or "-")
+        return str(classifier) if classifier else "-"
+
+    @staticmethod
+    def _overview_selected_algorithms(sensitivity, channel_index: int) -> str:
+        names = []
+        for region in ((sensitivity or {}).get("regions") or {}).values():
+            for name, settings in (region.get("algorithms") or {}).items():
+                if not isinstance(settings, dict) or not settings.get("run"):
+                    continue
+                segment_run = settings.get("segment_run") or []
+                channel_flags = [
+                    channel.get("Sensitivity")
+                    for channel in segment_run
+                    if isinstance(channel, dict) and "Sensitivity" in channel
+                ]
+                if channel_flags and any(channel_flags) and channel_index < len(segment_run):
+                    flags = segment_run[channel_index]
+                    if isinstance(flags, dict) and "Sensitivity" in flags and not flags["Sensitivity"]:
+                        continue
+                if name not in names:
+                    names.append(name)
+        return ", ".join(names) or "-"
+
+    @staticmethod
     def _overview_number(value, decimals=1):
         try:
             return f"{float(value):,.{decimals}f}"
@@ -7408,22 +7624,25 @@ class PumaMainWindow(QMainWindow):
         ) or bool(wafer_map.get("die_pattern_defined"))
         if not has_die:
             updates = {
-                "Die Width": "0 um",
-                "Die Height": "0 um",
+                "Die Width": "0.000 um",
+                "Die Height": "0.000 um",
                 "Reticle Size": "Not used",
                 "Street Size": "Not Defined",
                 "Inner Die": "No",
                 "Valid Dies": "0",
             }
         else:
-            pitch_width = self._overview_number(wafer_map.get("die_pitch_width"))
-            pitch_height = self._overview_number(wafer_map.get("die_pitch_height"))
+            pitch_width = self._wafer_map_length(wafer_map.get("die_pitch_width"))
+            pitch_height = self._wafer_map_length(wafer_map.get("die_pitch_height"))
             scribe_x = wafer_map.get("scribe_x")
             scribe_y = wafer_map.get("scribe_y")
             if scribe_x in (None, "") and scribe_y in (None, ""):
                 street = "Not Defined"
             else:
-                street = f"{self._overview_number(scribe_x)} um x {self._overview_number(scribe_y)} um"
+                street = (
+                    f"{self._wafer_map_length(scribe_x)} um x "
+                    f"{self._wafer_map_length(scribe_y)} um"
+                )
             reticle = (
                 f"{wafer_map.get('reticle_width', 1)} x {wafer_map.get('reticle_height', 1)}"
                 if wafer_map.get("reticle_qualification")
@@ -7470,7 +7689,7 @@ class PumaMainWindow(QMainWindow):
             "Save Patch Images": "Yes" if test.get("save_image_patches") else "No",
             "Save Feature Vectors": "Yes" if test.get("save_feature_vectors") else "No",
             "iDO Classifier": ido_name,
-            "RBB Recipe": test.get("rbb_recipe") or "-",
+            "RBB Recipe": self._overview_rbb_recipe(test),
             "Dynamic Range": light_training.get("dynamic_range", "-") if present else "-",
         }
         for label, value in properties.items():
@@ -7480,7 +7699,7 @@ class PumaMainWindow(QMainWindow):
 
         inspection_optics = {
             "Magnification\n(Pixel Size)": optics.get("pixel_size", "-"),
-            "Focus Offset": f"{optics.get('focus_offset', test.get('focus_offset', 0))} um" if present else "-",
+            "Focus Offset": self._overview_focus_offset(test, optics) if present else "-",
             "Polarization": optics.get("incident_polarization", "-"),
             "Incidence Angle": optics.get("incidence_angle", "-"),
             "Speed": optics.get("speed", "-"),
@@ -7497,6 +7716,22 @@ class PumaMainWindow(QMainWindow):
             noise_group,
             test_index=test_index,
         )
+        algorithm = str(light_training.get("algorithm") or "")
+        noise_defined = bool(light_training.get("noise_box")) and (
+            bool(str(light_training.get("noise_box_group") or "").strip())
+            or bool(light_training.get("trained"))
+        )
+        recipe_saved = not bool((self.current_recipe or {}).get("dirty"))
+        show_noise_images = (
+            present
+            and algorithm.startswith("Puma")
+            and "legacy" not in algorithm.lower()
+            and noise_defined
+            and recipe_saved
+        )
+        noise_preview = context.get("noise_box_preview")
+        if noise_preview is not None:
+            noise_preview.setVisible(show_noise_images)
 
         for index in range(3):
             channel = channels[index] if index < len(channels) else {}
@@ -7506,55 +7741,45 @@ class PumaMainWindow(QMainWindow):
             if index < len(collection.get("channels", [])):
                 collection["channels"][index].setText(f"Channel {channel_name} {enabled}")
                 collection["polarization"][index].setText(channel.get("polarization", "-"))
-                collection["iris"][index].setText(str(channel.get("iris", "-")).title())
+                collection["iris"][index].setText(str(channel.get("iris", "-")))
             fourier_label = f"{index + 1} ({['Left', 'Right', 'Center'][index]})"
             self._set_test_overview_value(
                 "Fourier Filter", fourier_label,
                 "On" if channel.get("use_fourier_filter") else "Off",
                 test_index=test_index,
             )
-            training_result = channel.get("fourier_training_result")
-            if training_result is None:
-                training_text = "Valid" if test.get("fourier_trained") else "Not trained"
-            else:
-                training_text = f"{float(training_result):.1f}"
             self._set_test_overview_value(
                 "Fourier Filter", "Training Results",
-                training_text, index,
+                fourier_channel_training_score(test.get("fourier"), index + 1),
+                index,
                 test_index=test_index,
             )
 
-        light_channels = light_training.get("channels") or channels
+        light_channels = list(light_training.get("channels") or channels)[:3]
+        light_metrics = [light_channel_metrics(item) for item in light_channels]
 
-        def channel_numbers(key, decimals, default=0.0):
-            shown = []
-            for item in light_channels[:3]:
-                value = item.get(key, default)
-                if value in (None, ""):
-                    shown.append("")
-                else:
-                    shown.append(f"{float(value):.{decimals}f}")
-            if not any(shown):
-                return ""
-            return "    ".join(shown)
+        def joined_metric(key):
+            if not light_metrics:
+                return "-"
+            return "    ".join(item[key] for item in light_metrics)
 
-        context["light_level"]["Light Levels"].setText(channel_numbers("light_level", 1) or "-")
-        context["light_level"]["Camera Gains"].setText(channel_numbers("edr", 2) or "-")
-        if any(item.get("pilo_noise") not in (None, "") for item in light_channels[:3]):
-            context["light_level"]["PILO Noise Values"].setText(channel_numbers("pilo_noise", 1, None))
-        context["light_level"]["Exposures"].setText(channel_numbers("exposure", 2, None))
+        context["light_level"]["Light Levels"].setText(joined_metric("light_level"))
+        context["light_level"]["Camera Gains"].setText(joined_metric("camera_gain"))
+        context["light_level"]["PILO Noise Values"].setText(joined_metric("pilo_noise"))
+        exposures = [item["exposure"] for item in light_metrics]
+        if not any(exposures):
+            exposure_text = "-"
+        else:
+            exposure_text = "    ".join(value or "-" for value in exposures)
+        context["light_level"]["Exposures"].setText(exposure_text)
 
         regions = sensitivity.get("regions") or {}
         region_names = list(regions) or ["-"]
-        active_algorithms = []
-        for region in regions.values():
-            for name, settings in (region.get("algorithms") or {}).items():
-                if settings.get("run") and name not in active_algorithms:
-                    active_algorithms.append(name)
-        algorithm_text = ", ".join(active_algorithms) or "-"
         for index in range(3):
             self._set_test_overview_value(
-                "Sensitivity", "Selected Algorithms", algorithm_text, index,
+                "Sensitivity", "Selected Algorithms",
+                self._overview_selected_algorithms(sensitivity, index),
+                index,
                 test_index=test_index,
             )
         self._set_test_overview_value(
@@ -7572,10 +7797,20 @@ class PumaMainWindow(QMainWindow):
             bool(value) for key, value in defect_filter.items()
             if key != "run_process_noise_filter" and isinstance(value, (int, float))
         ) or bool(defect_filter.get("run_process_noise_filter"))
-        for index in range(3):
-            region_name = region_names[index] if index < len(region_names) else "-"
+        visible_regions = [name for name in region_names if name and name != "-"]
+        if not visible_regions:
+            visible_regions = ["-"]
+        region_rows = context.get("defect_filter_rows", {}).get("Region :", [])
+        filter_rows = context.get("defect_filter_rows", {}).get("Filters Defined", [])
+        for index in range(len(region_rows)):
+            shown = index < len(visible_regions)
+            region_rows[index].setVisible(shown)
+            if index < len(filter_rows):
+                filter_rows[index].setVisible(shown)
+            if not shown:
+                continue
             self._set_test_overview_value(
-                "Defect Filters", "Region :", region_name, index,
+                "Defect Filters", "Region :", visible_regions[index], index,
                 test_index=test_index,
             )
             self._set_test_overview_value(
@@ -7592,23 +7827,19 @@ class PumaMainWindow(QMainWindow):
         else:
             border_text = "-"
         context["care_area_border"].setText(border_text)
-        groups = list(care_areas.get("groups") or [])
-        group_count = care_areas.get("group_count")
-        if group_count is None:
-            group_count = len(groups) if present else "-"
+        if "groups" in care_areas:
+            group_count = len(list(care_areas.get("groups") or []))
+        elif care_areas.get("group_count") not in (None, ""):
+            group_count = care_areas.get("group_count")
+        else:
+            group_count = "-"
         context["care_area_group_count"].setText(str(group_count))
         context["sample_plan_label"].setText(
             str(sample_plan.get("inspection_type", "-") if present else "-")
         )
-        inspectable = sample_plan.get("total_inspectable_dies")
-        if not present or inspectable in (None, ""):
-            dies_text = "-"
-        else:
-            try:
-                dies_text = str(int(inspectable))
-            except (TypeError, ValueError):
-                dies_text = str(inspectable)
-        context["sample_plan_dies"].setText(dies_text)
+        context["sample_plan_dies"].setText(
+            str(inspectable_die_count(sample_plan)) if present else "-"
+        )
 
     def _apply_wafer_post_processing_to_overview(self, recipe):
         state = recipe.get("wafer_post_processing") or {}
@@ -7640,19 +7871,8 @@ class PumaMainWindow(QMainWindow):
                 label.setToolTip(display_value)
 
     def _current_wafer_properties(self):
-        properties = {
-            "orientation": self.wafer_property_labels["Orientation"].text(),
-            "type": self.wafer_property_labels["Wafer Type"].text(),
-            "laser_power_sensitive": self.wafer_property_labels["Laser Power Sensitive"].text() == "Yes",
-            "laser_power_factor": self.wafer_property_labels["Laser Power Factor"].text(),
-            "layer": self.wafer_property_labels["Layer"].text(),
-            "dark_wafer_auto_focus": self.wafer_property_labels["Dark Wafer"].text() == "Yes",
-            "wafer_darkness_level": self.wafer_property_labels["Wafer Darkness Level"].text(),
-        }
-        stored = self.current_recipe.get("wafer_properties") or {}
-        if stored.get("layer_types"):
-            properties["layer_types"] = deepcopy(stored["layer_types"])
-        return properties
+        """Stored wafer properties, using the same text the properties dialog shows."""
+        return normalize_wafer_properties(self.current_recipe.get("wafer_properties") or {})
 
     @staticmethod
     def _orientation_degrees(orientation):
@@ -7939,26 +8159,18 @@ class PumaMainWindow(QMainWindow):
                 widget.setVisible(not blank)
 
     def _apply_wafer_properties(self, properties):
-        normalized = {
-            "diameter": "300 mm",
-            "type": "Patterned",
-            "orientation": "Down",
-            "align_mark": "Notched",
-            "laser_power_sensitive": True,
-            "laser_power_factor": "0.03500",
-            "layer": "-",
-            "dark_wafer_auto_focus": False,
-            "wafer_darkness_level": "Level 1",
-        }
-        normalized.update(properties or {})
-        orientation = str(normalized["orientation"])
-        if "180" in orientation or orientation.lower() == "down":
-            orientation = "Down"
+        normalized = normalize_wafer_properties(properties or {})
+        diameter = normalized.get("diameter")
+        if isinstance(diameter, (int, float)):
+            diameter = f"{float(diameter):g} mm"
+        elif diameter in (None, ""):
+            diameter_mm = normalized.get("diameter_mm")
+            diameter = f"{float(diameter_mm):g} mm" if diameter_mm not in (None, "") else "300 mm"
         updates = {
-            "Diameter": str(normalized.get("diameter") or "300 mm"),
+            "Diameter": str(diameter),
             "Wafer Type": normalized["type"],
-            "Orientation": orientation,
-            "Align Mark": str(normalized.get("align_mark") or "Notched"),
+            "Orientation": normalized["orientation"],
+            "Align Mark": str(normalized.get("align_mark") or normalized.get("notch") or "Notched"),
             "Laser Power Sensitive": "Yes" if normalized["laser_power_sensitive"] else "No",
             "Laser Power Factor": normalized["laser_power_factor"],
             "Layer": normalized["layer"],

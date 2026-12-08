@@ -40,8 +40,12 @@ from puma_ui.modules.inspection_tests import (
 from puma_ui.modules.inspection_tests.light_training import (
     LightTrainingDialog,
     NoiseBoxDialog,
+    light_channel_metrics,
 )
-from puma_ui.modules.inspection_tests.sample_plan import SamplePlanDialog
+from puma_ui.modules.inspection_tests.sample_plan import (
+    SamplePlanDialog,
+    inspectable_die_count,
+)
 from puma_ui.modules.inspection_tests.segmentation import (
     SDISensitivityDialog,
     SegmentationDialog,
@@ -52,6 +56,7 @@ from puma_ui.modules.inspection_tests.sensitivity import SensitivityDialog
 from puma_ui.modules.inspection_tests.fourier import (
     AdvancedFourierOptionsDialog,
     FourierBoxDialog,
+    fourier_channel_training_score,
 )
 from puma_ui.modules.inspection_tests.care_areas import (
     ApplyOffsetDialog,
@@ -80,6 +85,7 @@ from puma_ui.modules.wafer_alignment.dialogs import (
     simulated_alignment_candidate_scores,
 )
 from puma_ui.modules.wafer_handling.dialog import WaferHandlingDialog
+from puma_ui.modules.wafer_handling.operation import semi_wafer_id
 from puma_ui.modules.wafer_map.dialog import (
     EditMapDialog,
     ReticleSizeDialog,
@@ -93,6 +99,7 @@ from puma_ui.modules.wafer_map.dialog import (
 from puma_ui.modules.wafer_properties.dialogs import (
     EditLayerDatabaseDialog,
     WaferPropertiesDialog,
+    normalize_wafer_properties,
 )
 from puma_ui.modules.show_wafer.panel import ShowWaferPanel
 from puma_ui.modules.run_control.dialogs import RunStatusDialog
@@ -462,7 +469,7 @@ class WaferSetupTests(unittest.TestCase):
         self.assertTrue(window.recipe_overview_sections["Recipe Properties"].expanded)
         self.assertEqual(window.recipe_overview_sections["Recipe Properties"].title, "Recipe Properties")
         self.assertTrue(window.recipe_overview_sections["Wafer Layout"].expanded)
-        self.assertFalse(window.recipe_overview_sections["Test 1"].expanded)
+        self.assertTrue(window.recipe_overview_sections["Test 1"].expanded)
 
         with patch(
             "puma_ui.main_window.QMessageBox.question", return_value=QMessageBox.Yes
@@ -607,7 +614,10 @@ class WaferSetupTests(unittest.TestCase):
         self.assertTrue(window._wafer_drawer_open)
         self.assertFalse(window.wafer_drawer.isWindow())
         self.assertIs(window.wafer_drawer.parent(), window.centralWidget())
-        self.assertEqual(window.wafer_drawer.maximumWidth(), 246)
+        self.assertEqual(window.wafer_drawer.maximumWidth(), 148)
+        self.assertEqual(window.wafer_drawer_buttons["alignment"].height(), 40)
+        self.assertEqual(window.wafer_drawer_buttons["wafer_properties"].text(), "Wafer\nProperties")
+        self.assertEqual(window.wafer_drawer_buttons["alignment"].text(), "Alignment")
         self.assertTrue(window.wafer_button.isChecked())
 
         window.wafer_drawer_buttons["wafer_map"].click()
@@ -627,6 +637,8 @@ class WaferSetupTests(unittest.TestCase):
 
     def test_recipe_overview_test_headings_open_specific_modules(self):
         window = PumaMainWindow()
+        window.wafer_runtime_state["wafer_loaded"] = True
+        window.wafer_runtime_state["wafer_aligned"] = True
         with patch.object(window, "open_tests_setup") as open_tests:
             window.overview_action_labels["Fourier Filter"].activate()
             open_tests.assert_called_once_with(
@@ -647,6 +659,8 @@ class WaferSetupTests(unittest.TestCase):
         second["inspection_optics"]["pixel_size"] = "SL1020"
         recipe["tests"] = [first, second]
         window.selected_test_index = 1
+        window.wafer_runtime_state["wafer_loaded"] = True
+        window.wafer_runtime_state["wafer_aligned"] = True
         window._set_current_recipe(recipe)
 
         self.assertEqual(len(window.test_overview_contexts), 2)
@@ -669,6 +683,48 @@ class WaferSetupTests(unittest.TestCase):
             open_tests.assert_called_once_with(
                 initial_module="care_areas", initial_test_index=1
             )
+
+    def test_overview_expands_only_the_selected_test_and_shows_saved_pilo_images(self):
+        window = PumaMainWindow()
+        recipe = window.recipe_store.new_recipe()
+        first = default_test(1)
+        second = default_test(2)
+        first["light_training"]["algorithm"] = "Puma Illumination Level Optimization"
+        first["light_training"]["noise_box_group"] = "Full Die"
+        second["light_training"]["algorithm"] = "Legacy Light Training"
+        second["light_training"]["noise_box_group"] = "Full Die"
+        recipe["tests"] = [first, second]
+        recipe["dirty"] = True
+        window.selected_test_index = 1
+        window._set_current_recipe(recipe)
+        window._show_setup_view()
+
+        self.assertFalse(window.recipe_overview_sections["Test 1"].expanded)
+        self.assertTrue(window.recipe_overview_sections["Test 2"].expanded)
+        self.assertFalse(window.test_overview_contexts[0]["noise_box_preview"].isVisible())
+
+        window.current_recipe["dirty"] = False
+        window._apply_test_to_overview(window.current_recipe["tests"][0], 0)
+        window._apply_test_to_overview(window.current_recipe["tests"][1], 1)
+        self.assertFalse(window.test_overview_contexts[0]["noise_box_preview"].isHidden())
+        self.assertTrue(window.test_overview_contexts[1]["noise_box_preview"].isHidden())
+
+        with patch.object(window, "open_tests_setup") as open_tests:
+            window.overview_action_labels[("Test Properties", 0)].activate()
+            window.overview_action_labels[("Inspection Optics", 1)].activate()
+            window.overview_action_labels[("Collection Optics", 0)].activate()
+        self.assertEqual(
+            open_tests.call_args_list[0].kwargs["initial_test_index"], 0
+        )
+        self.assertIsNone(open_tests.call_args_list[0].kwargs["initial_module"])
+        self.assertEqual(
+            open_tests.call_args_list[1].kwargs,
+            {"initial_module": None, "initial_test_index": 1},
+        )
+        self.assertEqual(
+            open_tests.call_args_list[2].kwargs,
+            {"initial_module": None, "initial_test_index": 0},
+        )
 
     def test_recipe_overview_displays_wafer_post_processing_summary(self):
         window = PumaMainWindow()
@@ -876,14 +932,33 @@ class WaferSetupTests(unittest.TestCase):
         test["channels"][0]["use_fourier_filter"] = True
         test["care_areas"]["border"] = {"x": 3.25, "y": 4.5}
         test["sample_plan"]["inspection_type"] = "Partial Die"
+        test["focus_offset"] = 1.25
+        test["dbb_classifier"] = {"name": "DBB-Layer1"}
+        test["light_training"]["channels"] = [
+            {"name": "1 (Left)", "light_level": 8.6, "edr": 15.5, "exposure": 0.92, "pilo_noise": 24.1},
+            {"name": "2 (Right)", "light_level": 7.4, "edr": 16.3, "exposure": 1.03, "pilo_noise": 23.1},
+            {"name": "3 (Center)", "light_level": 2.3, "edr": 17.1, "exposure": 1.14, "pilo_noise": 79.4},
+        ]
+        test["fourier"]["trained"] = True
+        test["fourier"]["boxes"] = [
+            {"channels": [1, 2]},
+            {"channels": [2, 3]},
+        ]
+        fast = test["sensitivity"]["regions"]["Default"]["algorithms"]["FAST"]
         test["sensitivity"]["regions"]["Default"]["algorithms"]["HLAT"]["run"] = False
-        test["sensitivity"]["regions"]["Default"]["algorithms"]["FAST"]["run"] = True
+        fast["run"] = True
+        fast["segment_run"][0]["Sensitivity"] = True
+        fast["segment_run"][1]["Sensitivity"] = False
+        fast["segment_run"][2]["Sensitivity"] = True
+        test["sample_plan"]["overrides"] = {"0,0": "Do Not Inspect"}
         recipe["tests"] = [test]
         window._set_current_recipe(recipe)
 
         self.assertTrue(window.wafermap_image_acquired)
         self.assertTrue(window.wafermap_image_button.isEnabled())
-        self.assertEqual(window.die_layout_labels["Die Width"].text(), "4,321.5 um")
+        self.assertEqual(window.die_layout_labels["Die Width"].text(), "4321.500 um")
+        self.assertEqual(window.die_layout_labels["Die Height"].text(), "8765.400 um")
+        self.assertEqual(window.die_layout_labels["Street Size"].text(), "88.200 um x 91.300 um")
         self.assertEqual(window.die_layout_labels["Reticle Size"].text(), "3 x 2")
         self.assertEqual(
             window._test_overview_values("Test Properties", "Test Name")[0].text(),
@@ -901,6 +976,47 @@ class WaferSetupTests(unittest.TestCase):
         self.assertIn("3.25", window.care_area_border_label.text())
         self.assertIn("4.50", window.care_area_border_label.text())
         self.assertIn("Partial Die", window.sample_plan_overview_label.text())
+        self.assertEqual(
+            window.sample_plan_dies_label.text(),
+            str(inspectable_die_count(test["sample_plan"])),
+        )
+        self.assertEqual(
+            window._test_overview_values("Inspection Optics", "Focus Offset")[0].text(),
+            "1.250 um",
+        )
+        self.assertEqual(
+            window._test_overview_values("Test Properties", "RBB Recipe")[0].text(),
+            "DBB-Layer1",
+        )
+        self.assertEqual(window.test_overview_contexts[0]["collection"]["iris"][0].text(), "OPEN")
+        light = window.test_overview_contexts[0]["light_level"]
+        metrics = [light_channel_metrics(channel) for channel in test["light_training"]["channels"]]
+        self.assertEqual(
+            light["Light Levels"].text(),
+            "    ".join(item["light_level"] for item in metrics),
+        )
+        self.assertEqual(
+            light["Camera Gains"].text(),
+            "    ".join(item["camera_gain"] for item in metrics),
+        )
+        self.assertEqual(
+            light["PILO Noise Values"].text(),
+            "    ".join(item["pilo_noise"] for item in metrics),
+        )
+        self.assertEqual(
+            light["Exposures"].text(),
+            "    ".join(item["exposure"] for item in metrics),
+        )
+        training = window._test_overview_values("Fourier Filter", "Training Results")
+        for index in range(3):
+            self.assertEqual(
+                training[index].text(),
+                fourier_channel_training_score(test["fourier"], index + 1),
+            )
+        algorithms = window._test_overview_values("Sensitivity", "Selected Algorithms")
+        self.assertEqual(algorithms[0].text(), "FAST")
+        self.assertEqual(algorithms[1].text(), "-")
+        self.assertEqual(algorithms[2].text(), "FAST")
 
     def test_recipe_overview_status_icons_follow_component_validity(self):
         window = PumaMainWindow()
@@ -955,6 +1071,8 @@ class WaferSetupTests(unittest.TestCase):
         recipe["dbb"] = {"rdf_file": "Device1.rdf"}
         window._set_current_recipe(recipe)
 
+        self.assertEqual(window.alignment_angle_labels[180].text(), "Type DF at 180°")
+        self.assertEqual(window.alignment_angle_labels[90].text(), "Type at 90°")
         self.assertEqual(window.alignment_overview_labels[(180, "Type")].text(), "DF")
         self.assertIn(
             "81.2", window.alignment_overview_labels[(180, "Uniqueness")].text()
@@ -984,6 +1102,41 @@ class WaferSetupTests(unittest.TestCase):
         with patch.object(window, "show_recipe_history") as show_history:
             window.overview_action_labels["History Log"].activate()
         show_history.assert_called_once_with()
+
+    def test_wafer_layout_links_require_a_loaded_and_aligned_wafer(self):
+        window = PumaMainWindow()
+        window.wafer_runtime_state["wafer_loaded"] = False
+        window.wafer_runtime_state["wafer_aligned"] = False
+        with patch.object(window, "open_alignment_menu") as open_alignment, \
+                patch.object(window, "open_wafer_map") as open_map, \
+                patch.object(window, "open_tests_setup") as open_tests, \
+                patch.object(window, "open_registration_site_library") as open_sites:
+            window.overview_action_labels["Alignment"].activate()
+            window.overview_action_labels["Die Layout"].activate()
+            window.overview_action_labels["Wafer Map"].activate()
+            window.overview_action_labels["Fourier Filter"].activate()
+            window.overview_action_labels["Light Level Sensitivity"].activate()
+            window.overview_action_labels["Care Areas"].activate()
+            window.overview_action_labels["Registration Sites"].activate()
+        open_alignment.assert_not_called()
+        open_map.assert_not_called()
+        open_tests.assert_not_called()
+        open_sites.assert_called_once_with()
+        self.assertIn("Load and align", window.statusBar().currentMessage())
+
+        window.wafer_runtime_state["wafer_loaded"] = True
+        window.wafer_runtime_state["wafer_aligned"] = True
+        with patch.object(window, "open_alignment_menu") as open_alignment, \
+                patch.object(window, "open_wafer_map") as open_map, \
+                patch.object(window, "open_tests_setup") as open_tests:
+            window.overview_action_labels["Alignment"].activate()
+            window.overview_action_labels["Die Layout"].activate()
+            window.overview_action_labels["Wafer Map"].activate()
+            window.overview_action_labels["Fourier Filter"].activate()
+            window.overview_action_labels["Care Areas"].activate()
+        open_alignment.assert_called_once_with()
+        self.assertEqual(open_map.call_count, 2)
+        self.assertEqual(open_tests.call_count, 2)
 
     def test_inspection_properties_dialog_returns_identity_fields(self):
         dialog = InspectionPropertiesDialog({
@@ -1421,6 +1574,47 @@ class WaferSetupTests(unittest.TestCase):
         dialog.reticle_height.setValue(20)
         self.assertEqual(dialog.reticle_width.value(), 12)
         self.assertEqual(dialog.reticle_height.value(), 7)
+
+    def test_wafer_properties_dialog_matches_recipe_overview_values(self):
+        window = PumaMainWindow()
+        recipe = window.recipe_store.new_recipe()
+        recipe["wafer_properties"] = {
+            "orientation": "DOWN",
+            "type": "Patterned",
+            "laser_power_sensitive": True,
+            "laser_power_factor": 0.035,
+            "layer": "-",
+            "dark_wafer_auto_focus": False,
+            "wafer_darkness_level": "Level 1",
+            "diameter": 300,
+            "align_mark": "Notched",
+        }
+        window._set_current_recipe(recipe)
+        labels = window.wafer_property_labels
+        dialog = WaferPropertiesDialog(window._current_wafer_properties())
+        self.assertEqual(labels["Orientation"].text(), "Down (180 deg.)")
+        self.assertEqual(dialog.orientation_combo.currentText(), labels["Orientation"].text())
+        self.assertEqual(dialog.type_combo.currentText(), labels["Wafer Type"].text())
+        self.assertEqual(labels["Laser Power Sensitive"].text(), "Yes")
+        self.assertTrue(dialog.laser_power_sensitive.isChecked())
+        self.assertEqual(dialog.laser_power_factor.text(), labels["Laser Power Factor"].text())
+        self.assertEqual(dialog.laser_power_factor.text(), "0.03500")
+        self.assertEqual(dialog.layer_combo.currentText(), labels["Layer"].text())
+        self.assertEqual(labels["Layer"].text(), "-")
+        self.assertFalse(dialog.layer_notice.isHidden())
+        self.assertEqual(labels["Dark Wafer"].text(), "No")
+        self.assertFalse(dialog.dark_wafer_auto_focus.isChecked())
+        self.assertEqual(dialog.dark_level_value.text(), labels["Wafer Darkness Level"].text())
+        self.assertEqual(labels["Wafer Darkness Level"].text(), "Dark")
+        self.assertEqual(labels["Diameter"].text(), "300 mm")
+
+        listed = WaferPropertiesDialog(normalize_wafer_properties({
+            "layer": "_KT_Low_Power [ 0.03500 ]",
+            "wafer_darkness_level": 100,
+        }))
+        self.assertEqual(listed.layer_combo.currentText(), "_KT_Low_Power [ 0.03500 ]")
+        self.assertTrue(listed.layer_notice.isHidden())
+        self.assertEqual(listed.dark_level_value.text(), "Darkest")
 
     def test_wafer_property_sliders_update_values_and_gating(self):
         dialog = WaferPropertiesDialog()
@@ -3026,12 +3220,12 @@ EndOfFile;
         dialog.read_id_check.setChecked(True)
         self.assertTrue(dialog._load_wafer())
         self.assertEqual(dialog.slot_states[1][25], "Loaded")
-        self.assertEqual(dialog.wafer_ids[1][25], "W1-25")
+        self.assertEqual(dialog.wafer_ids[1][25], semi_wafer_id(1, 25))
         dialog._align_wafer()
         self.assertEqual(dialog.slot_states[1][25], "Aligned")
         dialog._unload_wafer()
         self.assertEqual(dialog.slot_states[1][25], "Present")
-        self.assertEqual(dialog.wafer_ids[1][25], "W1-25")
+        self.assertEqual(dialog.wafer_ids[1][25], semi_wafer_id(1, 25))
 
     def test_wafer_handling_blocks_source_carrier_unload(self):
         dialog = WaferHandlingDialog(operation_duration_ms=0, operation_timeout_ms=0)
@@ -3052,6 +3246,61 @@ EndOfFile;
         self.assertEqual(dialog.slot_states[1][12], "Present")
         self.assertIsNone(dialog.wafer_source_port)
         self.assertIsNone(dialog.wafer_source_slot)
+
+    def test_port_buttons_load_and_unload_the_carrier(self):
+        dialog = WaferHandlingDialog(operation_duration_ms=0, operation_timeout_ms=0)
+        port = dialog.port_panels[2]
+        self.assertTrue(port.load_button.isEnabled())
+        self.assertFalse(port.unload_button.isEnabled())
+        self.assertFalse(dialog.port_panels[1].port_mark.isHidden())
+        self.assertTrue(port.port_mark.isHidden())
+        port.load_button.click()
+        self.assertTrue(dialog.carrier_loaded[2])
+        self.assertTrue(dialog.carrier_mapped[2])
+        self.assertEqual(dialog.selected_port, 2)
+        self.assertIn("Mapped", port.carrier_state.text())
+        self.assertFalse(port.port_mark.isHidden())
+        self.assertFalse(port.load_button.isEnabled())
+        self.assertTrue(port.unload_button.isEnabled())
+        dialog.select_slot(2, 4)
+        self.assertTrue(dialog._load_wafer())
+        self.assertTrue(dialog.wafer_loaded)
+        self.assertEqual(dialog.slot_states[2][4], "Loaded")
+        self.assertFalse(port.unload_button.isEnabled())
+        self.assertTrue(dialog._unload_wafer())
+        port.unload_button.click()
+        self.assertFalse(dialog.carrier_loaded[2])
+        self.assertIn("No Cassette", port.carrier_state.text())
+
+    def test_standalone_align_shows_status(self):
+        dialog = WaferHandlingDialog()
+        self.assertTrue(dialog._load_wafer())
+        dialog.finish_slot_animation()
+        self.assertTrue(dialog._align_wafer())
+        status = dialog.operation_status_dialog
+        self.assertEqual(status.message.text(), "Aligning Wafer")
+        self.assertEqual(status.windowTitle(), "Status")
+        self.assertFalse(status.isHidden())
+        self.assertFalse(dialog.wafer_aligned)
+        self.assertEqual(dialog.slot_states[1][25], "Aligning")
+        dialog.finish_slot_animation()
+        self.assertTrue(dialog.wafer_aligned)
+        self.assertEqual(dialog.slot_states[1][25], "Aligned")
+        self.assertTrue(status.isHidden())
+
+    def test_wafer_load_shows_center_find_status_until_cancel(self):
+        dialog = WaferHandlingDialog(operation_duration_ms=10000, operation_timeout_ms=12000)
+        self.assertTrue(dialog._load_wafer())
+        status = dialog.operation_status_dialog
+        self.assertEqual(status.message.text(), "Loading a Wafer")
+        self.assertEqual(status.windowTitle(), "Status")
+        dialog._sequence["elapsed_ms"] = 500
+        dialog._show_operation_status("Loading", 500)
+        self.assertEqual(status.message.text(), "Locating Wafer Center...")
+        status.cancel_button.click()
+        self.assertFalse(dialog.wafer_loaded)
+        self.assertEqual(dialog.slot_states[1][25], "Present")
+        self.assertTrue(status.isHidden())
 
     def test_wafer_loading_shows_loading_then_marks_the_slot(self):
         dialog = WaferHandlingDialog()

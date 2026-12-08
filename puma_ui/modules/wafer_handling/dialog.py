@@ -15,6 +15,7 @@ from ...qt_compat import (
     QHBoxLayout,
     QIcon,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPainter,
     QPen,
@@ -33,7 +34,8 @@ from ...qt_compat import (
 )
 from ...widgets import StatusDot, WaferDisk, paint_slot_wafer_symbol, wafer_disk_with_notch, wafer_thumbnail_kind
 from ..wafer_properties.dialogs import DEFAULT_WAFER_PROPERTIES, EditLayerDatabaseDialog
-from .operation import TimedWaferOperation
+from ..system_status.dialog import normalize_transfer_settings
+from .operation import TimedWaferOperation, WaferOperationStatusDialog, operation_status_text, semi_wafer_id
 
 LOAD_PORTS = (1, 2)
 _LAMP_ON = "#3cbf4a"
@@ -124,6 +126,40 @@ class MatchingStack(QStackedWidget):
         return result
 
 
+class WaferIdEntryDialog(QDialog):
+    """Prompt for a wafer ID after a read failure, or unload the wafer."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.wafer_id = ""
+        self.continue_load = False
+        self.setWindowTitle("Wafer ID")
+        self.resize(420, 160)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Wafer ID read failed. Enter the correct wafer ID and continue, or unload the wafer."
+        ))
+        self.editor = QLineEdit()
+        layout.addWidget(self.editor)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        continue_button = QPushButton("Continue")
+        continue_button.clicked.connect(self._continue)
+        unload_button = QPushButton("Unload")
+        unload_button.clicked.connect(self.reject)
+        buttons.addWidget(continue_button)
+        buttons.addWidget(unload_button)
+        layout.addLayout(buttons)
+
+    def _continue(self):
+        text = self.editor.text().strip()
+        if not text:
+            return
+        self.wafer_id = text
+        self.continue_load = True
+        self.accept()
+
+
 class WaferHandlingDialog(QDialog):
     def __init__(
         self,
@@ -133,6 +169,8 @@ class WaferHandlingDialog(QDialog):
         recipe: Optional[dict] = None,
         operation_duration_ms: int = 10000,
         operation_timeout_ms: int = 12000,
+        transfer_settings: Optional[dict] = None,
+        wafer_id_settings: Optional[dict] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Wafer Handling")
@@ -205,6 +243,18 @@ class WaferHandlingDialog(QDialog):
         self.required_orientation = str(runtime_state.get("required_orientation", "180"))
         self.last_transfer_outcome = str(runtime_state.get("last_transfer_outcome", "Idle"))
         self.last_transfer_error = str(runtime_state.get("last_transfer_error", ""))
+        self.wafer_id_settings = wafer_id_settings if isinstance(wafer_id_settings, dict) else {}
+        self.wafer_id_fail = bool(runtime_state.get("wafer_id_read_fails", False))
+        self.wafer_id_edit_on_failure = bool(self.wafer_id_settings.get("edit_on_failure"))
+        self.wafer_id_continue_on_failure = bool(self.wafer_id_settings.get("continue_on_failure"))
+        if self.wafer_id_settings and (
+            self.wafer_id_settings.get("read_enable")
+            or self.wafer_id_settings.get("operator_load_read")
+        ):
+            self.read_wafer_id = True
+        self.transfer_settings = normalize_transfer_settings(transfer_settings)
+        self.manual_transfers = {}
+        self.transfer_blink_on = False
         self._build_ui()
         self.operation = TimedWaferOperation(
             self,
@@ -217,6 +267,12 @@ class WaferHandlingDialog(QDialog):
         self._sequence_timer = QTimer(self)
         self._sequence_timer.setInterval(40)
         self._sequence_timer.timeout.connect(self._tick_slot_animation)
+        self._transfer_clock = QTimer(self)
+        self._transfer_clock.setInterval(1000)
+        self._transfer_clock.timeout.connect(self._tick_manual_transfer)
+        self._blink_clock = QTimer(self)
+        self._blink_clock.setInterval(400)
+        self._blink_clock.timeout.connect(self._tick_transfer_blink)
         self._refresh_all()
         self._fit_within_host()
 
@@ -233,6 +289,7 @@ class WaferHandlingDialog(QDialog):
             "wafer_source_port": self.wafer_source_port,
             "wafer_source_slot": self.wafer_source_slot,
             "read_wafer_id": self.read_wafer_id,
+            "wafer_id_read_fails": self.wafer_id_fail,
             "required_orientation": self.orientation_combo.currentText(),
             "last_transfer_outcome": self.last_transfer_outcome,
             "last_transfer_error": self.last_transfer_error,
@@ -324,6 +381,7 @@ class WaferHandlingDialog(QDialog):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
+        layout.addWidget(self._transfer_mode_row())
         layout.addWidget(self._wafer_operations())
         layout.addWidget(self._wafer_state_panel())
         layout.addWidget(self._orientation_panel())
@@ -406,6 +464,24 @@ class WaferHandlingDialog(QDialog):
         )
         return button
 
+    def _transfer_mode_row(self) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("Transfer Mode"))
+        self.transfer_mode = QComboBox()
+        self.transfer_mode.addItems(["Manual", "Auto"])
+        self.transfer_mode.blockSignals(True)
+        self.transfer_mode.setCurrentText(self.transfer_settings.get("mode", "Manual"))
+        self.transfer_mode.blockSignals(False)
+        self.transfer_mode.currentTextChanged.connect(self._transfer_mode_changed)
+        layout.addWidget(self.transfer_mode, 1)
+        return row
+
+    def _transfer_mode_changed(self, text: str):
+        self.transfer_settings["mode"] = "Auto" if text == "Auto" else "Manual"
+        self._refresh_all()
+
     def _simulation_panel(self) -> QWidget:
         group = QFrame()
         group.setStyleSheet("QFrame { border: 1px solid #8f8b82; }")
@@ -418,8 +494,12 @@ class WaferHandlingDialog(QDialog):
 
         self.read_id_check = QCheckBox("Read Wafer ID during prealignment")
         self.read_id_check.setChecked(self.read_wafer_id)
-        self.read_id_check.toggled.connect(lambda checked: setattr(self, "read_wafer_id", checked))
+        self.read_id_check.toggled.connect(self._read_wafer_id_toggled)
         layout.addWidget(self.read_id_check)
+        self.wafer_id_fail_check = QCheckBox("Simulate Wafer ID read failure")
+        self.wafer_id_fail_check.setChecked(self.wafer_id_fail)
+        self.wafer_id_fail_check.toggled.connect(lambda checked: setattr(self, "wafer_id_fail", checked))
+        layout.addWidget(self.wafer_id_fail_check)
 
         simulation = QHBoxLayout()
         simulation.addWidget(QLabel("Simulation:"))
@@ -597,6 +677,19 @@ class WaferHandlingDialog(QDialog):
         self._set_status(f"Port {port_number} selected.")
 
     def load_carrier(self, port_number: int):
+        pending = self.manual_transfers.get(port_number)
+        if pending and pending["kind"] == "load":
+            pending["placed"] = True
+            self._set_status(f"Carrier placed on Port {port_number}.")
+            self._refresh_all()
+            return
+        if pending:
+            self._set_status("Finish or abort the manual transfer on this port first.")
+            return
+        if self._manual_timers_apply() and not self.carrier_loaded[port_number]:
+            self.selected_port = port_number
+            self._begin_manual_transfer(port_number, "load", placed=True)
+            return
         self.carrier_loaded[port_number] = True
         self.carrier_mapped[port_number] = True
         self.slot_states[port_number] = {slot: "Present" for slot in range(1, 26)}
@@ -613,12 +706,204 @@ class WaferHandlingDialog(QDialog):
             )
             self._set_status("Carrier unload blocked while its wafer is on the chuck.")
             return
+        pending = self.manual_transfers.get(port_number)
+        if pending and pending["kind"] == "unload":
+            pending["placed"] = True
+            self._set_status(f"Carrier removed from Port {port_number}.")
+            self._refresh_all()
+            return
+        if pending:
+            self._set_status("Finish or abort the manual transfer on this port first.")
+            return
+        if self._manual_timers_apply() and self.carrier_loaded[port_number]:
+            self._begin_manual_transfer(port_number, "unload", placed=True)
+            return
+        self._apply_carrier_unloaded(port_number)
+        self._set_status(f"Carrier unloaded from Port {port_number}.")
+
+    def _apply_carrier_loaded(self, port_number: int):
+        self.carrier_loaded[port_number] = True
+        self.carrier_mapped[port_number] = True
+        self.slot_states[port_number] = {slot: "Present" for slot in range(1, 26)}
+        if self.selected_slots[port_number] is None:
+            self.selected_slots[port_number] = 25
+
+    def _apply_carrier_unloaded(self, port_number: int):
         self.carrier_loaded[port_number] = False
         self.carrier_mapped[port_number] = False
         self.selected_slots[port_number] = None
         self.slot_states[port_number] = {slot: "Absent" for slot in range(1, 26)}
         self._refresh_all()
-        self._set_status(f"Carrier unloaded from Port {port_number}.")
+
+    def _manual_timers_apply(self) -> bool:
+        return bool(self.transfer_settings.get("timers_enabled"))
+
+    def _pushbutton_present(self) -> bool:
+        return self._manual_timers_apply() and bool(self.transfer_settings.get("load_port_ui_present"))
+
+    def _completion_seconds(self, kind: str) -> int:
+        key = "load_seconds" if kind == "load" else "unload_seconds"
+        return int(self.transfer_settings.get(key, 0))
+
+    def manual_pushbutton_enabled(self, port_number: int) -> bool:
+        if not self._pushbutton_present():
+            return False
+        if self._sequence_active:
+            return False
+        if port_number in self.manual_transfers:
+            return True
+        if self.transfer_settings.get("mode") != "Manual":
+            return False
+        if self.carrier_loaded[port_number]:
+            return not (self.wafer_loaded and self.wafer_source_port == port_number)
+        return True
+
+    def _begin_manual_transfer(self, port_number: int, kind: str, *, placed: bool) -> bool:
+        if port_number in self.manual_transfers:
+            self._set_status("A manual transfer is already in progress on this port.")
+            return False
+        if self._completion_seconds(kind) == 0 and not self._pushbutton_present():
+            name = "LOAD_TRANSFER_COMPLETION_TIMER" if kind == "load" else "UNLOAD_TRANSFER_COMPLETION_TIMER"
+            self._set_status(
+                f"{name} can be 0 only when the Manual Transfer Pushbutton is present."
+            )
+            return False
+        if kind == "unload" and self.wafer_loaded and self.wafer_source_port == port_number:
+            self._set_status("Carrier unload blocked while its wafer is on the chuck.")
+            return False
+        self.manual_transfers[port_number] = {"kind": kind, "elapsed": 0.0, "placed": placed}
+        self._ensure_transfer_clocks()
+        seconds = self._completion_seconds(kind)
+        if seconds > 0:
+            self._set_status(
+                f"Manual {kind} transfer started on Port {port_number}. Completes in {seconds} seconds."
+            )
+        else:
+            self._set_status(
+                f"Manual {kind} transfer started on Port {port_number}. "
+                "Push Manual Transfer after the carrier moves to complete it."
+            )
+        self._refresh_all()
+        return True
+
+    def _ensure_transfer_clocks(self):
+        self.transfer_blink_on = True
+        if not self._blink_clock.isActive():
+            self._blink_clock.start()
+        if any(self._completion_seconds(item["kind"]) > 0 for item in self.manual_transfers.values()):
+            if not self._transfer_clock.isActive():
+                self._transfer_clock.start()
+
+    def _stop_transfer_clocks_if_idle(self):
+        if self.manual_transfers:
+            return
+        self._transfer_clock.stop()
+        self._blink_clock.stop()
+        self.transfer_blink_on = False
+
+    def _tick_manual_transfer(self):
+        self.advance_manual_transfer(1)
+
+    def _tick_transfer_blink(self):
+        self.transfer_blink_on = not self.transfer_blink_on
+        self._refresh_all()
+
+    def advance_manual_transfer(self, seconds: float):
+        completed = []
+        for port_number, transfer in self.manual_transfers.items():
+            transfer["elapsed"] = float(transfer["elapsed"]) + float(seconds)
+            limit = self._completion_seconds(transfer["kind"])
+            if limit > 0 and transfer["elapsed"] >= limit:
+                completed.append(port_number)
+        for port_number in completed:
+            self._complete_manual_transfer(port_number)
+        self._stop_transfer_clocks_if_idle()
+        self._refresh_all()
+
+    def _complete_manual_transfer(self, port_number: int):
+        transfer = self.manual_transfers.pop(port_number, None)
+        if not transfer:
+            return
+        if transfer["kind"] == "load":
+            self._apply_carrier_loaded(port_number)
+            self._set_status(f"Manual load transfer completed on Port {port_number}.")
+        elif self.wafer_loaded and self.wafer_source_port == port_number:
+            self._set_status("Carrier unload blocked while its wafer is on the chuck.")
+        else:
+            self._apply_carrier_unloaded(port_number)
+            self._set_status(f"Manual unload transfer completed on Port {port_number}.")
+        self._stop_transfer_clocks_if_idle()
+        self._refresh_all()
+
+    def _abort_manual_transfer(self, port_number: int):
+        self.manual_transfers.pop(port_number, None)
+        self._stop_transfer_clocks_if_idle()
+        self._set_status(f"Manual transfer aborted on Port {port_number}.")
+        self._refresh_all()
+
+    def push_manual_transfer(self, port_number: int):
+        if not self.manual_pushbutton_enabled(port_number):
+            return
+        pending = self.manual_transfers.get(port_number)
+        if pending is None:
+            kind = "unload" if self.carrier_loaded[port_number] else "load"
+            self._begin_manual_transfer(port_number, kind, placed=False)
+            return
+        abort_limit = int(self.transfer_settings.get("abort_seconds", 0))
+        can_abort = not pending["placed"] and (abort_limit == 0 or pending["elapsed"] < abort_limit)
+        if can_abort:
+            self._abort_manual_transfer(port_number)
+            return
+        self._complete_manual_transfer(port_number)
+
+    def _prompt_wafer_id(self):
+        dialog = WaferIdEntryDialog(self)
+        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if result == QDialog.Accepted and dialog.continue_load:
+            return dialog.wafer_id, True
+        return "", False
+
+    def _release_loaded_wafer(self, port: int, slot: int):
+        self.wafer_loaded = False
+        self.wafer_aligned = False
+        self.wafer_source_port = None
+        self.wafer_source_slot = None
+        self.slot_states[port][slot] = "Present"
+        self.last_transfer_outcome = "Wafer ID Failure"
+        self.operation_status.setText("Present")
+        self._refresh_all()
+
+    def _mock_wafer_id(self, port: int, slot: int) -> str:
+        return semi_wafer_id(port, slot)
+
+    def _read_wafer_id_toggled(self, checked: bool):
+        self.read_wafer_id = checked
+        self._refresh_all()
+
+    def _assign_wafer_id(self, port: int, slot: int) -> bool:
+        if not self.read_wafer_id:
+            return True
+        if self.wafer_id_fail:
+            return self._resolve_wafer_id_failure(port, slot)
+        self.wafer_ids[port][slot] = self._mock_wafer_id(port, slot)
+        return True
+
+    def _resolve_wafer_id_failure(self, port: int, slot: int) -> bool:
+        if self.wafer_id_edit_on_failure:
+            entered, continue_load = self._prompt_wafer_id()
+            if continue_load and str(entered).strip():
+                self.wafer_ids[port][slot] = str(entered).strip()
+                return True
+            self._release_loaded_wafer(port, slot)
+            self._set_status("Wafer unloaded after wafer ID read failure.")
+            return False
+        if self.wafer_id_continue_on_failure:
+            self.wafer_ids[port][slot] = ""
+            self._set_status("Wafer ID read failed. Continuing without a wafer ID.")
+            return True
+        self._release_loaded_wafer(port, slot)
+        self._set_status("Wafer unloaded after wafer ID read failure.")
+        return False
 
     def select_slot(self, port_number: int, slot: int):
         if not self.carrier_loaded[port_number]:
@@ -673,8 +958,8 @@ class WaferHandlingDialog(QDialog):
             self.wafer_source_port = port
             self.wafer_source_slot = slot
             self.slot_states[port][slot] = "Aligned" if align else "Loaded"
-            if self.read_wafer_id:
-                self.wafer_ids[port][slot] = f"W{port}-{slot:02d}"
+            if not self._assign_wafer_id(port, slot):
+                return
             self.last_transfer_outcome = "Completed"
             self.last_transfer_error = ""
             if align:
@@ -766,15 +1051,26 @@ class WaferHandlingDialog(QDialog):
     def _align_wafer(self):
         if not self.wafer_loaded:
             self._set_status("Load a wafer before alignment.")
-            return
+            return False
         if not self.alignment_sites_defined or self.wafer_type == "Blank":
             self._set_status("Alignment requires a patterned recipe with defined alignment sites.")
-            return
-        self.wafer_aligned = True
-        self.slot_states[self.wafer_source_port][self.wafer_source_slot] = "Aligned"
-        self._prepare_simulated_alignment_image()
-        self._refresh_all()
-        self._set_status("Wafer aligned. Simulated alignment image ready.")
+            return False
+        if self.operation.active or self._sequence_active:
+            self._set_status("A wafer operation is already in progress.")
+            return False
+        port = self.wafer_source_port
+        slot = self.wafer_source_slot
+
+        def finish():
+            self.wafer_aligned = True
+            self.slot_states[port][slot] = "Aligned"
+            self._prepare_simulated_alignment_image()
+            self.operation_status.setText("Aligned")
+            self._refresh_all()
+            self._set_status("Wafer aligned. Simulated alignment image ready.")
+
+        self._play_slot_animation(port, slot, ["Aligning"], finish)
+        return True
 
     def _prepare_simulated_alignment_image(self):
         from ..image_display.simulated_images import ensure_simulated_alignment_images
@@ -815,6 +1111,7 @@ class WaferHandlingDialog(QDialog):
             "phases": list(phases),
             "index": 0,
             "elapsed_ms": 0,
+            "previous_state": self.slot_states[port].get(slot, "Present"),
             "finish": finish,
         }
         self.slot_states[port][slot] = phases[0]
@@ -824,6 +1121,7 @@ class WaferHandlingDialog(QDialog):
         if self.operation.duration_ms == 0:
             self._complete_slot_animation()
             return
+        self._show_operation_status(phases[0], 0)
         self._sequence_timer.start()
 
     def _tick_slot_animation(self):
@@ -845,6 +1143,7 @@ class WaferHandlingDialog(QDialog):
             self._set_status(sequence["phases"][phase_index])
             self._refresh_all()
         phase_elapsed = sequence["elapsed_ms"] - phase_index * self._slot_phase_ms()
+        self._show_operation_status(sequence["phases"][phase_index], phase_elapsed)
         row = self.port_panels[port].slot_buttons[slot]
         row.pulse = min(1.0, phase_elapsed / 360.0)
         row.update()
@@ -880,10 +1179,38 @@ class WaferHandlingDialog(QDialog):
         self._sequence_timer.stop()
         self._complete_slot_animation()
 
+    def _show_operation_status(self, phase: str, phase_elapsed: int):
+        if not hasattr(self, "operation_status_dialog"):
+            self.operation_status_dialog = WaferOperationStatusDialog(self._cancel_slot_animation, self)
+        self.operation_status_dialog.show_message(
+            operation_status_text(phase, phase_elapsed, self._slot_phase_ms())
+        )
+
+    def _hide_operation_status(self):
+        dialog = getattr(self, "operation_status_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.hide()
+
+    def _cancel_slot_animation(self):
+        sequence = self._sequence
+        if not sequence:
+            self._hide_operation_status()
+            return
+        self._sequence_timer.stop()
+        self._sequence = None
+        port = sequence["port"]
+        slot = sequence["slot"]
+        self.slot_states[port][slot] = sequence.get("previous_state", "Present")
+        self.operation_status.setText("Cancelled")
+        self._hide_operation_status()
+        self._refresh_all()
+        self._set_status("Wafer operation cancelled.")
+
     def _complete_slot_animation(self):
         sequence = self._sequence
         self._sequence = None
         self._sequence_timer.stop()
+        self._hide_operation_status()
         if sequence:
             sequence["finish"]()
 
@@ -1107,6 +1434,20 @@ class SlotRow(QWidget):
         )
         self.update()
 
+    def caption_text(self) -> str:
+        captions = {
+            "Loading": "Loading",
+            "Aligning": "Aligning",
+            "Unloading": "Unloading",
+            "Loaded": "Loaded",
+            "Aligned": "Aligned",
+        }
+        if self.wafer_state in {"Loading", "Aligning", "Unloading"}:
+            return captions[self.wafer_state]
+        if self.wafer_id and self.wafer_state in {"Loaded", "Aligned"}:
+            return self.wafer_id
+        return captions.get(self.wafer_state, "")
+
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if event.button() == Qt.LeftButton and self.isEnabled():
             self.on_select(self.slot)
@@ -1130,14 +1471,8 @@ class SlotRow(QWidget):
             painter.setPen(QPen(QColor("#1d4f9c") if self.selected else QColor("#8a8a8a"), 1))
             painter.setBrush(QColor("#d7e4f8") if self.selected else QColor("#f4f4f4"))
             painter.drawRoundedRect(bar, 3, 3)
-            captions = {
-                "Loading": "Loading",
-                "Aligning": "Aligning",
-                "Unloading": "Unloading",
-                "Loaded": "Loaded",
-                "Aligned": "Aligned",
-            }
-            if self.wafer_state in captions:
+            caption = self.caption_text()
+            if caption:
                 painter.setPen(QColor("#111111"))
                 font = painter.font()
                 font.setPixelSize(9)
@@ -1145,9 +1480,9 @@ class SlotRow(QWidget):
                 if self.wafer_state in {"Loading", "Aligning", "Unloading"}:
                     painter.setOpacity(0.25 + 0.75 * self.pulse)
                     shift = int((1.0 - self.pulse) * 16)
-                    painter.drawText(bar.adjusted(shift, 0, 0, 0), int(Qt.AlignCenter), captions[self.wafer_state])
+                    painter.drawText(bar.adjusted(shift, 0, 0, 0), int(Qt.AlignCenter), caption)
                 else:
-                    painter.drawText(bar, int(Qt.AlignCenter), captions[self.wafer_state])
+                    painter.drawText(bar, int(Qt.AlignCenter), caption)
         finally:
             painter.end()
 
@@ -1168,18 +1503,31 @@ class PortPanel(QFrame):
         commands = QHBoxLayout()
         self.load_button = QPushButton("Load")
         self.load_button.setIcon(self._cassette_icon())
-        self.load_button.clicked.connect(lambda: self.dialog.load_selected_wafer(self.port_number))
+        self.load_button.clicked.connect(lambda: self.dialog.load_carrier(self.port_number))
         self.unload_button = QPushButton("Unload")
         self.unload_button.setIcon(self._cassette_icon())
-        self.unload_button.clicked.connect(lambda: self.dialog.unload_selected_wafer(self.port_number))
+        self.unload_button.clicked.connect(lambda: self.dialog.unload_carrier(self.port_number))
+        self.transfer_button = QPushButton("Manual Transfer")
+        self.transfer_button.clicked.connect(lambda: self.dialog.push_manual_transfer(self.port_number))
+        self.transfer_button.setVisible(False)
         commands.addWidget(self.load_button)
         commands.addWidget(self.unload_button)
+        commands.addWidget(self.transfer_button)
         layout.addLayout(commands)
 
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        self.port_mark = QLabel("▶")
+        self.port_mark.setStyleSheet("color: #2b5fd9; font-size: 13px; font-weight: 700;")
+        self.port_mark.setFixedWidth(14)
         self.port_tab = QPushButton(f"Port {self.port_number}")
         self.port_tab.setCheckable(True)
         self.port_tab.clicked.connect(lambda: self.dialog.select_port(self.port_number))
-        layout.addWidget(self.port_tab, alignment=Qt.AlignHCenter)
+        tab_row.addStretch(1)
+        tab_row.addWidget(self.port_mark)
+        tab_row.addWidget(self.port_tab)
+        tab_row.addStretch(1)
+        layout.addLayout(tab_row)
 
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.cassette_stack = MatchingStack()
@@ -1228,29 +1576,33 @@ class PortPanel(QFrame):
         self.carrier_state.setFixedHeight(64)
         layout.addWidget(self.carrier_state)
 
+    def mousePressEvent(self, event):  # noqa: N802 - Qt override
+        if event.button() == Qt.LeftButton:
+            self.dialog.select_port(self.port_number)
+        super().mousePressEvent(event)
+
     def refresh(self):
         selected_port = self.dialog.selected_port == self.port_number
         carrier_loaded = self.dialog.carrier_loaded[self.port_number]
         selected_slot = self.dialog.selected_slots[self.port_number]
         self.port_tab.setChecked(selected_port)
-        self.port_tab.setText(("▶ " if selected_port else "") + f"Port {self.port_number}")
-        selected_is_loaded = (
-            carrier_loaded
-            and self.dialog.wafer_loaded
-            and self.dialog.wafer_source_port == self.port_number
-            and self.dialog.wafer_source_slot == selected_slot
-        )
+        self.port_tab.setText(f"Port {self.port_number}")
+        self.port_mark.setVisible(selected_port)
+        wafer_from_port = self.dialog.wafer_loaded and self.dialog.wafer_source_port == self.port_number
         busy = self.dialog._sequence_active
         mapped = carrier_loaded and bool(self.dialog.carrier_mapped[self.port_number])
-        self.load_button.setEnabled(mapped and selected_slot is not None and not busy and not self.dialog.wafer_loaded)
-        self.unload_button.setEnabled(selected_is_loaded and not busy)
+        self.load_button.setEnabled(not carrier_loaded and not busy)
+        self.unload_button.setEnabled(carrier_loaded and not busy and not wafer_from_port)
+        self._refresh_transfer_button(busy)
         self.cassette_stack.setCurrentIndex(0 if mapped else 1)
         self.carrier_lamps[0].setStyleSheet(_lamp_style(carrier_loaded))
         self.carrier_lamps[1].setStyleSheet(_lamp_style(mapped))
         for slot, row in self.slot_buttons.items():
             row.setEnabled(carrier_loaded)
             state = self.dialog.slot_states[self.port_number].get(slot, "Absent")
-            wafer_id = self.dialog.wafer_ids[self.port_number].get(slot, "")
+            wafer_id = ""
+            if state in {"Loaded", "Aligned"}:
+                wafer_id = self.dialog.wafer_ids[self.port_number].get(slot, "")
             row.set_state(
                 state,
                 carrier_loaded and selected_slot == slot,
@@ -1264,17 +1616,47 @@ class PortPanel(QFrame):
         elif carrier_loaded:
             carrier_state = "Present"
             port_state = "Carrier Present & Unclamped"
-            transfer = "Ready to Load"
+            transfer = "Ready to Unload"
         else:
             carrier_state = "No Cassette"
             port_state = "Ready to Load"
             transfer = "Ready to Load"
+        pending = self.dialog.manual_transfers.get(self.port_number)
+        if pending:
+            transfer = "Manual Load" if pending["kind"] == "load" else "Manual Unload"
+            if pending["placed"]:
+                transfer += " / Carrier Moved"
         self.carrier_state.setText(
             f"Carrier State   {carrier_state}\n"
             f"Port State      {port_state}\n"
             f"Transfer State  {transfer}\n"
             "Port Size       300 mm"
         )
+
+    def _refresh_transfer_button(self, busy: bool):
+        del busy
+        present = self.dialog._pushbutton_present()
+        self.transfer_button.setVisible(present)
+        if not present:
+            self.transfer_button.setEnabled(False)
+            self.transfer_button.setProperty("lit", False)
+            self.transfer_button.setProperty("blinking", False)
+            return
+        pending = self.port_number in self.dialog.manual_transfers
+        enabled = self.dialog.manual_pushbutton_enabled(self.port_number)
+        blinking = pending
+        lit = enabled and (not pending or self.dialog.transfer_blink_on)
+        self.transfer_button.setEnabled(enabled)
+        self.transfer_button.setProperty("lit", bool(lit))
+        self.transfer_button.setProperty("blinking", bool(blinking))
+        if lit:
+            self.transfer_button.setStyleSheet(
+                "background: #b7e38a; border: 2px solid #2f7d32; font-weight: 700;"
+            )
+        else:
+            self.transfer_button.setStyleSheet(
+                "background: #d8d5cc; color: #8a8a8a; border: 1px solid #8a8a8a;"
+            )
 
     def _cassette_icon(self) -> QIcon:
         pixmap = QPixmap(16, 16)

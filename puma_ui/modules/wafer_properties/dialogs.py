@@ -24,7 +24,7 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...widgets import ClassicButton
+from ...widgets import ClassicButton, SubmenuButtonRow
 
 
 DEFAULT_WAFER_PROPERTIES = {
@@ -42,12 +42,112 @@ DEFAULT_WAFER_PROPERTIES = {
     ],
 }
 
+ORIENTATION_CHOICES = (
+    "Up (0 deg.)",
+    "Right (90 deg.)",
+    "Down (180 deg.)",
+    "Left (270 deg.)",
+)
+
+
+def canonical_orientation(value) -> str:
+    """Orientation combo text. Short labels such as Down or DOWN map to it."""
+    text = str(value or "").strip()
+    for choice in ORIENTATION_CHOICES:
+        if text == choice:
+            return choice
+    lowered = text.lower()
+    if "270" in lowered or lowered.startswith("left"):
+        return "Left (270 deg.)"
+    if "90" in lowered or lowered.startswith("right"):
+        return "Right (90 deg.)"
+    if "180" in lowered or "down" in lowered:
+        return "Down (180 deg.)"
+    if lowered.startswith("up") or lowered in {"0", "0 deg", "0 deg.", "0°"}:
+        return "Up (0 deg.)"
+    return "Down (180 deg.)"
+
+
+def canonical_laser_factor(value) -> str:
+    try:
+        return f"{float(value):.5f}"
+    except (TypeError, ValueError):
+        return "0.03500"
+
+
+def canonical_darkness(value) -> str:
+    """Slider label. Legacy Level 1 / 0 means Dark; Level 2 / 100 means Darkest."""
+    text = str(value if value is not None else "").strip().lower()
+    if text in {"darkest", "level 2", "2", "100"}:
+        return "Darkest"
+    if text in {"", "dark", "level 1", "1", "0", "none"}:
+        return "Dark"
+    try:
+        return "Darkest" if float(value) >= 50 else "Dark"
+    except (TypeError, ValueError):
+        return "Dark"
+
+
+def layer_display_text(layer) -> str:
+    return f"{layer['name']} [ {float(layer['laser_power_limit']):.5f} ]"
+
+
+def canonical_layer(value, layer_types) -> str:
+    """Combo text for a stored layer. Unknown layers keep their recipe text."""
+    text = str("-" if value in (None, "") else value).strip() or "-"
+    if text == "-":
+        return "-"
+    name = text.split(" [", 1)[0].strip()
+    for layer in layer_types or []:
+        if str(layer.get("name", "")).strip() == name:
+            try:
+                return layer_display_text(layer)
+            except (KeyError, TypeError, ValueError):
+                return text
+    return text
+
+
+def normalize_wafer_properties(properties=None) -> dict:
+    """Recipe wafer properties in the same words the Wafer Properties dialog shows.
+
+    Missing keys keep the overview defaults. Passing None returns the dialog
+    defaults used when the dialog is opened on its own.
+    """
+    if properties is None:
+        return deepcopy(DEFAULT_WAFER_PROPERTIES)
+    source = deepcopy(properties) if isinstance(properties, dict) else {}
+    source.pop("orientation_changed", None)
+    source.pop("type_changed", None)
+    layers = deepcopy(source.get("layer_types") or DEFAULT_WAFER_PROPERTIES["layer_types"])
+    if "laser_power_sensitive" in source:
+        sensitive = bool(source.get("laser_power_sensitive"))
+    else:
+        sensitive = True
+    if "dark_wafer_auto_focus" in source:
+        dark = bool(source.get("dark_wafer_auto_focus"))
+    else:
+        dark = False
+    result = source
+    result.update(
+        {
+            "orientation": canonical_orientation(source.get("orientation", "Down (180 deg.)")),
+            "type": "Blank" if str(source.get("type", "Patterned")).strip().lower() == "blank" else "Patterned",
+            "laser_power_sensitive": sensitive,
+            "laser_power_factor": canonical_laser_factor(source.get("laser_power_factor", "0.03500")),
+            "dark_wafer_auto_focus": dark,
+            "wafer_darkness_level": canonical_darkness(source.get("wafer_darkness_level", "Dark")),
+            "layer_types": layers,
+            "layer": canonical_layer(source.get("layer", "-"), layers),
+        }
+    )
+    return result
+
 
 class WaferMenuDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("Wafer")
-        self.setFixedSize(190, 250)
+        self.setFixedWidth(148)
         self.open_wafer_properties = False
         self.open_alignment = False
         self.open_wafer_map = False
@@ -55,28 +155,26 @@ class WaferMenuDialog(QDialog):
         self.setStyleSheet(
             """
             QDialog {
-                background: #d7d4c9;
+                background: #cfcbc2;
                 font-family: Arial, Helvetica, sans-serif;
                 font-size: 10px;
             }
             """
         )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 14, 6, 12)
+        layout.setSpacing(8)
 
-        properties = ClassicButton("Wafer\nProperties")
-        properties.clicked.connect(self._accept_properties)
-        layout.addWidget(properties)
-        alignment = ClassicButton("Alignment", arrow=True)
-        alignment.clicked.connect(self._accept_alignment)
-        layout.addWidget(alignment)
-        wafer_map = ClassicButton("Wafer Map", arrow=True)
-        wafer_map.clicked.connect(self._accept_wafer_map)
-        layout.addWidget(wafer_map)
-        defect_data = ClassicButton("Select Defect\nData", arrow=True)
-        defect_data.clicked.connect(self._accept_select_defect_data)
-        layout.addWidget(defect_data)
+        for label, arrow, handler in (
+            ("Wafer\nProperties", False, self._accept_properties),
+            ("Alignment", True, self._accept_alignment),
+            ("Wafer Map", True, self._accept_wafer_map),
+            ("Select Defect\nData", True, self._accept_select_defect_data),
+        ):
+            button = ClassicButton(label)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.clicked.connect(handler)
+            layout.addWidget(SubmenuButtonRow(button, arrow))
         layout.addStretch(1)
 
     def _accept_properties(self):
@@ -100,15 +198,16 @@ class WaferPropertiesDialog(QDialog):
     def __init__(self, properties=None, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("Wafer Properties")
-        self.properties = deepcopy(DEFAULT_WAFER_PROPERTIES)
-        if properties:
-            self.properties.update(deepcopy(properties))
+        self.properties = normalize_wafer_properties(
+            None if properties is None else properties
+        )
         self.result_properties = None
         self._original_orientation = self.properties["orientation"]
         self._original_type = self.properties["type"]
         self._laser_scale = 10000000
         self._laser_min = 0.0023455
         self._laser_max = 3.8278574
+        self._last_laser_factor = self._laser_min
         self.setFixedSize(560, 640)
         self._build_ui()
         self._load_properties()
@@ -261,8 +360,8 @@ class WaferPropertiesDialog(QDialog):
         layer_row.addWidget(self.layer_combo, 1, 0, 1, 2)
         layout.addLayout(layer_row)
 
-        note = QLabel("* Layer does not exist in the template list")
-        layout.addWidget(note)
+        self.layer_notice = QLabel("* Layer does not exist in the template list")
+        layout.addWidget(self.layer_notice)
 
         edit = QPushButton("Edit Settings...")
         edit.setFixedWidth(220)
@@ -311,13 +410,10 @@ class WaferPropertiesDialog(QDialog):
         self.type_combo.setCurrentText(self.properties["type"])
         self.laser_power_sensitive.setChecked(bool(self.properties["laser_power_sensitive"]))
         self._set_laser_factor(float(self.properties["laser_power_factor"]))
-        current_layer = self.properties.get("layer", "")
-        current_name = current_layer.split(" [", 1)[0]
-        self._reload_layers(self.properties.get("layer_types"), current_name)
-        for index in range(self.layer_combo.count()):
-            if self.layer_combo.itemData(index)["name"] == current_name:
-                self.layer_combo.setCurrentIndex(index)
-                break
+        self._reload_layers(self.properties.get("layer_types"), self._layer_name(self.properties.get("layer")))
+        self._select_recipe_layer(self.properties.get("layer"))
+        if (self.layer_combo.currentData() or {}).get("unlisted"):
+            self._set_laser_factor(float(self.properties["laser_power_factor"]))
         self.dark_wafer_auto_focus.setChecked(bool(self.properties["dark_wafer_auto_focus"]))
         self.dark_level_slider.setValue(100 if self.properties["wafer_darkness_level"] == "Darkest" else 0)
         self._dark_slider_changed(self.dark_level_slider.value())
@@ -357,8 +453,35 @@ class WaferPropertiesDialog(QDialog):
             self._reload_layers(dialog.result_layers, dialog.selected_layer_name)
 
     @staticmethod
+    def _layer_name(layer_text) -> str:
+        return str(layer_text or "").split(" [", 1)[0].strip()
+
+    @staticmethod
     def _layer_text(layer):
-        return f"{layer['name']} [ {float(layer['laser_power_limit']):.5f} ]"
+        return layer_display_text(layer)
+
+    def _select_recipe_layer(self, layer_text):
+        text = str(layer_text or "-")
+        for index in range(self.layer_combo.count()):
+            if self.layer_combo.itemText(index) == text:
+                self.layer_combo.setCurrentIndex(index)
+                self._sync_layer_notice()
+                return
+        self.layer_combo.blockSignals(True)
+        self.layer_combo.insertItem(
+            0,
+            text,
+            {"name": self._layer_name(text) or text, "laser_power_limit": None, "unlisted": True},
+        )
+        self.layer_combo.setCurrentIndex(0)
+        self.layer_combo.blockSignals(False)
+        self._sync_layer_notice()
+
+    def _sync_layer_notice(self):
+        if not hasattr(self, "layer_notice"):
+            return
+        data = self.layer_combo.currentData() or {}
+        self.layer_notice.setVisible(bool(data.get("unlisted")) or self.layer_combo.currentText() == "-")
 
     def _reload_layers(self, layers=None, selected_name=None):
         layers = deepcopy(layers or DEFAULT_WAFER_PROPERTIES["layer_types"])
@@ -378,8 +501,14 @@ class WaferPropertiesDialog(QDialog):
         self._layer_changed(match)
 
     def _layer_changed(self, index):
+        self._sync_layer_notice()
         layer = self.layer_combo.itemData(index) if index >= 0 else None
-        if not layer or not hasattr(self, "laser_power_factor"):
+        if (
+            not layer
+            or layer.get("unlisted")
+            or layer.get("laser_power_limit") in (None, "")
+            or not hasattr(self, "laser_power_factor")
+        ):
             return
         limit = float(layer.get("laser_power_limit", self._laser_max))
         try:
@@ -391,6 +520,7 @@ class WaferPropertiesDialog(QDialog):
 
     def _set_laser_factor(self, factor: float):
         bounded = min(max(factor, self._laser_min), self._laser_max)
+        self._last_laser_factor = bounded
         self.laser_power_slider.blockSignals(True)
         self.laser_power_slider.setValue(int(bounded * self._laser_scale))
         self.laser_power_slider.blockSignals(False)
@@ -398,12 +528,23 @@ class WaferPropertiesDialog(QDialog):
 
     def _laser_slider_changed(self, value: int):
         factor = value / self._laser_scale
+        self._last_laser_factor = factor
         self.laser_power_factor.setText(f"{factor:.5f}")
 
     def _laser_text_changed(self):
         try:
             factor = float(self.laser_power_factor.text().strip())
         except ValueError:
+            factor = None
+        if factor is None or factor < self._laser_min or factor > self._laser_max:
+            QMessageBox.warning(
+                self,
+                "Invalid Value",
+                "Laser Power Factor value out of range.\n"
+                "Value reset to previous value.\n"
+                "Please enter a value between 0.0023455 and 3.8278574.",
+            )
+            self._set_laser_factor(self._last_laser_factor)
             return
         self._set_laser_factor(factor)
 
@@ -417,12 +558,15 @@ class WaferPropertiesDialog(QDialog):
         except ValueError:
             QMessageBox.warning(self, "Laser Power Factor", "Laser Power Factor must be a number.")
             return
-        if factor < 0.0023455 or factor > 3.8278574:
+        if factor < self._laser_min or factor > self._laser_max:
             QMessageBox.warning(
                 self,
-                "Laser Power Factor",
-                "Laser Power Factor must be between 0.0023455 and 3.8278574.",
+                "Invalid Value",
+                "Laser Power Factor value out of range.\n"
+                "Value reset to previous value.\n"
+                "Please enter a value between 0.0023455 and 3.8278574.",
             )
+            self._set_laser_factor(self._last_laser_factor)
             return
 
         orientation_changed = self.orientation_combo.currentText() != self._original_orientation
@@ -430,19 +574,24 @@ class WaferPropertiesDialog(QDialog):
         if orientation_changed:
             proceed = QMessageBox.question(
                 self,
-                "Wafer Orientation",
-                "Changing wafer orientation will lose alignment data and rotate wafer geometry. "
-                "Save the modified inspection under a new name?",
+                "Wafer Orientation Change",
+                "Alignment data will be lost and some recipe data will be modified "
+                "for the new orientation.\nDo you want to save the Inspection?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             if proceed != QMessageBox.Yes:
                 return
-        if type_changed:
+        if (
+            type_changed
+            and self._original_type == "Patterned"
+            and self.type_combo.currentText() == "Blank"
+        ):
             proceed = QMessageBox.warning(
                 self,
-                "Wafer Type",
-                "Changing wafer type will invalidate all tests for this recipe.",
+                "Invalidate Tests",
+                "Changing the wafer settings will invalidate all tests.\n"
+                "Proceed with these changes?",
                 QMessageBox.Ok | QMessageBox.Cancel,
                 QMessageBox.Cancel,
             )

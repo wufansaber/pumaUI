@@ -173,6 +173,38 @@ def _default_rods():
     ]
 
 
+def fourier_box_channel_score(state, row: int, channel: int) -> str:
+    """One score-table cell: 0.00 unless this trained box includes the channel."""
+    state = state if isinstance(state, dict) else {}
+    boxes = state.get("boxes") or []
+    if row < 0 or row >= len(boxes) or not state.get("trained"):
+        return "0.00"
+    selected = set()
+    for item in boxes[row].get("channels") or []:
+        try:
+            selected.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    if channel not in selected:
+        return "0.00"
+    return f"{98.5 - row * 0.8 - channel * 0.35:.2f}"
+
+
+def fourier_channel_training_score(state, channel: int) -> str:
+    """Scores for a 1-based channel, in training-box order.
+
+    Several boxes that include the channel are joined the same way their score
+    table cells read. An untrained recipe or a channel outside every box is 0.00.
+    """
+    state = state if isinstance(state, dict) else {}
+    scores = [
+        score
+        for row in range(len(state.get("boxes") or []))
+        if (score := fourier_box_channel_score(state, row, channel)) != "0.00"
+    ]
+    return " / ".join(scores) if scores else "0.00"
+
+
 def default_fourier_state():
     return {
         "training_die": [0, 0],
@@ -701,10 +733,11 @@ class FourierFilterTrainingDialog(QDialog):
                 self.box_table.setItem(row, channel + 1, item)
             self.score_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
             for channel in range(1, 4):
-                score = "0.00"
-                if self.state["trained"] and channel in channels:
-                    score = f"{98.5 - row * 0.8 - channel * 0.35:.2f}"
-                self.score_table.setItem(row, channel, QTableWidgetItem(score))
+                self.score_table.setItem(
+                    row,
+                    channel,
+                    QTableWidgetItem(fourier_box_channel_score(self.state, row, channel)),
+                )
         self._loading_boxes = False
         if 0 <= self.selected_box_index < self.box_table.rowCount():
             self.box_table.selectRow(self.selected_box_index)

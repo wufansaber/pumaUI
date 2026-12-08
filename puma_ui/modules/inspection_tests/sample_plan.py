@@ -775,7 +775,9 @@ class SamplePlanDialog(QDialog):
         for mode in self.state["overrides"].values():
             counts[mode] = counts.get(mode, 0) + 1
         self.status.setText(
-            f"Coverage {float(self.state['coverage']):g}%   |   Modified die {len(self.state['overrides'])}\n"
+            f"Coverage {float(self.state['coverage']):g}%   |   "
+            f"Total Inspectable Dies {inspectable_die_count(self.state)}\n"
+            f"Modified die {len(self.state['overrides'])}   |   "
             f"Excluded {counts['Do Not Inspect']}   |   Do Not Report {counts['Do Not Report']}"
             + (f"\n{self.last_action_message}" if self.last_action_message else "")
         )
@@ -790,6 +792,23 @@ class SamplePlanDialog(QDialog):
             return
         self.result_state = deepcopy(self.state)
         self.accept()
+
+
+def inspectable_die_count(state) -> int:
+    """Dies the sample-plan wafer draws that are not marked Do Not Inspect."""
+    state = state or {}
+    overrides = state.get("overrides") or {}
+    grid = SamplePlanCanvas.GRID
+    center = (grid - 1) / 2
+    count = 0
+    for row in range(grid):
+        for col in range(grid):
+            if hypot(col - center, row - center) > center - 0.35:
+                continue
+            key = f"{col - grid // 2},{row - grid // 2}"
+            if overrides.get(key, "Primary Threshold") != "Do Not Inspect":
+                count += 1
+    return count
 
 
 class SamplePlanCanvas(QWidget):

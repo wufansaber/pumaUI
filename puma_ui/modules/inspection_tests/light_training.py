@@ -32,6 +32,35 @@ from ...qt_compat import (
 from ...simulation_imaging import paint_simulated_die
 
 
+def light_channel_metrics(channel: dict | None) -> dict:
+    """Values shown for one channel in Light Training and Recipe Overview.
+
+    Camera gain is the stored EDR. PILO noise uses the stored value when the
+    recipe has one, otherwise the same remainder the training table derives
+    from the light level.
+    """
+
+    def number(value, fallback=None):
+        if value in (None, ""):
+            return fallback
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return fallback
+
+    channel = channel or {}
+    light = number(channel.get("light_level"), 0.0)
+    gain = number(channel.get("edr"), number(channel.get("camera_gain"), 1.0))
+    noise = number(channel.get("pilo_noise"), max(0.0, 10.0 - light))
+    exposure = number(channel.get("exposure"), None)
+    return {
+        "light_level": f"{light:.2f}",
+        "camera_gain": f"{gain:.2f}",
+        "pilo_noise": f"{noise:.2f}",
+        "exposure": None if exposure is None else f"{exposure:.2f}",
+    }
+
+
 def default_light_training_state() -> dict:
     return {
         "trained": False,
@@ -665,10 +694,9 @@ class LightTrainingDialog(QDialog):
             f"{self.state['focus_offset_um']:+.3f} um | Light Levels: {values} | Status: {status}"
         )
         for column, channel in enumerate(self.state["channels"]):
-            for row, value in enumerate(
-                (channel["light_level"], 1.0, max(0.0, 10.0 - channel["light_level"]))
-            ):
-                item = QTableWidgetItem(f"{float(value):.2f}")
+            metrics = light_channel_metrics(channel)
+            for row, key in enumerate(("light_level", "camera_gain", "pilo_noise")):
+                item = QTableWidgetItem(metrics[key])
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 self.channel_table.setItem(row, column, item)
         self.preview.state = self.state
@@ -1504,10 +1532,9 @@ class LightHistogramDialog(QDialog):
 
     def _refresh_values(self):
         for column, channel in enumerate(self.result_channels):
-            for row, value in enumerate(
-                (channel["light_level"], 1.0, max(0.0, 10.0 - channel["light_level"]))
-            ):
-                item = QTableWidgetItem(f"{float(value):.2f}")
+            metrics = light_channel_metrics(channel)
+            for row, key in enumerate(("light_level", "camera_gain", "pilo_noise")):
+                item = QTableWidgetItem(metrics[key])
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 self.value_table.setItem(row, column, item)
 

@@ -178,8 +178,8 @@ class ManualAuxiliaryDialogTests(unittest.TestCase):
     def test_wafer_menu_and_layer_setting_invalid_valid_cancel_paths(self):
         menu = self.show_dialog(WaferMenuDialog())
         labels = {" ".join(button.text().split()) for button in menu.findChildren(QPushButton)}
-        self.assertTrue({"Wafer Properties", "Alignment >", "Wafer Map >", "Select Defect Data >"}.issubset(labels))
-        click(visible_button(menu, "Select Defect\nData    >"))
+        self.assertTrue({"Wafer Properties", "Alignment", "Wafer Map", "Select Defect Data"}.issubset(labels))
+        click(visible_button(menu, "Select Defect\nData"))
         self.assertTrue(menu.open_select_defect_data)
         self.assertEqual(menu.result(), QDialog.Accepted)
 

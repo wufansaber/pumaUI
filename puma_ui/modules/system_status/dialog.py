@@ -34,6 +34,8 @@ from ...qt_compat import (
     QTabWidget,
     QTextEdit,
     Qt,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -203,6 +205,10 @@ DEFAULT_EQUIPMENT_CONSTANTS = {
     "operator_load_read_wafer_id": False,
     "production_read_wafer_id": False,
     "continue_on_wafer_id_failure": False,
+    "check_material_id": False,
+    "operator_emid_edit_on_failure": False,
+    "operator_wafer_id_edit_on_failure": False,
+    "continue_on_wafer_id_mismatch": False,
     "report_type": "Normal",
     "initial_control_state": "Online",
     "initial_online_substate": "Local",
@@ -222,6 +228,74 @@ DEFAULT_DATA_TRANSFER = {
     "port": 6000,
     "automatic_retry": True,
 }
+
+
+def config_enabled(value) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def clamp_transfer_seconds(value, default: int = 0) -> int:
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        number = default
+    return max(0, min(999, number))
+
+
+def transfer_timer_error(values) -> str:
+    """Completion timers may be 0 only when the manual-transfer pushbutton is present."""
+    raw = values if isinstance(values, dict) else {}
+    if not config_enabled(raw.get("MANUAL_LOAD_PORT_TRANSFER_TIMERS", "0")):
+        return ""
+    if config_enabled(raw.get("LOAD_PORT_UI_PRESENT", "0")):
+        return ""
+    if clamp_transfer_seconds(raw.get("LOAD_TRANSFER_COMPLETION_TIMER", 15), 15) == 0:
+        return "LOAD_TRANSFER_COMPLETION_TIMER can be 0 only when the Manual Transfer Pushbutton is present."
+    if clamp_transfer_seconds(raw.get("UNLOAD_TRANSFER_COMPLETION_TIMER", 15), 15) == 0:
+        return "UNLOAD_TRANSFER_COMPLETION_TIMER can be 0 only when the Manual Transfer Pushbutton is present."
+    return ""
+
+
+def load_port_transfer_settings(preferences=None, config_path=None) -> dict:
+    from ..run_control.models import config_tag
+
+    prefs = preferences if isinstance(preferences, dict) else {}
+    return {
+        "timers_enabled": config_enabled(config_tag(prefs, "MANUAL_LOAD_PORT_TRANSFER_TIMERS", "0", config_path)),
+        "load_seconds": clamp_transfer_seconds(config_tag(prefs, "LOAD_TRANSFER_COMPLETION_TIMER", "15", config_path), 15),
+        "unload_seconds": clamp_transfer_seconds(config_tag(prefs, "UNLOAD_TRANSFER_COMPLETION_TIMER", "15", config_path), 15),
+        "abort_seconds": clamp_transfer_seconds(config_tag(prefs, "MANUAL_TRANSFER_ABORT_TIMER", "0", config_path), 0),
+        "load_port_ui_present": config_enabled(config_tag(prefs, "LOAD_PORT_UI_PRESENT", "0", config_path)),
+        "mode": "Manual",
+    }
+
+
+def normalize_transfer_settings(value=None) -> dict:
+    raw = value if isinstance(value, dict) else {}
+    mode = "Auto" if str(raw.get("mode", "Manual")) == "Auto" else "Manual"
+    return {
+        "timers_enabled": bool(raw.get("timers_enabled", False)),
+        "load_seconds": clamp_transfer_seconds(raw.get("load_seconds", 15), 15),
+        "unload_seconds": clamp_transfer_seconds(raw.get("unload_seconds", 15), 15),
+        "abort_seconds": clamp_transfer_seconds(raw.get("abort_seconds", 0), 0),
+        "load_port_ui_present": bool(raw.get("load_port_ui_present", False)),
+        "mode": mode,
+    }
+
+
+def wafer_id_session_settings(preferences=None, constants=None, config_path=None) -> dict:
+    from ..run_control.models import config_tag
+
+    prefs = preferences if isinstance(preferences, dict) else {}
+    state = normalized_equipment_constants(constants)
+    return {
+        "system_configured": config_enabled(config_tag(prefs, "WAFER_ID_SYSTEM", "0", config_path)),
+        "read_enable": bool(state.get("production_read_wafer_id")),
+        "operator_load_read": bool(state.get("operator_load_read_wafer_id")),
+        "edit_on_failure": bool(state.get("operator_wafer_id_edit_on_failure")),
+        "continue_on_failure": bool(state.get("continue_on_wafer_id_failure")),
+        "continue_on_mismatch": bool(state.get("continue_on_wafer_id_mismatch")),
+    }
 
 
 def normalized_equipment_constants(value=None):
@@ -1381,6 +1455,7 @@ class EquipmentConstantsDialog(QDialog):
         self._add_communications_tab()
         self._add_material_tab()
         self._add_remote_tab()
+        self._add_carrier_wafer_id_tab()
         footer = QHBoxLayout()
         defaults = QPushButton("Default")
         defaults.clicked.connect(self._defaults)
@@ -1458,10 +1533,44 @@ class EquipmentConstantsDialog(QDialog):
             ("Confirm Start", self._check("confirm_start", "Enabled")),
             ("Check Cassette Map", self._check("check_cassette_map", "Enabled")),
             ("Auto Unload", self._check("auto_unload", "Enabled")),
-            ("Operator Load Read Wafer ID", self._check("operator_load_read_wafer_id", "Enabled")),
-            ("Production Read Wafer ID", self._check("production_read_wafer_id", "Enabled")),
-            ("Continue on Wafer ID Failure", self._check("continue_on_wafer_id_failure", "Enabled")),
         ))
+
+    def _add_carrier_wafer_id_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        carrier = QGroupBox("Carrier ID")
+        carrier_layout = QVBoxLayout(carrier)
+        carrier_layout.addWidget(self._check("check_material_id", "Check Material ID"))
+        carrier_layout.addWidget(self._check(
+            "operator_emid_edit_on_failure",
+            "OperatorEMIDEditOnFailure (Prompt for material ID on read failure)",
+        ))
+        layout.addWidget(carrier)
+        operator = QGroupBox("Wafer ID for Operator Initiated Load")
+        operator_layout = QVBoxLayout(operator)
+        operator_layout.addWidget(self._check(
+            "operator_load_read_wafer_id",
+            "OperatorLoadReadWID (Read Wafer Id) (non-E87/E90)",
+        ))
+        layout.addWidget(operator)
+        production = QGroupBox("Wafer ID for Production Run")
+        production_layout = QVBoxLayout(production)
+        production_layout.addWidget(self._check("production_read_wafer_id", "WaferIdReadEnable (Read wafer ID)"))
+        production_layout.addWidget(self._check(
+            "continue_on_wafer_id_failure",
+            "ContinueOnWaferIdReadFailure (Continue on Wafer Id read failure) (non-E87/E90)",
+        ))
+        production_layout.addWidget(self._check(
+            "operator_wafer_id_edit_on_failure",
+            "OperatorWaferIdEditOnFailure (Prompt for wafer ID on read failure) (non-E87/E90)",
+        ))
+        production_layout.addWidget(self._check(
+            "continue_on_wafer_id_mismatch",
+            "ContinueOnWaferIdMismatch (Continue on Wafer Id Mismatch) (non-E87/E90)",
+        ))
+        layout.addWidget(production)
+        layout.addStretch(1)
+        self.tabs.addTab(page, "Carrier/Wafer ID")
 
     def _add_remote_tab(self):
         self._form_tab("Remote Mode", (
@@ -1500,6 +1609,102 @@ class EquipmentConstantsDialog(QDialog):
             QMessageBox.warning(self, "Equipment Constants", "Device Name is required.")
             return
         self.result_constants = normalized_equipment_constants(result)
+        self.accept()
+
+
+class WaferHandlerConfigDialog(QDialog):
+    """Diagnostics path: Tools > Config Editor > Wafer Handler > General."""
+
+    def __init__(self, preferences=None, config_path=None, parent=None):
+        super().__init__(parent)
+        self.result_config = None
+        self.setWindowTitle("Config Editor")
+        self.resize(760, 460)
+        stored = load_port_transfer_settings(preferences, config_path)
+        from ..run_control.models import config_tag
+
+        prefs = preferences if isinstance(preferences, dict) else {}
+        wafer_id_system = config_enabled(config_tag(prefs, "WAFER_ID_SYSTEM", "0", config_path))
+        root = QHBoxLayout(self)
+        tree = QTreeWidget()
+        tree.setHeaderHidden(True)
+        tree.setFixedWidth(220)
+        handler = QTreeWidgetItem(["Wafer Handler"])
+        general = QTreeWidgetItem(["General"])
+        handler.addChild(general)
+        tree.addTopLevelItem(handler)
+        tree.expandAll()
+        tree.setCurrentItem(general)
+        root.addWidget(tree)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        path = QLabel("Tools > Config Editor > Wafer Handler > General")
+        path.setStyleSheet("font-weight: 600;")
+        layout.addWidget(path)
+        self.load_port_ui = QCheckBox("Load Port UI Present")
+        self.load_port_ui.setChecked(stored["load_port_ui_present"])
+        layout.addWidget(self.load_port_ui)
+        self.timers = QCheckBox("MANUAL_LOAD_PORT_TRANSFER_TIMERS")
+        self.timers.setChecked(stored["timers_enabled"])
+        layout.addWidget(self.timers)
+        form = QGridLayout()
+        self.load_timer = QSpinBox()
+        self.unload_timer = QSpinBox()
+        self.abort_timer = QSpinBox()
+        for spin, value in (
+            (self.load_timer, stored["load_seconds"]),
+            (self.unload_timer, stored["unload_seconds"]),
+            (self.abort_timer, stored["abort_seconds"]),
+        ):
+            spin.setRange(0, 999)
+            spin.setSuffix(" s")
+            spin.setValue(value)
+        form.addWidget(QLabel("LOAD_TRANSFER_COMPLETION_TIMER"), 0, 0)
+        form.addWidget(self.load_timer, 0, 1)
+        form.addWidget(QLabel("UNLOAD_TRANSFER_COMPLETION_TIMER"), 1, 0)
+        form.addWidget(self.unload_timer, 1, 1)
+        form.addWidget(QLabel("MANUAL_TRANSFER_ABORT_TIMER"), 2, 0)
+        form.addWidget(self.abort_timer, 2, 1)
+        layout.addLayout(form)
+        self.wafer_id_system = QCheckBox("WAFER_ID_SYSTEM")
+        self.wafer_id_system.setChecked(wafer_id_system)
+        layout.addWidget(self.wafer_id_system)
+        note = QLabel(
+            "Completion timers accept 0 through 999 seconds. A value of 0 is allowed only when "
+            "Load Port UI Present enables the Manual Transfer Pushbutton. An abort timer of 0 "
+            "requires a second button push to abort, unless the carrier arrives or departs."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        ok = QPushButton("OK")
+        ok.clicked.connect(self._finish)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        footer.addWidget(ok)
+        footer.addWidget(cancel)
+        layout.addLayout(footer)
+        root.addWidget(page, 1)
+
+    def _values(self) -> dict:
+        return {
+            "LOAD_PORT_UI_PRESENT": "1" if self.load_port_ui.isChecked() else "0",
+            "MANUAL_LOAD_PORT_TRANSFER_TIMERS": "1" if self.timers.isChecked() else "0",
+            "LOAD_TRANSFER_COMPLETION_TIMER": str(self.load_timer.value()),
+            "UNLOAD_TRANSFER_COMPLETION_TIMER": str(self.unload_timer.value()),
+            "MANUAL_TRANSFER_ABORT_TIMER": str(self.abort_timer.value()),
+            "WAFER_ID_SYSTEM": "1" if self.wafer_id_system.isChecked() else "0",
+        }
+
+    def _finish(self):
+        values = self._values()
+        error = transfer_timer_error(values)
+        if error:
+            QMessageBox.warning(self, "Config Editor", error)
+            return
+        self.result_config = values
         self.accept()
 
 
