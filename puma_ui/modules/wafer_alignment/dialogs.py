@@ -12,6 +12,7 @@ from ...qt_compat import (
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,6 +22,7 @@ from ...qt_compat import (
     QPen,
     QPushButton,
     QRadioButton,
+    QSize,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -33,6 +35,14 @@ from ...qt_compat import (
 )
 from ...widgets import ClassicButton
 
+
+EXISTING_ALIGNMENT_SITES_PROMPT = (
+    "You already have valid Alignment Sites. Reselection of Alignment sites requires\n"
+    "that you select your Old Die Origin, or your old High Mag Alignment Site (if available).\n\n"
+    "Accurate reselection of this point is very important for ensuring that\n"
+    "your wafer map and test data to be reused correctly!\n\n"
+    "Do you want to proceed?"
+)
 
 ALIGNMENT_SITE_PATTERNS = (
     "Random geometry corner",
@@ -198,128 +208,28 @@ class AlignmentMenuDialog(QDialog):
             """
         )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
-        layout.addWidget(self._alignment_menu())
-
-        header = QHBoxLayout()
-        title = QLabel("Alignment")
-        title.setObjectName("alignmentTitle")
-        header.addWidget(title)
-        header.addStretch(1)
-        self.status_label = QLabel("Ready")
-        self.status_label.setObjectName("alignmentStatus")
-        header.addWidget(self.status_label)
-        layout.addLayout(header)
-
-        self.workspace_splitter = QSplitter(Qt.Horizontal)
-        self.workspace_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter.setHandleWidth(5)
-
-        controls = QWidget()
-        controls.setObjectName("alignmentControls")
-        controls.setMinimumWidth(340)
-        controls.setMaximumWidth(500)
-        controls.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        controls_layout = QVBoxLayout(controls)
-        controls_layout.setContentsMargins(4, 2, 8, 2)
-        controls_layout.setSpacing(10)
-
-        action_title = QLabel("Alignment Operations")
-        action_title.setObjectName("alignmentSectionTitle")
-        controls_layout.addWidget(action_title)
-
-        actions = QGridLayout()
-        actions.setHorizontalSpacing(8)
-        actions.setVerticalSpacing(8)
-        for column in range(2):
-            actions.setColumnStretch(column, 1)
-
-        self.auto_site_button = ClassicButton("Auto Site\nSelection")
-        self.auto_site_button.clicked.connect(self._open_auto_site_selection)
-        actions.addWidget(self.auto_site_button, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.image_display_button = ClassicButton("Image\nDisplay")
         self.image_display_button.clicked.connect(self._open_image_display)
-        actions.addWidget(self.image_display_button, 0, 1)
-
-        self.select_sites_button = ClassicButton("Select Sites")
-        self.select_sites_button.clicked.connect(self._open_select_sites)
-        actions.addWidget(self.select_sites_button, 1, 0)
-
-        self.align_wafer_button = ClassicButton("Align Wafer")
-        self.align_wafer_button.clicked.connect(self._align_wafer)
-        actions.addWidget(self.align_wafer_button, 1, 1)
-
         self.set_optics_button = ClassicButton("Set Optics\nand Retrain")
         self.set_optics_button.clicked.connect(self._set_optics_and_retrain)
-        actions.addWidget(self.set_optics_button, 2, 0)
-
         self.qualify_button = ClassicButton("Qualify with\nTest Optics")
         self.qualify_button.clicked.connect(self._open_qualify_with_test_optics)
-        actions.addWidget(self.qualify_button, 2, 1)
-
         self.manual_button = ClassicButton("Manual\nAlignment")
         self.manual_button.clicked.connect(self._open_manual_alignment)
-        actions.addWidget(self.manual_button, 3, 0, 1, 2)
         for button in (
-            self.auto_site_button,
             self.image_display_button,
-            self.select_sites_button,
-            self.align_wafer_button,
             self.set_optics_button,
             self.qualify_button,
             self.manual_button,
         ):
-            button.setMinimumHeight(58)
-        controls_layout.addLayout(actions)
-        guidelines = QLabel(
-            "Alignment on this system is done in Darkfield. Use Image Display to acquire an "
-            "inspection image before choosing a site. Random geometry corners are recommended. "
-            "Do not select a bow-tie (DSW) site or an array corner."
-        )
-        guidelines.setWordWrap(True)
-        guidelines.setObjectName("alignmentGuidelines")
-        controls_layout.addWidget(guidelines)
+            button.hide()
 
-        summary_title = QLabel("Current Alignment")
-        summary_title.setObjectName("alignmentSectionTitle")
-        controls_layout.addWidget(summary_title)
-        summary = QFrame()
-        summary.setObjectName("alignmentSummary")
-        summary_layout = QGridLayout(summary)
-        summary_layout.setContentsMargins(18, 14, 18, 14)
-        summary_layout.setHorizontalSpacing(28)
-        summary_layout.setVerticalSpacing(4)
-        self.summary_values = {}
-        for index, (label, key) in enumerate(
-            (
-                ("Alignment Sites", "sites"),
-                ("Imaging Mode", "mode"),
-                ("Selection Method", "method"),
-                ("Wafer Status", "aligned"),
-            )
-        ):
-            caption = QLabel(label)
-            caption.setProperty("summaryLabel", True)
-            value = QLabel("-")
-            value.setProperty("summaryValue", True)
-            row = (index // 2) * 2
-            column = index % 2
-            summary_layout.addWidget(caption, row, column)
-            summary_layout.addWidget(value, row + 1, column)
-            summary_layout.setColumnStretch(column, 1)
-            self.summary_values[key] = value
-        controls_layout.addWidget(summary)
-        controls_layout.addStretch(1)
-
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        end = ClassicButton("End")
-        end.setMinimumWidth(120)
-        end.clicked.connect(self.accept)
-        footer.addWidget(end)
-        controls_layout.addLayout(footer)
+        self.workspace_splitter = QSplitter(Qt.Horizontal)
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setHandleWidth(5)
 
         active_state = self.alignment_result or self.alignment_state
         self.image_display = ImageDisplayWindow(
@@ -328,12 +238,18 @@ class AlignmentMenuDialog(QDialog):
             alignment_mode=str(active_state.get("mode", "DF")),
         )
         self.bind_image_display(self.image_display)
-        self.image_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.workspace_splitter.addWidget(controls)
-        self.workspace_splitter.addWidget(self.image_display)
+        self.image_display.hide()
+        self.action_rail = self._alignment_button_rail()
+        self.die_corner_page = AutoSiteSelectionDialog(self, embedded=True)
+        self.die_corner_page.completion_callback = self._apply_die_corner_result
+        self.die_corner_page.stage_moved = self._sync_die_corner_stage
+        self.image_display.stage_position_changed = self._mirror_image_display_stage
+        self.die_corner_page.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.workspace_splitter.addWidget(self.action_rail)
+        self.workspace_splitter.addWidget(self.die_corner_page)
         self.workspace_splitter.setStretchFactor(0, 0)
         self.workspace_splitter.setStretchFactor(1, 1)
-        self.workspace_splitter.setSizes([410, 1030])
+        self.workspace_splitter.setSizes([148, 1330])
         layout.addWidget(self.workspace_splitter, 1)
         self._refresh_action_states()
 
@@ -389,10 +305,39 @@ class AlignmentMenuDialog(QDialog):
                 continue
             display.apply_machine_optics(snapshot)
 
+    def _camera_windows(self):
+        found = []
+        candidates = [getattr(self, "image_display_window", None)]
+        host = self.window()
+        if host is not None:
+            candidates.append(getattr(host, "image_display_window", None))
+        for window in candidates:
+            if window is None or window in found or window is getattr(self, "image_display", None):
+                continue
+            found.append(window)
+        return found
+
+    def _sync_die_corner_stage(self, x_value: float, y_value: float):
+        self._mirror_image_display_stage(x_value, y_value)
+
     def _mirror_image_display_stage(self, x_value: float, y_value: float):
-        if not hasattr(self, "image_display"):
+        if getattr(self, "_syncing_stage", False):
             return
-        self.image_display.apply_stage(x_value, y_value)
+        self._syncing_stage = True
+        try:
+            if hasattr(self, "image_display"):
+                self.image_display.apply_stage(x_value, y_value)
+            for window in self._camera_windows():
+                try:
+                    window.apply_stage(x_value, y_value)
+                except RuntimeError:
+                    if getattr(self, "image_display_window", None) is window:
+                        self.image_display_window = None
+            page = getattr(self, "die_corner_page", None)
+            if page is not None:
+                page.wafer_view.set_stage(x_value, y_value, notify=False)
+        finally:
+            self._syncing_stage = False
 
     def _has_alignment_sites(self) -> bool:
         return bool(
@@ -427,7 +372,7 @@ class AlignmentMenuDialog(QDialog):
             proceed = QMessageBox.question(
                 self,
                 "Select Alignment Sites",
-                "Valid alignment sites are already defined.\nProceed with Auto Site Selection?",
+                EXISTING_ALIGNMENT_SITES_PROMPT,
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             )
@@ -444,47 +389,103 @@ class AlignmentMenuDialog(QDialog):
             self._set_alignment_status("Auto Site Selection parameters cancelled")
             return
 
-        dialog = AutoSiteSelectionDialog(self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            qualified = bool(dialog.quality_result.get("qualified"))
-            self.alignment_result = dict(self.alignment_state)
-            self.alignment_result.update({
-                "sites_defined": True,
-                "mode": "DF",
-                "method": "Automatic",
-                "qualified": qualified,
-                "status": "Qualified" if qualified else "Nonoptimal",
-                "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
-                "site_images": ["Sim Cross Mark 1 (DF)", "Sim Cross Mark 2 (DF)"],
-                "high_precision": dialog.high_precision_alignment,
-                "quality": dialog.quality_result,
-                "scores": {self.orientation: dialog.overview_scores("DF")},
-            })
-            self._refresh_action_states()
-            self._set_alignment_status(
-                "Auto Site Selection qualified" if qualified else "Auto Site Selection nonoptimal"
-            )
+        self._alignment_parameters = parameters
+        page = self.die_corner_page
+        page.keep_old_wafer_center = parameters.keep_old_wafer_center
+        page.reset_steps()
+        page.wafer_view.setFocus()
+        self._set_alignment_status("Select the die corner on the main page")
+
+    def _apply_die_corner_result(self, dialog):
+        parameters = getattr(self, "_alignment_parameters", None)
+        if parameters is None:
+            pixel_size = "SL610"
+            channel = "3 (Center)"
+            use_primary = False
+            production_test = ""
+            keep_center = True
+        else:
+            pixel_size = parameters.pixel_size.currentText()
+            channel = parameters.channel.currentText()
+            use_primary = bool(parameters.use_primary_production_test)
+            production_test = parameters.production_test.currentText() if use_primary else ""
+            keep_center = bool(parameters.keep_old_wafer_center)
+        qualified = bool(dialog.quality_result.get("qualified"))
+        self.alignment_result = dict(self.alignment_state)
+        self.alignment_result.update({
+            "sites_defined": True,
+            "mode": "DF",
+            "method": "Automatic",
+            "qualified": qualified,
+            "status": "Qualified" if qualified else "Nonoptimal",
+            "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
+            "site_images": ["Sim Cross Mark 1 (DF)", "Sim Cross Mark 2 (DF)"],
+            "high_precision": dialog.high_precision_alignment,
+            "quality": dialog.quality_result,
+            "scores": {self.orientation: dialog.overview_scores("DF")},
+            "pixel_size": pixel_size,
+            "alignment_channel": channel,
+            "optics_to_use": "Primary Production Test" if use_primary else "User defined",
+            "primary_production_test": production_test,
+            "keep_old_wafer_center": keep_center,
+        })
+        self._refresh_action_states()
+        self._set_alignment_status("Alignment menu")
+
+    def _alignment_button_rail(self) -> QFrame:
+        rail = QFrame()
+        rail.setObjectName("alignmentButtonRail")
+        rail.setFixedWidth(148)
+        rail.setStyleSheet(
+            """
+            QFrame#alignmentButtonRail {
+                background: #e7e3d4;
+                border: 1px solid #111111;
+            }
+            QPushButton#alignmentRailButton {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #ffffff, stop:1 #d9d5c8);
+                border-top: 1px solid #ffffff;
+                border-left: 1px solid #ffffff;
+                border-right: 1px solid #6e6a62;
+                border-bottom: 1px solid #6e6a62;
+                color: #111111;
+                font-size: 11px;
+                padding: 4px 6px;
+            }
+            QPushButton#alignmentRailButton:hover {
+                border-color: #2f5fb3;
+            }
+            QPushButton#alignmentRailButton:pressed {
+                background: #d0ccc0;
+            }
+            """
+        )
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(10, 14, 10, 14)
+        layout.setSpacing(18)
+        self.auto_site_button = QPushButton("Auto Site\nSelection")
+        self.auto_site_button.clicked.connect(self._open_auto_site_selection)
+        self.select_sites_button = QPushButton("Select Sites")
+        self.select_sites_button.clicked.connect(self._open_select_sites)
+        self.align_wafer_button = QPushButton("Align Wafer")
+        self.align_wafer_button.clicked.connect(self._align_wafer)
+        for button in (self.auto_site_button, self.select_sites_button, self.align_wafer_button):
+            button.setObjectName("alignmentRailButton")
+            button.setFixedHeight(48)
+            layout.addWidget(button)
+        layout.addStretch(1)
+        return rail
 
     def _open_image_display(self):
-        sizes = self.workspace_splitter.sizes()
-        if len(sizes) == 2 and sizes[1] < 420:
-            total = max(sum(sizes), 900)
-            self.workspace_splitter.setSizes([min(410, total // 3), max(600, total - 410)])
-        self.image_display.viewport.setFocus()
-        self.image_display.viewport.update()
-        self._set_alignment_status("Image Display active on the right screen")
+        self._show_image_display_window()
 
     def _open_select_sites(self):
         if self._has_alignment_sites():
             proceed = QMessageBox.question(
                 self,
                 "Select Alignment Sites",
-                "You already have valid Alignment Sites. Reselection of Alignment sites requires\n"
-                "that you select your Old Die Origin, or your old High Mag Alignment Site (if available).\n\n"
-                "Accurate reselection of this point is very important for ensuring that\n"
-                "your wafer map and test data to be reused correctly!\n\n"
-                "Do you want to proceed?",
+                EXISTING_ALIGNMENT_SITES_PROMPT,
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             )
@@ -516,6 +517,9 @@ class AlignmentMenuDialog(QDialog):
                     "method": "Interactive",
                     "site_coordinates": [list(point) for point in sites.marked_sites],
                     "site_images": list(sites.site_images),
+                    "alignment_site_images": [
+                        dict(record) for record in sites.saved_site_images if record
+                    ],
                     "high_precision": sites.high_precision_alignment,
                     "bf_dual_magnification": sites.bf_dual_magnification,
                 }
@@ -546,6 +550,7 @@ class AlignmentMenuDialog(QDialog):
                 else:
                     self._set_alignment_status(f"Sites aligned ({dialog.selected_mode})")
                 self._refresh_action_states()
+                self.accept()
             else:
                 self._set_alignment_status(f"Select Sites ready ({dialog.selected_mode})")
 
@@ -597,6 +602,7 @@ class AlignmentMenuDialog(QDialog):
             QMessageBox.information(self, "Align Wafer", "Wafer alignment completed successfully.")
             self._set_alignment_status("Wafer aligned")
             self._refresh_action_states()
+            self.accept()
             return
 
         manual = QMessageBox.question(
@@ -624,6 +630,7 @@ class AlignmentMenuDialog(QDialog):
             )
             self._set_alignment_status("Manual registration complete")
             self._refresh_action_states()
+            self.accept()
 
     def _set_optics_and_retrain(self):
         if not self._has_alignment_sites():
@@ -753,8 +760,8 @@ class AlignmentImagingModeDialog(QDialog):
     ):
         super().__init__(parent)
         self.test_optics_defined = test_optics_defined
-        self.setWindowTitle("Alignment Imaging Mode")
-        self.setFixedSize(260, 230)
+        self.setWindowTitle("Alignment Imaging mode")
+        self.setFixedSize(560, 248)
         self.selected_mode = "DF"
         self.bf_dual_magnification = True
         self._build_ui()
@@ -763,44 +770,56 @@ class AlignmentImagingModeDialog(QDialog):
         self.setStyleSheet(
             """
             QDialog {
-                background: #d0ccc2;
+                background: #c8c4ba;
                 color: #111111;
                 font-family: Arial, Helvetica, sans-serif;
-                font-size: 10px;
+                font-size: 11px;
             }
             QPushButton {
-                background: #e7e4da;
+                background: #eceae2;
                 border-top: 1px solid #ffffff;
                 border-left: 1px solid #ffffff;
-                border-right: 1px solid #77736b;
-                border-bottom: 1px solid #77736b;
+                border-right: 1px solid #6d6962;
+                border-bottom: 1px solid #6d6962;
                 min-height: 28px;
-                padding: 3px 12px;
+                min-width: 88px;
+                padding: 2px 16px;
             }
             QLabel {
                 color: #111111;
+                background: transparent;
             }
             """
         )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setContentsMargins(18, 14, 18, 16)
         layout.setSpacing(12)
-        description = QLabel("Select the optics template used to define alignment.")
+        description = QLabel(
+            "Please select which optics mode you would like to define alignment sites for\n"
+            "- Select <DF> if you want to use DF optics only.\n"
+            "- Select <BF> if you want to use BF optics only.\n"
+            "- Select <DF> complete the alignment site setup, return to this step and\n"
+            "select <BF> if you want to use DF as the primary alignment method and\n"
+            "BF as the backup method.\n\n"
+            "Please be aware that inspection throughput may be affected if <BF> is selected."
+        )
         description.setWordWrap(True)
         layout.addWidget(description)
-
-        df = QPushButton("DF")
-        df.clicked.connect(lambda: self._open_parameters("DF"))
-        layout.addWidget(df)
-
-        bf = QPushButton("BF")
-        bf.clicked.connect(lambda: self._open_parameters("BF"))
-        layout.addWidget(bf)
         layout.addStretch(1)
 
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(cancel, alignment=Qt.AlignRight)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        df = QPushButton("DF")
+        df.setFixedSize(96, 32)
+        df.clicked.connect(lambda: self._open_parameters("DF"))
+        bf = QPushButton("BF")
+        bf.setFixedSize(96, 32)
+        bf.clicked.connect(lambda: self._open_parameters("BF"))
+        buttons.addWidget(df)
+        buttons.addSpacing(28)
+        buttons.addWidget(bf)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
 
     def _open_parameters(self, mode: str):
         dialog = (
@@ -961,7 +980,7 @@ class AutoSiteAlignmentParametersDialog(QDialog):
         super().__init__(parent)
         self.test_optics_defined = test_optics_defined
         self.setWindowTitle("Alignment Parameters")
-        self.setFixedSize(500, 540)
+        self.setFixedSize(468, 448)
         self.keep_old_wafer_center = True
         self.use_primary_production_test = False
         self._build_ui()
@@ -971,55 +990,64 @@ class AutoSiteAlignmentParametersDialog(QDialog):
         self.setStyleSheet(
             """
             QDialog {
-                background: #cfcac1;
+                background: #c8c4ba;
                 color: #111111;
                 font-family: Arial, Helvetica, sans-serif;
-                font-size: 10px;
+                font-size: 11px;
             }
             QPushButton {
-                background: #e7e4da;
+                background: #eceae2;
                 border-top: 1px solid #ffffff;
                 border-left: 1px solid #ffffff;
-                border-right: 1px solid #77736b;
-                border-bottom: 1px solid #77736b;
+                border-right: 1px solid #6d6962;
+                border-bottom: 1px solid #6d6962;
                 min-height: 26px;
-                padding: 2px 12px;
+                padding: 2px 14px;
             }
             QComboBox {
                 background: #ffffff;
-                border: 1px solid #77736b;
-                min-height: 24px;
+                border: 1px solid #6d6962;
+                min-height: 22px;
+                padding-left: 4px;
             }
             QComboBox:disabled {
-                color: #8a867e;
-                background: #d8d4ca;
+                color: #6f6b64;
+                background: #d7d3ca;
             }
-            QFrame#parameterGroup {
-                border: 1px solid #8f8b82;
-                background: #cfcac1;
-            }
-            QLabel#groupTitle {
-                background: #cfcac1;
-                padding: 0 4px;
+            QGroupBox {
+                border: 1px solid #7d7972;
+                margin-top: 10px;
+                background: #c8c4ba;
                 font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QRadioButton, QCheckBox {
+                background: transparent;
+                spacing: 6px;
             }
             """
         )
         root = QVBoxLayout(self)
-        root.setContentsMargins(42, 28, 42, 24)
-        root.setSpacing(14)
+        root.setContentsMargins(28, 16, 28, 18)
+        root.setSpacing(8)
 
         top = QHBoxLayout()
-        top.setSpacing(12)
+        top.setSpacing(14)
         top.addWidget(self._optics_group())
         top.addWidget(self._optics_used_group(), 0, Qt.AlignTop)
         root.addLayout(top)
 
         production_row = QHBoxLayout()
+        production_row.setContentsMargins(8, 6, 8, 0)
         production_row.addWidget(QLabel("Primary Production Test:"))
+        production_row.addSpacing(18)
         self.production_test = QComboBox()
         self.production_test.addItems(["1", "2", "3"])
-        self.production_test.setFixedWidth(100)
+        self.production_test.setFixedWidth(92)
         production_row.addWidget(self.production_test)
         production_row.addStretch(1)
         root.addLayout(production_row)
@@ -1041,61 +1069,46 @@ class AutoSiteAlignmentParametersDialog(QDialog):
         footer = QHBoxLayout()
         footer.addStretch(1)
         ok = QPushButton("OK")
-        ok.setFixedWidth(105)
+        ok.setFixedSize(96, 30)
         ok.clicked.connect(self._accept_parameters)
         footer.addWidget(ok)
-        footer.addSpacing(50)
+        footer.addSpacing(64)
         cancel = QPushButton("Cancel")
-        cancel.setFixedWidth(105)
+        cancel.setFixedSize(96, 30)
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
         footer.addStretch(1)
         root.addLayout(footer)
 
-    def _optics_group(self) -> QFrame:
-        group = QFrame()
-        group.setObjectName("parameterGroup")
-        group.setFixedSize(220, 250)
-        title = QLabel("Optics")
-        title.setObjectName("groupTitle")
-        title.setParent(group)
-        title.move(12, -1)
-
+    def _optics_group(self) -> QGroupBox:
+        group = QGroupBox("Optics")
+        group.setFixedSize(230, 228)
         layout = QVBoxLayout(group)
-        layout.setContentsMargins(18, 20, 18, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 12)
+        layout.setSpacing(6)
         layout.addWidget(QLabel("Pixel Size"))
         self.pixel_size = QComboBox()
         self.pixel_size.addItems(["SL610", "SL8685", "SL8686"])
-        self.pixel_size.setFixedWidth(170)
         layout.addWidget(self.pixel_size)
-        layout.addSpacing(8)
-
+        layout.addSpacing(6)
         layout.addWidget(QLabel("Channel Used\nfor Alignment:"))
         self.channel = QComboBox()
         self.channel.addItems(["3 (Center)", "1 (Left)", "2 (Right)"])
-        self.channel.setFixedWidth(170)
         layout.addWidget(self.channel)
         layout.addSpacing(8)
-
         advanced = QPushButton("Advanced Optics...")
-        advanced.setFixedWidth(170)
+        advanced.setFixedHeight(28)
         advanced.clicked.connect(self._open_advanced_optics)
         layout.addWidget(advanced)
         layout.addStretch(1)
         return group
 
-    def _optics_used_group(self) -> QFrame:
-        group = QFrame()
-        group.setObjectName("parameterGroup")
-        group.setFixedSize(165, 150)
-        title = QLabel("Optics to be used")
-        title.setObjectName("groupTitle")
-        title.setParent(group)
-        title.move(12, -1)
-
+    def _optics_used_group(self) -> QGroupBox:
+        group = QGroupBox("Optics to be used")
+        group.setFixedSize(168, 148)
         layout = QVBoxLayout(group)
-        layout.setContentsMargins(18, 18, 10, 12)
+        layout.setContentsMargins(12, 14, 8, 8)
+        layout.setSpacing(4)
         self.user_defined = QRadioButton("User defined")
         self.user_defined.setChecked(True)
         self.production_optics = QRadioButton("Primary\nProduction\nTest's")
@@ -1516,6 +1529,86 @@ class AlignmentSettingsDialog(QDialog):
         self.accept()
 
 
+class AlignmentSiteImageView(QWidget):
+    """Saved alignment-site snapshot: green field, red cross, and the site corner."""
+
+    def paintEvent(self, event):  # noqa: N802 - Qt override
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, False)
+            painter.fillRect(self.rect(), QColor("#2f6b5c"))
+            width = max(self.width(), 1)
+            height = max(self.height(), 1)
+            for index in range(520):
+                x = (index * 37 + 11) % width
+                y = (index * 19 + 7) % height
+                shade = 70 + (index * 17) % 50
+                painter.setPen(QPen(QColor(shade, shade + 18, shade), 1))
+                painter.drawPoint(x, y)
+            cross_x = int(width * 0.47)
+            cross_y = int(height * 0.56)
+            painter.setPen(QPen(QColor("#d51010"), 2))
+            painter.drawLine(cross_x, 2, cross_x, int(height * 0.70))
+            painter.drawLine(2, cross_y, int(width * 0.70), cross_y)
+            pad_left = int(width * 0.64)
+            pad_top = int(height * 0.70)
+            painter.fillRect(pad_left, pad_top, width - pad_left, height - pad_top, QColor("#e4e4e4"))
+            painter.setPen(QPen(QColor("#7eb0c4"), 3))
+            painter.drawLine(pad_left, pad_top, width - 2, pad_top)
+            painter.drawLine(pad_left, pad_top, pad_left, height - 2)
+        finally:
+            painter.end()
+
+
+class AlignmentSiteImageDialog(QDialog):
+    def __init__(self, record: dict, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.record = dict(record)
+        self.setWindowTitle("Alignment Site Image")
+        self.setFixedSize(340, 320)
+        self.setStyleSheet("QDialog { background: #d7d3cb; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        frame = QFrame()
+        frame.setStyleSheet("QFrame { background: #f4f4f4; border: 1px solid #111111; }")
+        frame_layout = QVBoxLayout(frame)
+        frame_layout.setContentsMargins(1, 1, 1, 1)
+        self.view = AlignmentSiteImageView()
+        frame_layout.addWidget(self.view)
+        close = QPushButton("X")
+        close.setParent(self.view)
+        close.setFixedSize(18, 16)
+        close.setStyleSheet(
+            "QPushButton { background: #f7f7f7; color: #d00000; border: 1px solid #888888;"
+            " font-weight: 700; padding: 0; min-height: 14px; max-height: 16px; }"
+        )
+        close.clicked.connect(self.accept)
+        self._close_button = close
+        layout.addWidget(frame)
+        caption = QLabel(
+            f"{self.record.get('name', 'Alignment Site')}    "
+            f"X {float(self.record.get('x', 0.0)):.3f}    "
+            f"Y {float(self.record.get('y', 0.0)):.3f}"
+        )
+        layout.addWidget(caption)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._place_close_button()
+
+    def showEvent(self, event):  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._place_close_button()
+
+    def _place_close_button(self):
+        button = getattr(self, "_close_button", None)
+        view = getattr(self, "view", None)
+        if button is None or view is None:
+            return
+        button.move(max(0, view.width() - button.width() - 4), 4)
+        button.raise_()
+
+
 class SelectAlignmentSitesDialog(QDialog):
     def __init__(
         self,
@@ -1559,6 +1652,9 @@ class SelectAlignmentSitesDialog(QDialog):
         self.current_simulated_image = self.simulated_images[0]
         self.generated_image_count = 0
         self.site_patterns = ["", ""]
+        self.saved_site_images = [None, None]
+        for index, point in enumerate(self.marked_sites[:2]):
+            self.saved_site_images[index] = self._site_image_record(index, point[0], point[1])
         self.inspection_image_acquired = False
         self.use_pattern_matching = True
         self.high_precision_alignment = False
@@ -1846,7 +1942,7 @@ class SelectAlignmentSitesDialog(QDialog):
         self.wafer_view.update()
         self._refresh_state()
 
-    def _select_site_table_row(self, row: int, _column: int = 0):
+    def _select_site_table_row(self, row: int, column: int = 0):
         if row < 0 or row >= len(self.marked_sites):
             return
         self.current_site_index = row
@@ -1855,6 +1951,23 @@ class SelectAlignmentSitesDialog(QDialog):
             self.image_display.current_image.setCurrentText(image_name)
         x_value, y_value = self.marked_sites[row]
         self._set_stage_position(x_value, y_value)
+        if column == 3:
+            self._show_saved_site_image(row)
+
+    def _site_image_record(self, row: int, x_value: float, y_value: float) -> dict:
+        return {
+            "name": f"Alignment Site {row + 1} ({self.mode})",
+            "x": float(x_value),
+            "y": float(y_value),
+            "mode": self.mode,
+        }
+
+    def _show_saved_site_image(self, row: int):
+        record = self.saved_site_images[row] if row < len(self.saved_site_images) else None
+        if not record:
+            return
+        dialog = AlignmentSiteImageDialog(record, self)
+        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
     def _set_focus_from_spin(self, value: float):
         self.focus_offset = value
@@ -1945,6 +2058,8 @@ class SelectAlignmentSitesDialog(QDialog):
         else:
             self.marked_sites.append((x_value, y_value))
         self.site_images[row] = image_name
+        if row < len(self.saved_site_images):
+            self.saved_site_images[row] = self._site_image_record(row, x_value, y_value)
         if row < len(self.site_patterns):
             self.site_patterns[row] = pattern
         self.aligned = False
@@ -2538,11 +2653,18 @@ class AutoSiteSelectionDialog(QDialog):
         ("high", "-71453.006", "66000.702"),
     ]
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, embedded: bool = False):
         super().__init__(parent)
+        self.embedded = bool(embedded)
+        self.completion_callback = None
+        self.keep_old_wafer_center = True
         self.setWindowTitle("Select Die Corner View")
-        self.resize(1360, 760)
-        self.setMinimumSize(1240, 680)
+        if self.embedded:
+            self.setWindowFlags(Qt.Widget)
+            self.setMinimumSize(720, 520)
+        else:
+            self.resize(1360, 760)
+            self.setMinimumSize(1240, 680)
         self.corner_count = 0
         self.use_pattern_matching = True
         self.high_precision_alignment = False
@@ -2605,6 +2727,8 @@ class AutoSiteSelectionDialog(QDialog):
         body = QHBoxLayout()
         body.setSpacing(8)
         self.wafer_view = DieCornerSelectionView(self)
+        if self.embedded:
+            self.wafer_view.setMinimumSize(480, 360)
         body.addWidget(self.wafer_view, 1)
         body.addWidget(self._right_panel(), 0)
         root.addLayout(body, 1)
@@ -2615,18 +2739,22 @@ class AutoSiteSelectionDialog(QDialog):
     def _right_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("rightPanel")
-        panel.setFixedWidth(600)
+        panel.setFixedWidth(320 if self.embedded else 600)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
         layout.addWidget(self._target_location_panel())
-        layout.addWidget(self._alignment_order_panel())
+        self.order_panel = self._alignment_order_panel()
+        if self.embedded:
+            self.order_panel.hide()
+        else:
+            layout.addWidget(self.order_panel)
         layout.addSpacing(12)
         quality_tables = QHBoxLayout()
         quality_tables.setSpacing(10)
         target_column = QVBoxLayout()
         target_column.setSpacing(3)
-        target_title = QLabel("Target Quality Scores")
+        target_title = QLabel("Target Quality Scores:")
         target_title.setToolTip("Each applicable measured score must be greater than or equal to its target.")
         target_column.addWidget(target_title)
         self.quality_table = self._quality_table()
@@ -2637,7 +2765,10 @@ class AutoSiteSelectionDialog(QDialog):
         candidate_column.addWidget(QLabel("Selected Candidate Scores"))
         self.candidate_quality_table = self._quality_table(editable=False)
         candidate_column.addWidget(self.candidate_quality_table)
-        quality_tables.addLayout(candidate_column)
+        if not self.embedded:
+            quality_tables.addLayout(candidate_column)
+        else:
+            self.candidate_quality_table.hide()
         layout.addLayout(quality_tables)
         self.quality_status = QLabel("Waiting for die-corner selection")
         self.quality_status.setWordWrap(True)
@@ -2755,11 +2886,11 @@ class AutoSiteSelectionDialog(QDialog):
         grid.setHorizontalSpacing(2)
         grid.setVerticalSpacing(1)
         items = [
-            ("#f05050", "Current Position"),
-            ("#00b050", "Single Mag Site"),
-            ("#ff944d", "Old First Site"),
-            ("#00cc66", "Reselected First Site"),
-            ("#808080", "Street Point"),
+            ("#e10600", "Current Position"),
+            ("#21b14a", "Single Mag Site"),
+            ("#f3e27a", "Old First Site"),
+            ("#168a32", "Reselected First Site"),
+            ("#d8c48a", "Street Point"),
         ]
         for index, (color, text) in enumerate(items):
             marker = QLabel("")
@@ -2790,8 +2921,10 @@ class AutoSiteSelectionDialog(QDialog):
         self.prev_button = QPushButton("<< Prev")
         self.prev_button.setEnabled(False)
         self.prev_button.clicked.connect(self._previous_step)
-        self.mark_button = QPushButton("Mark Die Corner >>")
+        self.mark_button = QPushButton("Mark Die Corner")
         self.mark_button.clicked.connect(self._mark_die_corner)
+        mark_width = self.mark_button.fontMetrics().horizontalAdvance("Mark Die Corner") + 28
+        self.mark_button.setMinimumWidth(max(148, mark_width))
         advanced = QPushButton("Advanced...")
         advanced.setToolTip("Advanced Inspection Optics Settings")
         advanced.clicked.connect(self._open_advanced_inspection_optics)
@@ -2799,11 +2932,11 @@ class AutoSiteSelectionDialog(QDialog):
         self.next_button.clicked.connect(self._next_step)
         self.finish_button = QPushButton("Finish")
         self.finish_button.setEnabled(False)
-        self.finish_button.clicked.connect(self.accept)
+        self.finish_button.clicked.connect(self._finish_selection)
         cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
+        cancel.clicked.connect(self._cancel_selection)
 
-        for button in [self.prev_button, self.mark_button, advanced, self.next_button, self.finish_button, cancel]:
+        for button in [self.prev_button, advanced, self.next_button, self.finish_button, cancel]:
             button.setFixedWidth(96)
         footer.addWidget(self.prev_button)
         footer.addWidget(self.mark_button)
@@ -2814,18 +2947,54 @@ class AutoSiteSelectionDialog(QDialog):
         footer.addWidget(cancel)
         return footer
 
+    def reset_steps(self):
+        self.corner_count = 0
+        self.quality_result = {}
+        self.quality_candidates = []
+        self.wafer_view.marked_points = []
+        self.wafer_view.marked_corners = 0
+        self.wafer_view.crosshair_offset = (0.0, 0.0)
+        self.wafer_view.update()
+        self._clear_target_quality_scores()
+        self._update_target_location()
+        self.event_log.setItem(0, 0, QTableWidgetItem(""))
+        self.event_log.setItem(1, 0, QTableWidgetItem(""))
+        self._refresh_step_state()
+
+    def _finish_selection(self):
+        if self.embedded and callable(self.completion_callback):
+            self.completion_callback(self)
+            return
+        self.accept()
+
+    def _cancel_selection(self):
+        if self.embedded:
+            parent = self.parent()
+            while parent is not None and not isinstance(parent, AlignmentMenuDialog):
+                parent = parent.parent()
+            if parent is not None:
+                parent.reject()
+                return
+        self.reject()
+
     def _mark_die_corner(self):
-        self.corner_count = min(3, self.corner_count + 1)
-        self.wafer_view.marked_corners = self.corner_count
-        self.wafer_view.show_move_stage = self.corner_count >= 1
+        if self.corner_count >= 3:
+            return
+        self.corner_count += 1
+        self.wafer_view.record_mark()
+        self.wafer_view.show_move_stage = True
         self._update_target_location()
         self.wafer_view.update()
         if self.corner_count == 1:
-            self.event_log.setItem(0, 0, QTableWidgetItem("First die corner marked."))
+            self.event_log.setItem(0, 0, QTableWidgetItem("The die corner is marked."))
         elif self.corner_count == 2:
-            self.event_log.setItem(0, 0, QTableWidgetItem("Street marked. Select Second Die Corner view displayed."))
+            self.event_log.setItem(
+                0, 0, QTableWidgetItem("The street is marked and Select Second Die Corner view is displayed.")
+            )
         else:
-            self.event_log.setItem(1, 0, QTableWidgetItem("Second die corner marked. Auto Site Selection begins."))
+            self.event_log.setItem(
+                1, 0, QTableWidgetItem("The second die corner is marked and Auto Site Selection begins.")
+            )
             self._populate_target_quality_scores()
         self._refresh_step_state()
 
@@ -2833,8 +3002,8 @@ class AutoSiteSelectionDialog(QDialog):
         if self.corner_count <= 0:
             return
         self.corner_count -= 1
-        self.wafer_view.marked_corners = self.corner_count
-        self.wafer_view.show_move_stage = self.corner_count >= 1
+        self.wafer_view.undo_mark()
+        self.wafer_view.show_move_stage = True
         self._clear_target_quality_scores()
         self._update_target_location()
         self.event_log.setItem(0, 0, QTableWidgetItem("Previous die corner step restored."))
@@ -2876,23 +3045,34 @@ class AutoSiteSelectionDialog(QDialog):
         self.next_button.setEnabled(True)
         self.finish_button.setEnabled(False)
         self.mark_button.setEnabled(self.corner_count < 3)
+        snap = "Alternatively, use CTRL+click to snap to the nearest point/corner."
         if self.corner_count == 0:
+            self.setWindowTitle("Select Die Corner View")
             self.instruction_label.setText(
-                "Select first die corner: Use Stage Movement Control to select the lower left corner of a die. "
-                "Click Mark Die Corner. For derivative recipe, you can press Ctrl + Left Mouse click to snap to the nearest point/corner."
+                "Select first die corner. 1) Use the Move Stage control to select the lower left corner of a die. "
+                f"{snap} 2) Click Mark Die Corner."
             )
         elif self.corner_count == 1:
+            self.setWindowTitle("Select Die Corner View")
             self.instruction_label.setText(
-                "Select the lower-left corner of the die diagonally adjacent and to the right of the first die. "
-                "Click Mark Die Corner to mark the street."
+                "The die corner is marked. Use the Move Stage control to select the lower left corner of the die "
+                "that is diagonally adjacent and to the right of the first die (down one row and one die to the right). "
+                f"{snap} Then click Mark Die Corner."
             )
         elif self.corner_count == 2:
+            self.setWindowTitle("Select Second Die Corner")
             self.instruction_label.setText(
-                "Select Second Die Corner view: Use the same method to locate the second die corner, then click Mark Die Corner."
+                "Select second die corner. 1) Use Stage Movement Control to select the lower left corner of the die "
+                "diagonally adjacent to the upper-right corner of the first die. 2) Click Mark Die Corner.\n"
+                "(For derivative recipe: you can press Ctrl + Left Mouse click to snap to the nearest point/corner)"
             )
         else:
+            self.setWindowTitle("Auto Site Selection")
             self.instruction_label.setText(
-                "Auto Site Selection begins. When you are satisfied with the target site quality, click Finish."
+                "The second die corner is marked and Auto Site Selection begins. "
+                "This depends on the Target Quality Scores thresholds and the number of Desired Candidates. "
+                "When you are satisfied with the target site quality, click Finish. "
+                "The Alignment menu is displayed."
             )
             self.finish_button.setEnabled(True)
 
@@ -3096,12 +3276,20 @@ class AutoSiteSelectionDialog(QDialog):
 
 
 class DieCornerSelectionView(QWidget):
+    WAFER_RADIUS_UM = 150000.0
+
     def __init__(self, dialog: Optional[AutoSiteSelectionDialog] = None):
         super().__init__(dialog)
         self.dialog = dialog
         self.setMinimumSize(650, 560)
         self.marked_corners = 0
-        self.show_move_stage = False
+        self.marked_points = []
+        self.stage_x = 0.0
+        self.stage_y = 0.0
+        self.crosshair_offset = (0.0, 0.0)
+        self.show_move_stage = True
+        self.move_pad = _DieCornerMovePad(self)
+        self.move_pad.show()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if event.button() == Qt.LeftButton and event.modifiers() & Qt.ControlModifier:
@@ -3117,46 +3305,128 @@ class DieCornerSelectionView(QWidget):
             painter.setRenderHint(QPainter.Antialiasing)
             painter.fillRect(self.rect(), QColor("#858583"))
 
-            rect = self.rect().adjusted(55, 18, -55, -54)
-            side = min(rect.width(), rect.height())
-            center_x = rect.center().x()
-            center_y = rect.center().y() + 8
+            center_x, center_y, side = self._wafer_geometry()
             wafer_rect = (
-                center_x - side // 2,
-                center_y - side // 2,
+                center_x - side / 2.0,
+                center_y - side / 2.0,
                 side,
                 side,
             )
             painter.setBrush(QColor("#ffffff"))
             painter.setPen(QPen(QColor("#666666"), 1))
-            painter.drawEllipse(*wafer_rect)
+            painter.drawEllipse(
+                int(wafer_rect[0]),
+                int(wafer_rect[1]),
+                int(wafer_rect[2]),
+                int(wafer_rect[3]),
+            )
 
-            die_rect = self._die_rect(center_x, center_y, side)
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#6266ff"), 1))
-            painter.drawRect(*die_rect)
+            painter.setBrush(QColor("#858583"))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(int(center_x) - 7, int(wafer_rect[1] + side) - 8, 14, 10)
+            self._draw_wafer_center_mark(painter, center_x, center_y)
 
-            painter.setPen(QPen(QColor("#ff3a3a"), 1))
-            painter.drawLine(center_x - 9, center_y, center_x + 9, center_y)
-            painter.drawLine(center_x, center_y - 9, center_x, center_y + 9)
-            painter.setPen(QPen(QColor("#20d04a"), 1))
-            painter.drawLine(center_x - 4, center_y + 8, center_x + 10, center_y + 8)
-            painter.drawLine(center_x + 3, center_y + 1, center_x + 3, center_y + 15)
+            cursor_x, cursor_y = self.cursor_point(center_x, center_y, side)
+            self._draw_corner_marker(painter, int(cursor_x), int(cursor_y), "#f05050")
 
-            if self.marked_corners >= 1:
-                x, y, _, h = die_rect
-                self._draw_corner_marker(painter, x, y + h, "#f05050")
-            if self.marked_corners >= 2:
-                x, y, w, h = die_rect
-                self._draw_street_marker(painter, x + int(w * 0.72), y + h, "#ff944d")
-            if self.marked_corners >= 3:
-                x, y, w, _ = die_rect
-                self._draw_corner_marker(painter, x + w, y, "#00b050")
+            for index, point in enumerate(self.marked_points[:3]):
+                mark_x, mark_y = self._stage_to_view(point[0], point[1], center_x, center_y, side)
+                if index == 1:
+                    self._draw_street_marker(painter, int(mark_x), int(mark_y), "#d8c48a")
+                else:
+                    color = "#f05050" if index == 0 else "#00b050"
+                    self._draw_corner_marker(painter, int(mark_x), int(mark_y), color)
 
-            if self.show_move_stage:
-                self._draw_move_stage(painter, 10, self.height() - 150)
+            die_rect = self.die_frame_for(center_x, center_y, side)
+            if die_rect is not None:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#6266ff"), 1))
+                painter.drawRect(*die_rect)
+
         finally:
             painter.end()
+
+    def set_stage(self, x_value: float, y_value: float, notify: bool = True):
+        x_number = float(x_value)
+        y_number = float(y_value)
+        if abs(x_number - self.stage_x) < 0.0001 and abs(y_number - self.stage_y) < 0.0001:
+            return
+        self.stage_x = x_number
+        self.stage_y = y_number
+        self.update()
+        callback = getattr(self.dialog, "stage_moved", None) if self.dialog is not None else None
+        if notify and callable(callback):
+            callback(x_number, y_number)
+
+    def record_mark(self):
+        self.marked_points.append((self.stage_x, self.stage_y))
+        self.marked_corners = len(self.marked_points)
+        self.update()
+
+    def undo_mark(self):
+        if self.marked_points:
+            self.marked_points.pop()
+        self.marked_corners = len(self.marked_points)
+        self.update()
+
+    def die_frame_for(self, center_x: float, center_y: float, side: float):
+        if len(self.marked_points) < 3:
+            return None
+        x1, y1 = self._stage_to_view(self.marked_points[0][0], self.marked_points[0][1], center_x, center_y, side)
+        x2, y2 = self._stage_to_view(self.marked_points[2][0], self.marked_points[2][1], center_x, center_y, side)
+        left, right = sorted((x1, x2))
+        top, bottom = sorted((y1, y2))
+        if right - left < 2 or bottom - top < 2:
+            return None
+        return int(left), int(top), int(right - left), int(bottom - top)
+
+    def cursor_point(self, center_x: float, center_y: float, side: float):
+        return self._stage_to_view(self.stage_x, self.stage_y, center_x, center_y, side)
+
+    def _wafer_geometry(self):
+        pad = getattr(self, "move_pad", None)
+        pad_span = (pad.width() + 18) if pad is not None else 18
+        bounds = self.rect().adjusted(pad_span, 10, -12, -10)
+        if bounds.width() < 80 or bounds.height() < 80:
+            bounds = self.rect().adjusted(8, 8, -8, -8)
+        side = float(min(bounds.width(), bounds.height()))
+        center_x = bounds.x() + bounds.width() / 2.0
+        center_y = bounds.y() + bounds.height() / 2.0
+        return center_x, center_y, side
+
+    def _stage_to_view(self, stage_x: float, stage_y: float, center_x: float, center_y: float, side: float):
+        """Place a stage point on the wafer circle using Camera Image coordinates.
+
+        Camera Image looks at photo center + stage / UM_PER_PIXEL. The circle is that
+        same wafer, so the cross and the camera share one coordinate system.
+        """
+        from ..image_display.wafer_field import UM_PER_PIXEL, wafer_field_pixmap
+
+        field = wafer_field_pixmap()
+        if field is not None and not field.isNull():
+            field_w = max(float(field.width()), 1.0)
+            field_h = max(float(field.height()), 1.0)
+        else:
+            field_w = field_h = 2400.0
+        radius = side / 2.0
+        return (
+            center_x + (float(stage_x) / UM_PER_PIXEL) / (field_w / 2.0) * radius,
+            center_y + (float(stage_y) / UM_PER_PIXEL) / (field_h / 2.0) * radius,
+        )
+
+    @staticmethod
+    def _draw_wafer_center_mark(painter: QPainter, center_x: float, center_y: float):
+        painter.setPen(QPen(QColor("#e10600"), 2))
+        painter.drawLine(int(center_x) - 11, int(center_y), int(center_x) + 11, int(center_y))
+        painter.setPen(QPen(QColor("#21b14a"), 2))
+        painter.drawLine(int(center_x), int(center_y) - 11, int(center_x), int(center_y) + 11)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        pad = getattr(self, "move_pad", None)
+        if pad is not None:
+            pad.move(8, max(8, self.height() - pad.height() - 8))
+            pad.raise_()
 
     @staticmethod
     def _die_rect(center_x: int, center_y: int, wafer_side: int):
@@ -3177,30 +3447,70 @@ class DieCornerSelectionView(QWidget):
         painter.drawLine(x, y - 10, x, y + 10)
         painter.drawLine(x - 10, y + 10, x + 10, y + 10)
 
-    def _draw_move_stage(self, painter: QPainter, x: int, y: int):
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.setBrush(QColor("#3156e8"))
-        painter.drawRect(x, y, 58, 92)
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawText(x + 7, y + 12, "Move Stage")
-        positions = [
-            (0, 0, "\\"),
-            (1, 0, "^"),
-            (2, 0, "/"),
-            (0, 1, "<"),
-            (2, 1, ">"),
-            (0, 2, "/"),
-            (1, 2, "v"),
-            (2, 2, "\\"),
+class _DieCornerMovePad(QFrame):
+    """Blue Move Stage pad. Only the eight arrows match Camera Image."""
+
+    def __init__(self, view: DieCornerSelectionView):
+        super().__init__(view)
+        self.view = view
+        self.setFixedSize(136, 196)
+        self.setStyleSheet(
+            "QFrame { background: #3156e8; border: 1px solid #1d3e9a; }"
+            "QComboBox { background: #ffffff; color: #111111; min-height: 22px; max-height: 22px; }"
+            "QPushButton#moveStageGo {"
+            " background: #f4f7ff; color: #111111; border: 1px solid #1d3e9a;"
+            " min-height: 22px; max-height: 22px; padding: 0;"
+            "}"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 8)
+        layout.setSpacing(6)
+        title = QLabel("Move Stage")
+        title.setStyleSheet("color: white; background: transparent; border: none; font-size: 9px;")
+        layout.addWidget(title)
+
+        from ..image_display.wafer_field import motion_arrow_icon
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(4)
+        side = 26
+        moves = [
+            (0, 0, -1, -1),
+            (0, 1, 0, -1),
+            (0, 2, 1, -1),
+            (1, 0, -1, 0),
+            (1, 2, 1, 0),
+            (2, 0, -1, 1),
+            (2, 1, 0, 1),
+            (2, 2, 1, 1),
         ]
-        for column, row, text in positions:
-            bx = x + 6 + column * 16
-            by = y + 20 + row * 15
-            painter.setBrush(QColor("#f6f6f6"))
-            painter.setPen(QPen(QColor("#1641d8"), 1))
-            painter.drawRect(bx, by, 13, 13)
-            painter.drawText(bx + 3, by + 10, text)
-        painter.setPen(QPen(QColor("#111111"), 1))
-        painter.setBrush(QColor("#ffffff"))
-        painter.drawRect(x + 7, y + 70, 44, 16)
-        painter.drawText(x + 11, y + 82, "10 um")
+        arrow_style = (
+            "QPushButton { background: #d9d6cc; border: 1px solid #8d897f; padding: 0;"
+            " min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px; }"
+            "QPushButton:pressed { background: #c5d7ee; }"
+        )
+        self.arrow_buttons = {}
+        for row, column, dx, dy in moves:
+            button = QPushButton("")
+            button.setFixedSize(side, side)
+            button.setIcon(motion_arrow_icon(dx, dy))
+            button.setIconSize(QSize(side - 6, side - 6))
+            button.setStyleSheet(arrow_style)
+            button.clicked.connect(lambda checked=False, dx=dx, dy=dy: self._nudge(dx, dy))
+            self.arrow_buttons[(dx, dy)] = button
+            grid.addWidget(button, row, column)
+        layout.addLayout(grid)
+        self.step = QComboBox()
+        self.step.addItems(["10 μm", "50 μm", "100 μm"])
+        self.step.setFixedHeight(22)
+        layout.addWidget(self.step)
+        self.go = QPushButton(">>")
+        self.go.setObjectName("moveStageGo")
+        self.go.setFixedHeight(22)
+        self.go.clicked.connect(lambda: self._nudge(1, 0))
+        layout.addWidget(self.go)
+
+    def _nudge(self, dx: int, dy: int):
+        step = float(self.step.currentText().split()[0])
+        self.view.set_stage(self.view.stage_x + dx * step, self.view.stage_y + dy * step)

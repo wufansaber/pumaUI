@@ -287,9 +287,10 @@ class ManualEntryGateTests(unittest.TestCase):
         page = self.window.workspace_pages.get("alignment")
         self.assertIsNotNone(page)
         self.assertFalse(self.window.wafer_runtime_state.get("wafer_aligned"))
-        guide = page.findChild(QLabel, "alignmentGuidelines")
-        self.assertIn("bow-tie", guide.text())
-        close_workspace_page(self.window, "End")
+        self.assertEqual(page.workspace_splitter.count(), 2)
+        self.assertTrue(page.auto_site_button.isVisible())
+        self.assertTrue(page.die_corner_page.embedded)
+        close_workspace_page(self.window, "Cancel")
 
         self.window.current_recipe.setdefault("wafer_properties", {})["type"] = "Blank"
         with patch("puma_ui.main_window.QMessageBox.information") as information:

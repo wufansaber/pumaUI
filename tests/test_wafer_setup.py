@@ -15,6 +15,7 @@ from puma_ui.qt_compat import (
     QDialog,
     QDoubleSpinBox,
     QEvent,
+    QLabel,
     QMenuBar,
     QMessageBox,
     QPushButton,
@@ -86,8 +87,10 @@ from puma_ui.modules.recipe_lifecycle import (
 from puma_ui.modules.select_inspection import OpenInspectionRecipeDialog
 from puma_ui.modules.wafer_alignment.dialogs import (
     DEFAULT_ALIGNMENT_QUALITY_TARGETS,
+    AlignmentImagingModeDialog,
     AlignmentMenuDialog,
     AlignmentParametersDialog,
+    AlignmentSiteImageDialog,
     AutoSiteAlignmentParametersDialog,
     AutoSiteSelectionDialog,
     QualifyWithTestOpticsDialog,
@@ -1885,17 +1888,7 @@ class WaferSetupTests(unittest.TestCase):
         dialog = AlignmentMenuDialog(alignment_state={"mode": "DF"})
         dialog.image_display.apply_stage(-250.0, 80.0)
         dialog.image_display.optics_controls["Polarization"].setCurrentText("S-POL")
-        image_action = None
-        for menu_bar in dialog.findChildren(QMenuBar):
-            for top in menu_bar.actions():
-                menu = top.menu()
-                if menu is None or top.text() != "View":
-                    continue
-                for action in menu.actions():
-                    if action.text() == "Image Display" and action.isEnabled():
-                        image_action = action
-        self.assertIsNotNone(image_action)
-        image_action.trigger()
+        dialog._show_image_display_window()
         window = dialog.image_display_window
         self.assertIsNotNone(window)
         self.assertTrue(window.isVisible())
@@ -1919,16 +1912,108 @@ class WaferSetupTests(unittest.TestCase):
     def test_alignment_workspace_embeds_image_display_as_right_screen(self):
         dialog = AlignmentMenuDialog(alignment_state={"mode": "DF"})
 
-        self.assertTrue(dialog.image_display.embedded)
-        self.assertIs(dialog.image_display.parent(), dialog.workspace_splitter)
-        self.assertEqual(dialog.image_display.alignment_mode, "DF")
-        self.assertFalse(dialog.image_display.bf_magnification_panel.isVisibleTo(dialog.image_display))
+        self.assertEqual(dialog.workspace_splitter.widget(0), dialog.action_rail)
+        self.assertIs(dialog.die_corner_page, dialog.workspace_splitter.widget(1))
+        self.assertEqual(dialog.workspace_splitter.count(), 2)
+        self.assertTrue(dialog.image_display_button.isHidden())
+        self.assertTrue(dialog.set_optics_button.isHidden())
+        self.assertTrue(dialog.die_corner_page.embedded)
+        self.assertEqual(dialog.auto_site_button.text(), "Auto Site\nSelection")
+        self.assertEqual(dialog.select_sites_button.text(), "Select Sites")
+        self.assertEqual(dialog.align_wafer_button.text(), "Align Wafer")
+        self.assertIn("Mark Die Corner", dialog.die_corner_page.mark_button.text())
+        self.assertIn("lower left corner", dialog.die_corner_page.instruction_label.text())
 
         with patch("puma_ui.modules.wafer_alignment.dialogs.ImageDisplayWindow.exec") as execute:
             dialog._open_image_display()
 
         execute.assert_not_called()
-        self.assertIn("right screen", dialog.status_label.text())
+        self.assertTrue(dialog.image_display_window.isVisible())
+
+    def test_die_corner_move_stage_matches_camera_and_frames_selected_die(self):
+        dialog = AlignmentMenuDialog(alignment_state={"mode": "DF"})
+        view = dialog.die_corner_page.wafer_view
+        pad = view.move_pad
+        self.assertEqual(len(pad.arrow_buttons), 8)
+        self.assertEqual(pad.step.currentText(), "10 μm")
+        self.assertIsNone(view.die_frame_for(200, 200, 400))
+        view.resize(860, 640)
+        view.show()
+        QApplication.processEvents()
+        self.assertFalse(view.grab().isNull())
+        controls = list(pad.arrow_buttons.values()) + [pad.step, pad.go]
+        control_rects = [widget.geometry() for widget in controls]
+        for index, left in enumerate(control_rects):
+            self.assertGreater(left.width(), 0)
+            self.assertGreater(left.height(), 0)
+            for right in control_rects[index + 1:]:
+                self.assertFalse(left.intersects(right))
+        center_x, center_y, side = view._wafer_geometry()
+        pad_rect = pad.geometry()
+        radius = side / 2.0
+        for corner_x, corner_y in (
+            (pad_rect.left(), pad_rect.top()),
+            (pad_rect.right(), pad_rect.top()),
+            (pad_rect.left(), pad_rect.bottom()),
+            (pad_rect.right(), pad_rect.bottom()),
+        ):
+            self.assertGreaterEqual(
+                (corner_x - center_x) ** 2 + (corner_y - center_y) ** 2,
+                radius ** 2,
+            )
+
+        before = view.cursor_point(center_x, center_y, side)
+        pad.arrow_buttons[(1, 0)].click()
+        after = view.cursor_point(center_x, center_y, side)
+        self.assertEqual(view.stage_x, 10.0)
+        self.assertEqual(view.stage_y, 0.0)
+        self.assertGreater(after[0], before[0])
+        self.assertEqual(dialog.image_display.x_edit.text(), "10.000")
+        self.assertEqual(dialog.image_display.viewport.stage_x, 10.0)
+
+        camera = dialog._show_image_display_window()
+        QApplication.processEvents()
+        self.assertAlmostEqual(camera.viewport.stage_x, view.stage_x)
+        self.assertAlmostEqual(camera.viewport.stage_y, view.stage_y)
+        camera_rect = camera.viewport.image_rect()
+        camera_origin = camera.viewport._wafer_center_point(camera_rect)
+
+        dialog.image_display._move_stage(0, -1)
+        self.assertEqual(view.stage_x, 10.0)
+        self.assertEqual(view.stage_y, -500.0)
+        self.assertAlmostEqual(camera.viewport.stage_x, 10.0)
+        self.assertAlmostEqual(camera.viewport.stage_y, -500.0)
+        camera_moved = camera.viewport._wafer_center_point(camera_rect)
+        self.assertGreater(camera_moved[1], camera_origin[1])
+        moved = view.cursor_point(*view._wafer_geometry())
+        self.assertLess(moved[1], after[1])
+
+        page = dialog.die_corner_page
+        view.set_stage(0.0, 0.0, notify=False)
+        page._mark_die_corner()
+        view.set_stage(30000.0, 20000.0, notify=False)
+        page._mark_die_corner()
+        view.set_stage(30000.0, -10000.0, notify=False)
+        page._mark_die_corner()
+        frame = view.die_frame_for(200, 200, 400)
+        self.assertIsNotNone(frame)
+        self.assertGreater(frame[2], 2)
+        self.assertGreater(frame[3], 2)
+        self.assertEqual(view.marked_points[0], (0.0, 0.0))
+        self.assertEqual(view.marked_points[2], (30000.0, -10000.0))
+
+        window = ImageDisplayWindow()
+        window.resize(980, 760)
+        window.show()
+        QApplication.processEvents()
+        rect = window.viewport.image_rect()
+        origin = window.viewport._wafer_center_point(rect)
+        window.apply_stage(500.0, 0.0)
+        moved_right = window.viewport._wafer_center_point(rect)
+        self.assertLess(moved_right[0], origin[0])
+        window.apply_stage(0.0, -500.0)
+        moved_up = window.viewport._wafer_center_point(rect)
+        self.assertGreater(moved_up[1], origin[1])
 
     def test_embedded_image_display_fits_optics_controls_at_reduced_height(self):
         dialog = ImageDisplayWindow(embedded=True, alignment_mode="DF")
@@ -1964,6 +2049,34 @@ class WaferSetupTests(unittest.TestCase):
         dialog.set_alignment_mode("DF")
         self.assertEqual(dialog.current_image.currentText(), "Sim Cross Mark 1 (DF)")
         self.assertTrue(dialog.bf_magnification_panel.isHidden())
+
+    def test_alignment_imaging_mode_offers_df_and_bf_templates(self):
+        dialog = AlignmentImagingModeDialog()
+        self.assertEqual(dialog.windowTitle(), "Alignment Imaging mode")
+        text = dialog.findChild(QLabel).text()
+        self.assertIn("DF optics only", text)
+        self.assertIn("BF optics only", text)
+        self.assertIn("backup method", text)
+        self.assertIn("throughput", text)
+        labels = [button.text() for button in dialog.findChildren(QPushButton)]
+        self.assertEqual(labels, ["DF", "BF"])
+
+    def test_marked_alignment_site_saves_a_red_cross_image(self):
+        dialog = SelectAlignmentSitesDialog("DF")
+        dialog._mark_site()
+        record = dialog.saved_site_images[0]
+        self.assertEqual(record["name"], "Alignment Site 1 (DF)")
+        self.assertEqual(record["mode"], "DF")
+        self.assertEqual(record["x"], dialog.marked_sites[0][0])
+        viewer = AlignmentSiteImageDialog(record)
+        self.assertEqual(viewer.windowTitle(), "Alignment Site Image")
+        viewer.resize(340, 320)
+        viewer.show()
+        QApplication.processEvents()
+        self.assertFalse(viewer.view.grab().isNull())
+        with patch.object(AlignmentSiteImageDialog, "exec", return_value=QDialog.Accepted) as execute:
+            dialog._select_site_table_row(0, 3)
+        execute.assert_called_once()
 
     def test_bf_site_selection_does_not_reuse_df_image_labels(self):
         dialog = SelectAlignmentSitesDialog(
@@ -3050,12 +3163,45 @@ EndOfFile;
     def test_auto_alignment_site_sequence_requires_three_corners(self):
         dialog = AutoSiteSelectionDialog()
         self.assertFalse(dialog.finish_button.isEnabled())
+        self.assertIn("lower left corner of a die", dialog.instruction_label.text())
+        self.assertIn("CTRL+click", dialog.instruction_label.text())
         dialog._mark_die_corner()
+        self.assertIn("down one row and one die to the right", dialog.instruction_label.text())
+        self.assertIn("The die corner is marked.", dialog.event_log.item(0, 0).text())
         dialog._mark_die_corner()
         self.assertFalse(dialog.finish_button.isEnabled())
+        self.assertEqual(dialog.windowTitle(), "Select Second Die Corner")
+        self.assertIn("upper-right corner of the first die", dialog.instruction_label.text())
+        self.assertIn("Select Second Die Corner view is displayed", dialog.event_log.item(0, 0).text())
+        self.assertEqual(dialog.quality_table.item(0, 1).text(), "N/A")
+        self.assertEqual(dialog.quality_table.item(1, 0).text(), "")
         dialog._mark_die_corner()
         self.assertTrue(dialog.finish_button.isEnabled())
         self.assertEqual(dialog.corner_count, 3)
+        self.assertEqual(dialog.windowTitle(), "Auto Site Selection")
+        self.assertIn("click Finish", dialog.instruction_label.text())
+        self.assertEqual(dialog.quality_table.item(0, 0).text(), "71.00")
+        self.assertEqual(dialog.quality_table.item(1, 1).text(), "10.00")
+        self.assertEqual(dialog.quality_table.item(2, 2).text(), "30.00")
+        self.assertEqual(dialog.quality_table.item(3, 0).text(), "18386415")
+
+    def test_alignment_parameters_dialog_matches_auto_site_figure(self):
+        dialog = AutoSiteAlignmentParametersDialog(test_optics_defined=False)
+        self.assertEqual(dialog.windowTitle(), "Alignment Parameters")
+        self.assertEqual(dialog.pixel_size.currentText(), "SL610")
+        self.assertEqual(dialog.channel.currentText(), "3 (Center)")
+        self.assertTrue(dialog.user_defined.isChecked())
+        self.assertFalse(dialog.production_optics.isEnabled())
+        self.assertEqual(dialog.production_test.currentText(), "1")
+        self.assertFalse(dialog.production_test.isEnabled())
+        self.assertTrue(dialog.keep_center.isChecked())
+        warning = next(
+            label.text()
+            for label in dialog.findChildren(QLabel)
+            if "EDIT MAP" in label.text()
+        )
+        self.assertIn("Verify all test sample plans.", warning)
+        self.assertIn("DSA may not work.", warning)
 
     def test_alignment_quality_rule_requires_every_applicable_target(self):
         scores = simulated_alignment_candidate_scores(
@@ -3101,19 +3247,15 @@ EndOfFile;
         self.assertIn("PASS", dialog.quality_status.text())
 
     def test_auto_alignment_result_persists_calculated_scores_for_orientation(self):
-        selection = AutoSiteSelectionDialog()
-        for _ in range(3):
-            selection._mark_die_corner()
-
         menu = AlignmentMenuDialog(alignment_state={"_orientation": "90"})
         with patch(
             "puma_ui.modules.wafer_alignment.dialogs.AutoSiteAlignmentParametersDialog.exec",
             return_value=QDialog.Accepted,
-        ), patch(
-            "puma_ui.modules.wafer_alignment.dialogs.AutoSiteSelectionDialog",
-            return_value=selection,
-        ), patch.object(selection, "exec", return_value=QDialog.Accepted):
+        ):
             menu._open_auto_site_selection()
+        for _ in range(3):
+            menu.die_corner_page._mark_die_corner()
+        menu.die_corner_page._finish_selection()
 
         self.assertTrue(menu.alignment_result["qualified"])
         self.assertEqual(menu.alignment_result["status"], "Qualified")
@@ -3229,6 +3371,19 @@ EndOfFile;
         self.assertTrue(existing.align_wafer_button.isEnabled())
         self.assertTrue(existing.qualify_button.isEnabled())
         self.assertTrue(existing.manual_button.isEnabled())
+
+    def test_auto_site_reselection_uses_the_existing_sites_prompt(self):
+        dialog = AlignmentMenuDialog(alignment_state={"sites_defined": True})
+        with patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+            return_value=QMessageBox.No,
+        ) as question:
+            dialog._open_auto_site_selection()
+        question.assert_called_once()
+        self.assertEqual(question.call_args.args[1], "Select Alignment Sites")
+        self.assertIn("Old Die Origin", question.call_args.args[2])
+        self.assertIn("Do you want to proceed?", question.call_args.args[2])
+        self.assertIsNone(dialog.alignment_result)
 
     def test_new_alignment_does_not_show_existing_site_warning(self):
         dialog = AlignmentMenuDialog(alignment_state={})

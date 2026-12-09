@@ -1681,6 +1681,7 @@ class ImageViewport(QWidget):
             painter.setPen(QPen(QColor("#2530d4"), 1))
             painter.drawLine(center_x - 28, center_y, center_x + 28, center_y)
             painter.drawLine(center_x, center_y - 28, center_x, center_y + 28)
+            self._draw_wafer_center_mark(painter, rect)
             if self.highlight:
                 painter.setPen(QPen(QColor("#8a8a8a"), 1))
                 painter.drawEllipse(center_x - 5, center_y - 5, 10, 10)
@@ -1710,6 +1711,53 @@ class ImageViewport(QWidget):
             painter.drawText(rect.left() - 32, y + 4, label)
             painter.drawText(rect.right() + 6, y + 4, label)
             y_value += step
+
+    def _draw_wafer_center_mark(self, painter: QPainter, rect):
+        """Red horizontal and green vertical cross at the wafer center.
+
+        The camera travels with the stage, so this fixed wafer point shifts
+        opposite the Move Stage arrow.
+        """
+        point = self._wafer_center_point(rect)
+        if point is None:
+            return
+        px, py = point
+        if px < rect.left() - 14 or px > rect.right() + 14 or py < rect.top() - 14 or py > rect.bottom() + 14:
+            return
+        painter.save()
+        painter.setClipRect(rect)
+        painter.setPen(QPen(QColor("#e10600"), 2))
+        painter.drawLine(int(px) - 11, int(py), int(px) + 11, int(py))
+        painter.setPen(QPen(QColor("#21b14a"), 2))
+        painter.drawLine(int(px), int(py) - 11, int(px), int(py) + 11)
+        painter.restore()
+
+    def _wafer_center_point(self, rect):
+        field = wafer_field_pixmap()
+        if field is not None and not field.isNull():
+            field_width = field.width()
+            field_height = field.height()
+        else:
+            field_width, field_height = 2400, 2400
+        if rect.width() < 2 or rect.height() < 2 or field_width < 2 or field_height < 2:
+            return None
+        stage_x, stage_y = self._view_stage()
+        left, top, source_width, source_height = field_crop(
+            stage_x,
+            stage_y,
+            field_width,
+            field_height,
+            rect.width(),
+            rect.height(),
+            self.zoom_percent,
+            high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
+        )
+        if source_width <= 0 or source_height <= 0:
+            return None
+        return (
+            rect.left() + (field_width / 2.0 - left) / source_width * rect.width(),
+            rect.top() + (field_height / 2.0 - top) / source_height * rect.height(),
+        )
 
     def _view_stage(self) -> tuple[float, float]:
         if self.capture and not self.follow_stage:

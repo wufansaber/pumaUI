@@ -385,10 +385,12 @@ class Walkthrough:
 
         def handle_alignment(dialog: AlignmentMenuDialog) -> None:
             self.check(
-                "Image Display is embedded beside Alignment",
-                dialog.image_display.embedded
-                and dialog.image_display.parent() is dialog.workspace_splitter,
-                "main workspace dual-screen layout",
+                "Die corner page is the Alignment main page",
+                dialog.die_corner_page.embedded
+                and dialog.workspace_splitter.widget(1) is dialog.die_corner_page
+                and dialog.workspace_splitter.count() == 2
+                and dialog.auto_site_button.text().startswith("Auto Site"),
+                "alignment button rail and die corner page",
             )
             dialog.image_display.set_alignment_mode("BF")
             self.click(dialog.image_display.high_mag_button)
@@ -480,33 +482,31 @@ class Walkthrough:
             )
 
             def handle_auto_parameters(parameters: AutoSiteAlignmentParametersDialog) -> None:
-                def handle_auto_selection(selection: AutoSiteSelectionDialog) -> None:
-                    selection.desired_candidates.setValue(1)
-                    for _ in range(3):
-                        self.click(selection.mark_button)
-                    self.check(
-                        "One automatic candidate can remain below target",
-                        not selection.quality_result.get("qualified", True),
-                        selection.quality_status.text(),
-                    )
-                    selection.desired_candidates.setValue(3)
-                    evaluation = selection.quality_result.get("evaluation", {})
-                    self.check(
-                        "Automatic alignment recalculates all target scores",
-                        evaluation.get("passed") == evaluation.get("applicable") == 10,
-                        selection.quality_status.text(),
-                    )
-                    self.check(
-                        "Best automatic candidate is qualified",
-                        selection.quality_result.get("selected_candidate") == 3
-                        and selection.quality_result.get("qualified"),
-                        selection.quality_status.text(),
-                    )
-                    self.capture(selection, "05-alignment-auto-quality.png")
-                    self.click(selection.finish_button)
-
-                self.schedule_modal(AutoSiteSelectionDialog, handle_auto_selection)
                 self.click(self.button(parameters, "OK"))
+                selection = dialog.die_corner_page
+                selection.desired_candidates.setValue(1)
+                for _ in range(3):
+                    self.click(selection.mark_button)
+                self.check(
+                    "One automatic candidate can remain below target",
+                    not selection.quality_result.get("qualified", True),
+                    selection.quality_status.text(),
+                )
+                selection.desired_candidates.setValue(3)
+                evaluation = selection.quality_result.get("evaluation", {})
+                self.check(
+                    "Automatic alignment recalculates all target scores",
+                    evaluation.get("passed") == evaluation.get("applicable") == 10,
+                    selection.quality_status.text(),
+                )
+                self.check(
+                    "Best automatic candidate is qualified",
+                    selection.quality_result.get("selected_candidate") == 3
+                    and selection.quality_result.get("qualified"),
+                    selection.quality_status.text(),
+                )
+                self.capture(selection, "05-alignment-auto-quality.png")
+                self.click(selection.finish_button)
 
             self.schedule_modal(AutoSiteAlignmentParametersDialog, handle_auto_parameters)
             with patch(
@@ -523,7 +523,8 @@ class Walkthrough:
                 ),
                 str(dialog.alignment_result),
             )
-            self.click(self.button(dialog, "End"))
+            if dialog.result() != QDialog.Accepted:
+                self.click(self.button(dialog, "Cancel"))
 
         self.click(self.button(self.window, "Wafer"))
         self.wait(220)

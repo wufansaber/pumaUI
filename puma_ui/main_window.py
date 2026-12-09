@@ -7365,6 +7365,7 @@ class PumaMainWindow(QMainWindow):
             self.image_display_window.apply_optics_snapshot(source.optics_snapshot())
             self.image_display_window.machine_optics = deepcopy(source.machine_optics)
             alignment_page.bind_image_display(self.image_display_window)
+            alignment_page.image_display_window = self.image_display_window
             self.image_display_window.stage_position_changed = alignment_page._mirror_image_display_stage
             self.image_display_window._acquire_image()
         self.image_display_window.show()
