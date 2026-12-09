@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Optional
 
 from ..image_display.dialog import AdvancedOpticsDialog, ImageDisplayWindow, SIMULATED_ALIGNMENT_IMAGES
@@ -326,6 +327,7 @@ class AlignmentMenuDialog(QDialog):
             embedded=True,
             alignment_mode=str(active_state.get("mode", "DF")),
         )
+        self.bind_image_display(self.image_display)
         self.image_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.workspace_splitter.addWidget(controls)
         self.workspace_splitter.addWidget(self.image_display)
@@ -359,12 +361,33 @@ class AlignmentMenuDialog(QDialog):
         window.set_alignment_mode(source.alignment_mode)
         window.apply_stage(source.x_edit.text(), source.y_edit.text())
         window.apply_optics_snapshot(source.optics_snapshot())
+        window.machine_optics = deepcopy(source.machine_optics)
+        self.bind_image_display(window)
         window.stage_position_changed = self._mirror_image_display_stage
         window._acquire_image()
         window.show()
         self.image_display_window = window
         self._set_alignment_status("Image Display window opened")
         return window
+
+    def bind_image_display(self, display):
+        display.alignment_optics_consumer = self.apply_alignment_optics_override
+        display.machine_optics_changed = self.sync_image_display_machine_optics
+
+    def apply_alignment_optics_override(self, snapshot):
+        state = dict(self.alignment_result or self.alignment_state)
+        state["alignment_optics"] = deepcopy(snapshot)
+        state["optics_source"] = "Current inspection optics"
+        self.alignment_result = state
+
+    def sync_image_display_machine_optics(self, origin, snapshot):
+        for display in (
+            getattr(self, "image_display", None),
+            getattr(self, "image_display_window", None),
+        ):
+            if display is None or display is origin:
+                continue
+            display.apply_machine_optics(snapshot)
 
     def _mirror_image_display_stage(self, x_value: float, y_value: float):
         if not hasattr(self, "image_display"):

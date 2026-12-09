@@ -2735,7 +2735,7 @@ class PumaMainWindow(QMainWindow):
             QPushButton[homeCommand="true"] {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                     stop:0 #f6f3ec, stop:1 #e3dfd6);
-                border: 1px solid #9a968c;
+                border: 1px solid #4a4741;
                 border-radius: 3px;
                 min-width: 0px;
                 min-height: 58px;
@@ -7363,6 +7363,8 @@ class PumaMainWindow(QMainWindow):
             self.image_display_window.set_alignment_mode(source.alignment_mode)
             self.image_display_window.apply_stage(source.x_edit.text(), source.y_edit.text())
             self.image_display_window.apply_optics_snapshot(source.optics_snapshot())
+            self.image_display_window.machine_optics = deepcopy(source.machine_optics)
+            alignment_page.bind_image_display(self.image_display_window)
             self.image_display_window.stage_position_changed = alignment_page._mirror_image_display_stage
             self.image_display_window._acquire_image()
         self.image_display_window.show()

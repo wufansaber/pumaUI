@@ -18,9 +18,12 @@ Nothing here touches business state, signals or the order of controls.  Calling
 from __future__ import annotations
 
 import re
+import tempfile
+from pathlib import Path
 
 from .qt_compat import (
     QApplication,
+    QColor,
     QDialog,
     QEvent,
     QFont,
@@ -29,7 +32,11 @@ from .qt_compat import (
     QLayout,
     QMainWindow,
     QObject,
+    QPainter,
+    QPen,
+    QPixmap,
     QPushButton,
+    Qt,
     QWidget,
 )
 
@@ -142,8 +149,8 @@ QLabel:disabled {{
 /* ---------- buttons ---------- */
 QPushButton {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #f2efe7, stop:1 #e2ded5);
-    border: 1px solid {PALETTE["line_dark"]};
+        stop:0 #f7f4ec, stop:1 #ddd8cc);
+    border: 1px solid #4a4741;
     border-radius: 2px;
     padding: 4px 12px;
     min-height: {CONTROL_HEIGHT}px;
@@ -155,8 +162,8 @@ QPushButton[iconOnly="true"] {{
 }}
 QPushButton:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #fbf9f3, stop:1 #ebe7de);
-    border-color: #56534d;
+        stop:0 #ffffff, stop:1 #efeae0);
+    border: 1px solid {PALETTE["accent"]};
 }}
 QPushButton:pressed {{
     background: #d6d2c7;
@@ -239,9 +246,9 @@ QToolButton:disabled {{
 /* ---------- inputs ---------- */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
     background: {PALETTE["field"]};
-    border: 1px solid #8a8680;
+    border: 1px solid #5c5852;
     border-radius: 2px;
-    padding: 2px 5px;
+    padding: 2px 6px;
     min-height: 20px;
     selection-background-color: {PALETTE["accent"]};
     selection-color: #ffffff;
@@ -372,7 +379,7 @@ QFrame[role="rule"] {{
 
 /* ---------- checks and radios ---------- */
 QCheckBox, QRadioButton {{
-    spacing: 7px;
+    spacing: 8px;
     background: transparent;
 }}
 QCheckBox:disabled, QRadioButton:disabled {{
@@ -594,6 +601,22 @@ _BASE_RULE = re.compile(r"(?P<sel>" + _WINDOW_SELECTOR + r")\s*\{(?P<body>[^}]*)
 # state).  Window sheets written before the design system used them to rebuild
 # a bevel button, which also suppressed the shared hover/pressed feedback; the
 # system sheet owns those buttons now.
+_TINY_LABEL_SIZE = re.compile(
+    r"(?P<lead>^|[}\n])[ \t]*QLabel[ \t]*\{(?P<body>[^}]*)\}",
+    re.MULTILINE,
+)
+
+
+def _drop_tiny_label_size(match) -> str:
+    """Let the type ramp own 9px and 10px body labels.
+
+    Larger sizes stay, so a dialog title that sets 18px or 22px on QLabel
+    keeps its place in the hierarchy.
+    """
+    body = re.sub(r"font-size\s*:\s*(?:9|10)(?:\.0)?px\s*;?", "", match.group("body"))
+    return f"{match.group('lead')}QLabel {{{body}}}"
+
+
 _BUTTON_ONLY_RULE = re.compile(
     r"(?P<lead>^|[}\n])[ \t]*"
     r"(?:QPushButton(?::[a-z]+)?[ \t]*,[ \t]*)*QPushButton(?::[a-z]+)?"
@@ -625,7 +648,113 @@ def _normalize_window_sheet(sheet: str) -> str:
         lead = match.group("lead")
         return lead + " " if lead.strip() else lead
 
-    return _BUTTON_ONLY_RULE.sub(drop_buttons, _BASE_RULE.sub(clean, sheet))
+    sheet = _BUTTON_ONLY_RULE.sub(drop_buttons, _BASE_RULE.sub(clean, sheet))
+    return _TINY_LABEL_SIZE.sub(_drop_tiny_label_size, sheet)
+
+
+_INDICATOR = 16
+_indicator_sheet_cache = ""
+
+
+def _paint_box(painter: QPainter, fill: str, border: str) -> None:
+    painter.setPen(QPen(QColor(border), 1.4))
+    painter.setBrush(QColor(fill))
+    painter.drawRoundedRect(1, 1, 14, 14, 2, 2)
+
+
+def _paint_check(painter: QPainter, color: str) -> None:
+    painter.setPen(QPen(QColor(color), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawLine(4, 8, 7, 11)
+    painter.drawLine(7, 11, 12, 4)
+
+
+def _paint_radio(painter: QPainter, fill: str, border: str, dot: str = "") -> None:
+    painter.setPen(QPen(QColor(border), 1.4))
+    painter.setBrush(QColor(fill))
+    painter.drawEllipse(1, 1, 14, 14)
+    if dot:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(dot))
+        painter.drawEllipse(5, 5, 6, 6)
+
+
+def _indicator_urls() -> dict:
+    folder = Path(tempfile.gettempdir()) / "puma_ui_theme_icons"
+    folder.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "check_off": lambda p: _paint_box(p, "#ffffff", "#4a4741"),
+        "check_hover": lambda p: _paint_box(p, "#ffffff", "#2f5fb3"),
+        "check_on": lambda p: (_paint_box(p, "#2f5fb3", "#1d3f86"), _paint_check(p, "#ffffff")),
+        "check_off_disabled": lambda p: _paint_box(p, "#eceae4", "#b0aca2"),
+        "check_on_disabled": lambda p: (_paint_box(p, "#b9c5d8", "#9aa8bd"), _paint_check(p, "#f4f6fa")),
+        "radio_off": lambda p: _paint_radio(p, "#ffffff", "#4a4741"),
+        "radio_hover": lambda p: _paint_radio(p, "#ffffff", "#2f5fb3"),
+        "radio_on": lambda p: _paint_radio(p, "#ffffff", "#1d3f86", "#2f5fb3"),
+        "radio_off_disabled": lambda p: _paint_radio(p, "#eceae4", "#b0aca2"),
+        "radio_on_disabled": lambda p: _paint_radio(p, "#f4f6fa", "#9aa8bd", "#b9c5d8"),
+    }
+    urls = {}
+    for name, draw in specs.items():
+        path = folder / f"{name}.png"
+        pixmap = QPixmap(_INDICATOR, _INDICATOR)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            draw(painter)
+        finally:
+            painter.end()
+        pixmap.save(str(path), "PNG")
+        urls[name] = path.resolve().as_posix()
+    return urls
+
+
+def _indicator_sheet() -> str:
+    url = _indicator_urls()
+    size = _INDICATOR
+    return f"""
+QCheckBox::indicator, QRadioButton::indicator {{
+    width: {size}px;
+    height: {size}px;
+}}
+QCheckBox::indicator:unchecked {{
+    image: url("{url["check_off"]}");
+}}
+QCheckBox::indicator:unchecked:hover {{
+    image: url("{url["check_hover"]}");
+}}
+QCheckBox::indicator:checked, QCheckBox::indicator:indeterminate {{
+    image: url("{url["check_on"]}");
+}}
+QCheckBox::indicator:disabled {{
+    image: url("{url["check_off_disabled"]}");
+}}
+QCheckBox::indicator:checked:disabled, QCheckBox::indicator:indeterminate:disabled {{
+    image: url("{url["check_on_disabled"]}");
+}}
+QRadioButton::indicator:unchecked {{
+    image: url("{url["radio_off"]}");
+}}
+QRadioButton::indicator:unchecked:hover {{
+    image: url("{url["radio_hover"]}");
+}}
+QRadioButton::indicator:checked {{
+    image: url("{url["radio_on"]}");
+}}
+QRadioButton::indicator:disabled {{
+    image: url("{url["radio_off_disabled"]}");
+}}
+QRadioButton::indicator:checked:disabled {{
+    image: url("{url["radio_on_disabled"]}");
+}}
+"""
+
+
+def style_sheet() -> str:
+    global _indicator_sheet_cache
+    if not _indicator_sheet_cache:
+        _indicator_sheet_cache = _indicator_sheet()
+    return STYLE_SHEET + _indicator_sheet_cache
 
 
 class _ThemeWatcher(QObject):
@@ -655,7 +784,7 @@ class _ThemeWatcher(QObject):
             return
         widget.setProperty("pumaThemed", True)
         existing = _normalize_window_sheet(widget.styleSheet() or "")
-        widget.setStyleSheet(STYLE_SHEET + "\n" + existing)
+        widget.setStyleSheet(style_sheet() + "\n" + existing)
         self._tag_icon_buttons(widget)
         if isinstance(widget, QDialog):
             self._normalize_spacing(widget)

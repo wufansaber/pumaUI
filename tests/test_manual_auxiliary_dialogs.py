@@ -93,7 +93,7 @@ class ManualAuxiliaryDialogTests(unittest.TestCase):
         click(visible_button(dialog, "Add >>"))
         self.assertEqual(dialog.cycle_list.count(), 2)
         dialog.cycle_list.setCurrentRow(1)
-        click(visible_button(dialog, "|^"))
+        click(dialog.findChild(QPushButton, "cycleOrderTop"))
         self.assertEqual(dialog.cycle_list.item(0).text(), "Right")
         dialog.delay_spin.setFocus()
         QTest.keyClick(dialog.delay_spin, Qt.Key_A, Qt.ControlModifier)

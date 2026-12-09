@@ -38,7 +38,7 @@ class ClassicButton(QPushButton):
             QPushButton {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                     stop:0 #f4f1ea, stop:1 #e3dfd6);
-                border: 1px solid #9a968c;
+                border: 1px solid #4a4741;
                 border-radius: 2px;
                 color: #16181c;
                 font-size: 11px;

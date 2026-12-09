@@ -1769,6 +1769,34 @@ class WaferSetupTests(unittest.TestCase):
         before = dialog.current_image.count()
         dialog._acquire_image()
         self.assertEqual(dialog.current_image.count(), before + 3)
+        self.assertEqual(dialog.current_image.currentText(), "1 (Left)")
+        self.assertEqual(
+            [dialog.current_image.itemText(index) for index in range(before, dialog.current_image.count())],
+            ["1 (Left)", "2 (Right)", "3 (Center)"],
+        )
+        self.assertEqual(dialog.intensity_scale.upper_limit.text(), "4096")
+        self.assertEqual(dialog.intensity_scale.lower_limit.text(), "0")
+        dialog.intensity_scale.upper_limit.setText("2000")
+        dialog.intensity_scale.lower_limit.setText("100")
+        dialog.current_image.setCurrentText("2 (Right)")
+        self.assertEqual(dialog.intensity_scale.upper_limit.text(), "4096")
+        self.assertEqual(dialog.intensity_scale.lower_limit.text(), "0")
+        dialog.current_image.setCurrentText("1 (Left)")
+        self.assertEqual(dialog.intensity_scale.upper_value(), 2000)
+        self.assertEqual(dialog.intensity_scale.lower_value(), 100)
+        single = ImageDisplayWindow()
+        single.optics_table.item(0, 1).setCheckState(Qt.Unchecked)
+        single.optics_table.item(2, 1).setCheckState(Qt.Unchecked)
+        single_before = single.current_image.count()
+        single._acquire_image()
+        self.assertEqual(single.current_image.count(), single_before + 1)
+        self.assertEqual(single.current_image.currentText(), "2 (Right)")
+        none_on = ImageDisplayWindow()
+        for row in range(3):
+            none_on.optics_table.item(row, 1).setCheckState(Qt.Unchecked)
+        with patch("puma_ui.modules.image_display.dialog.QMessageBox.warning") as warning:
+            none_on._acquire_image()
+        warning.assert_called_once()
         dialog.custom_step_radio.setChecked(True)
         dialog.custom_motion_step.setValue(12.5)
         dialog._reset_stage()
@@ -1800,7 +1828,7 @@ class WaferSetupTests(unittest.TestCase):
         dialog.apply_stage(1200.0, -40.0)
         dialog._acquire_image()
         first = dialog.current_image.currentText()
-        self.assertIn("1200", first)
+        self.assertEqual(first, "1 (Left)")
         self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
         self.assertEqual(dialog.viewport.capture["x"], 1200.0)
         dialog.optics_controls["Pixel Size"].setCurrentText("SL8686")
@@ -1809,13 +1837,10 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(dialog.viewport.capture["optics"]["incidence"], "Oblique")
         self.assertIn("next acquired", dialog.status_label.text())
         dialog._acquire_image()
-        second = dialog.current_image.currentText()
-        self.assertNotEqual(first, second)
-        self.assertEqual(dialog.captured_images[second]["optics"]["pixel_size"], "SL8686")
-        self.assertEqual(dialog.captured_images[second]["optics"]["incidence"], "Normal")
-        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
-        dialog.current_image.setCurrentText(first)
-        self.assertEqual(dialog.viewport.capture["optics"]["pixel_size"], "SL8685")
+        self.assertEqual(dialog.current_image.currentText(), "1 (Left)")
+        self.assertEqual(dialog.captured_images["1 (Left)"]["optics"]["pixel_size"], "SL8686")
+        self.assertEqual(dialog.captured_images["1 (Left)"]["optics"]["incidence"], "Normal")
+        self.assertEqual(dialog.viewport.capture["optics"]["pixel_size"], "SL8686")
 
     def test_stage_motion_pans_a_real_wafer_photograph(self):
         from puma_ui.modules.image_display.wafer_field import field_crop, wafer_field_pixmap
@@ -1877,6 +1902,14 @@ class WaferSetupTests(unittest.TestCase):
         self.assertGreater(window.maximumWidth(), window.width())
         self.assertGreater(window.maximumHeight(), window.height())
         self.assertIn("S-POL", window.status_label.text())
+        dialog.image_display._use_for_alignment()
+        self.assertEqual(
+            dialog.alignment_result["alignment_optics"]["polarization"],
+            "S-POL",
+        )
+        self.assertEqual(dialog.alignment_result["optics_source"], "Current inspection optics")
+        dialog.image_display.optics_controls["Incidence"].setCurrentText("Normal")
+        self.assertEqual(window.optics_controls["Incidence"].currentText(), "Normal")
         self.assertEqual(window.x_edit.text(), "-250.000")
         self.assertEqual(window.y_edit.text(), "80.000")
         window._move_stage(1, 0)

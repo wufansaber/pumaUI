@@ -390,9 +390,7 @@ class Walkthrough:
                 and dialog.image_display.parent() is dialog.workspace_splitter,
                 "main workspace dual-screen layout",
             )
-            self.click(dialog.image_display.imaging_mode_combo)
-            QTest.keyClick(dialog.image_display.imaging_mode_combo, Qt.Key_B)
-            QTest.keyClick(dialog.image_display.imaging_mode_combo, Qt.Key_Enter)
+            dialog.image_display.set_alignment_mode("BF")
             self.click(dialog.image_display.high_mag_button)
             self.check(
                 "BF Image Display switches to High Mag",
