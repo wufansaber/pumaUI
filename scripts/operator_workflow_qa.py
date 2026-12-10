@@ -13,7 +13,7 @@ from puma_ui.main_window import PumaMainWindow
 from puma_ui.modules.inspection_tests import TestsSetupDialog, default_test
 from puma_ui.modules.lot_plan import LotPlanDialog
 from puma_ui.modules.run_control import RunOneWaferDialog, RunStatusDialog
-from puma_ui.modules.recipe_lifecycle import SaveInspectionDialog
+from puma_ui.modules.recipe_lifecycle import OverwriteConfirmationDialog, SaveInspectionDialog
 from puma_ui.modules.select_inspection import OpenInspectionRecipeDialog
 from puma_ui.modules.wafer_alignment.dialogs import (
     AlignmentImagingModeDialog,
@@ -171,6 +171,15 @@ class Walkthrough:
     def schedule_modal(self, expected_type, action, *, attempts: int = 200) -> None:
         def poll(remaining: int) -> None:
             modal = QApplication.activeModalWidget()
+            if not isinstance(modal, expected_type):
+                modal = next(
+                    (
+                        widget
+                        for widget in QApplication.topLevelWidgets()
+                        if isinstance(widget, expected_type) and widget.isVisible()
+                    ),
+                    None,
+                )
             if isinstance(modal, expected_type):
                 try:
                     action(modal)
@@ -804,6 +813,20 @@ class Walkthrough:
         def handle_save(dialog: SaveInspectionDialog) -> None:
             self.replace_text(dialog.comments_edit, "Verified by operator workflow QA")
             self.capture(dialog, "22-save-inspection.png")
+
+            def handle_overwrite(overwrite: OverwriteConfirmationDialog) -> None:
+                self.click(self.button(overwrite, "Save"))
+
+            device = dialog.device_edit.text().strip()
+            step = dialog.step_edit.text().strip()
+            name = dialog.name_edit.text().strip()
+            if any(
+                recipe.get("inspection") == name
+                and recipe.get("device") == device
+                and recipe.get("step") == step
+                for recipe in self.store.list_recipes()
+            ):
+                self.schedule_modal(OverwriteConfirmationDialog, handle_overwrite, attempts=400)
             self.click(self.button(dialog, "Save"))
 
         self.schedule_modal(SaveInspectionDialog, handle_save)

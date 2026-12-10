@@ -5,7 +5,16 @@ from pathlib import Path
 import tempfile
 from typing import Optional
 
-from ...config import CONTROL_HEIGHT, DIALOG_HEIGHT_FRACTION, DIALOG_WIDTH_FRACTION
+from ...config import DIALOG_HEIGHT_FRACTION, DIALOG_WIDTH_FRACTION
+from ...theme import (
+    BUTTON_MIN_WIDTH,
+    PALETTE,
+    SPACE,
+    TYPE,
+    apply_role,
+    compact,
+)
+from ...theme import CONTROL_HEIGHT as THEME_CONTROL_HEIGHT
 from ...recipe_store import (
     RecipeStore,
     default_recipes_root,
@@ -47,6 +56,11 @@ from ...qt_compat import (
     QWidget,
 )
 from ..show_wafer import ShowWaferPanel
+
+# The source rail keeps its place. The form's left inset lines up with the browser beside it.
+RAIL_WIDTH = 112
+RAIL_GAP = SPACE["md"]
+FORM_INSET = RAIL_WIDTH + RAIL_GAP
 
 
 class AddNewPlaceDialog(QDialog):
@@ -324,8 +338,10 @@ class OpenInspectionRecipeDialog(QDialog):
         recipe: Optional[dict] = None,
         recipes: Optional[list] = None,
         bind_folders: bool = True,
+        show_wafer: bool = True,
     ):
         super().__init__(parent)
+        self.show_wafer = show_wafer
         self.recipe_store = recipe_store
         self.wafer_state = wafer_state
         self.bound_recipe = recipe
@@ -361,7 +377,8 @@ class OpenInspectionRecipeDialog(QDialog):
         self.setWindowTitle("Open Inspection Recipe")
         self._resize_for_screen(default_width=820, default_height=740, minimum_width=740, minimum_height=640)
         self._build_ui()
-        self._set_wafer_visible(False, resize_window=False)
+        if self.show_wafer:
+            self._set_wafer_visible(False, resize_window=False)
         self._set_source("local")
         self.table.selectRow(0)
         self._update_details()
@@ -393,41 +410,50 @@ class OpenInspectionRecipeDialog(QDialog):
 
     def _build_ui(self):
         self.setStyleSheet(
-            """
-            QDialog {
-                background: #efede2;
-            }
-            QPushButton:checked {
-                background: #ffffff;
-                border: 2px solid #b03a30;
-            }
-            QTableWidget::item {
+            f"""
+            QDialog {{
+                background: {PALETTE["window"]};
+                color: {PALETTE["ink"]};
+            }}
+            QTableWidget::item {{
                 padding: 3px 6px;
-            }
-            QLabel[section="true"] {
-                font-weight: 700;
-                color: #454743;
-            }
+            }}
+            QLabel[section="true"] {{
+                font-size: {TYPE["subtitle"]}px;
+                font-weight: 600;
+                color: {PALETTE["ink_soft"]};
+            }}
+            QLabel[role="heading"] {{
+                font-size: {TYPE["subtitle"]}px;
+                font-weight: 600;
+                color: {PALETTE["ink"]};
+            }}
+            QLabel[role="field"] {{
+                font-size: {TYPE["body"]}px;
+                color: {PALETTE["ink"]};
+            }}
             """
         )
 
         recipe = QWidget()
         recipe_layout = QVBoxLayout(recipe)
         recipe_layout.setContentsMargins(0, 0, 0, 0)
-        recipe_layout.setSpacing(6)
+        recipe_layout.setSpacing(SPACE["sm"])
         recipe_layout.addWidget(self._top_commands())
 
         center = QHBoxLayout()
-        center.setSpacing(8)
+        center.setSpacing(RAIL_GAP)
         center.addWidget(self._recipe_sources())
         center.addWidget(self._browser_area(), 1)
         recipe_layout.addLayout(center, 1)
         recipe_layout.addWidget(self._bottom_area())
 
         main = QHBoxLayout(self)
-        main.setContentsMargins(8, 8, 8, 8)
-        main.setSpacing(8)
+        main.setContentsMargins(SPACE["lg"], SPACE["md"], SPACE["lg"], SPACE["md"])
+        main.setSpacing(SPACE["md"])
         main.addWidget(recipe, 1)
+        if not self.show_wafer:
+            return
         self.wafer_panel = ShowWaferPanel(state=self.wafer_state, recipe=self.bound_recipe)
         self.load_port_label = self.wafer_panel.load_port_label
         self.load_port_buttons = self.wafer_panel.load_port_buttons
@@ -441,7 +467,7 @@ class OpenInspectionRecipeDialog(QDialog):
         bar = QFrame()
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(SPACE["md"])
 
         icon_label = QLabel()
         icon_label.setPixmap(
@@ -450,7 +476,7 @@ class OpenInspectionRecipeDialog(QDialog):
         layout.addWidget(icon_label)
 
         label = QLabel("Recipes")
-        label.setStyleSheet("font-weight: 700; font-size: 12px;")
+        label.setProperty("role", "heading")
         layout.addWidget(label)
 
         self.search_button = QPushButton("Search")
@@ -468,16 +494,25 @@ class OpenInspectionRecipeDialog(QDialog):
 
     def _recipe_sources(self) -> QWidget:
         panel = QFrame()
-        panel.setFixedWidth(112)
-        panel.setStyleSheet("QFrame { background: #f2f0ea; border: 1px solid #b3afa4; }")
+        panel.setObjectName("recipeSourceRail")
+        panel.setFixedWidth(RAIL_WIDTH)
+        panel.setStyleSheet(
+            f"""
+            QFrame#recipeSourceRail {{
+                background: {PALETTE["window"]};
+                border: none;
+                border-right: 2px solid #77746c;
+            }}
+            """
+        )
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 10, 8, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE["sm"], SPACE["md"], SPACE["sm"], SPACE["md"])
+        layout.setSpacing(SPACE["sm"])
 
         self.local_button = QPushButton("Local\nRecipes")
         self.local_button.setIcon(self.style().standardIcon(QStyle.SP_DirIcon))
-        self.local_button.setIconSize(QSize(32, 32))
-        self.local_button.setMinimumHeight(76)
+        self.local_button.setIconSize(QSize(18, 18))
+        self.local_button.setMinimumHeight(48)
         self.local_button.setCheckable(True)
         self.local_button.setChecked(True)
         self.local_button.clicked.connect(lambda: self._set_source("local"))
@@ -485,15 +520,15 @@ class OpenInspectionRecipeDialog(QDialog):
 
         self.recent_button = QPushButton("Recent\nItems")
         self.recent_button.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
-        self.recent_button.setIconSize(QSize(28, 28))
-        self.recent_button.setMinimumHeight(76)
+        self.recent_button.setIconSize(QSize(18, 18))
+        self.recent_button.setMinimumHeight(48)
         self.recent_button.setCheckable(True)
         self.recent_button.clicked.connect(lambda: self._set_source("recent"))
         layout.addWidget(self.recent_button)
 
         self.places_layout = QVBoxLayout()
         self.places_layout.setContentsMargins(0, 0, 0, 0)
-        self.places_layout.setSpacing(8)
+        self.places_layout.setSpacing(SPACE["sm"])
         layout.addLayout(self.places_layout)
         self._rebuild_place_buttons()
 
@@ -511,9 +546,11 @@ class OpenInspectionRecipeDialog(QDialog):
         help_button = QPushButton("?")
         help_button.setFixedSize(26, 26)
         help_button.setStyleSheet(
-            "QPushButton { border-radius: 13px; background: #2f5fb3; color: white;"
-            " font-weight: 700; padding: 0; min-width: 0; min-height: 0; border: 1px solid #1d3f86; }"
+            f"QPushButton {{ border-radius: 13px; background: {PALETTE['accent']}; color: white;"
+            " font-weight: 700; padding: 0; min-width: 0; min-height: 0; max-height: 26px;"
+            f" border: 1px solid {PALETTE['accent_dark']}; }}"
             "QPushButton:hover { background: #3f6fc0; }"
+            "QPushButton:pressed { background: #274c88; }"
         )
         help_button.clicked.connect(self._show_recipe_help)
         layout.addWidget(help_button, alignment=Qt.AlignLeft)
@@ -531,7 +568,7 @@ class OpenInspectionRecipeDialog(QDialog):
         panel = QFrame()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(SPACE["sm"])
 
         self.search_panel = self._search_panel()
         self.search_panel.setVisible(False)
@@ -565,7 +602,8 @@ class OpenInspectionRecipeDialog(QDialog):
         inspection_header.addWidget(inspection_label)
         inspection_header.addStretch(1)
         self.configure_columns_button = QPushButton(">")
-        self.configure_columns_button.setFixedSize(24, 24)
+        self.configure_columns_button.setFixedSize(22, 22)
+        compact(self.configure_columns_button)
         self.configure_columns_button.setToolTip("Configure header columns")
         self.configure_columns_button.clicked.connect(self._configure_header_columns)
         inspection_header.addWidget(self.configure_columns_button)
@@ -589,17 +627,25 @@ class OpenInspectionRecipeDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         self.footer_label = QLabel()
-        self.footer_label.setStyleSheet("background: #f1f0e8; border: 1px solid #c4c0b5; padding: 2px;")
+        self.footer_label.setStyleSheet(
+            f"background: {PALETTE['surface']}; color: {PALETTE['ink_soft']};"
+            f" border: 1px solid {PALETTE['line_soft']}; padding: 2px 6px;"
+            f" font-size: {TYPE['small']}px;"
+        )
         layout.addWidget(self.footer_label)
         self._apply_header_columns()
         return panel
 
     def _search_panel(self) -> QWidget:
         panel = QFrame()
-        panel.setStyleSheet("QFrame { background: #efede2; border-bottom: 1px solid #c4c0b5; }")
+        panel.setObjectName("recipeSearchPanel")
+        panel.setStyleSheet(
+            f"QFrame#recipeSearchPanel {{ background: {PALETTE['panel']};"
+            f" border: none; border-bottom: 1px solid {PALETTE['line']}; }}"
+        )
         layout = QHBoxLayout(panel)
-        layout.setContentsMargins(6, 4, 6, 4)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE["sm"], SPACE["xs"], SPACE["sm"], SPACE["xs"])
+        layout.setSpacing(SPACE["md"])
         icon = QLabel()
         icon.setPixmap(self.style().standardIcon(QStyle.SP_FileDialogContentsView).pixmap(28, 28))
         layout.addWidget(icon)
@@ -613,8 +659,12 @@ class OpenInspectionRecipeDialog(QDialog):
         self.clear_find_button.clicked.connect(self._clear_find_text)
         layout.addWidget(self.clear_find_button)
         close = QPushButton("x")
-        close.setFixedSize(24, 24)
-        close.setStyleSheet("background: #c93b31; color: #ffffff; font-weight: 700; padding: 0;")
+        close.setFixedSize(22, 22)
+        close.setStyleSheet(
+            "QPushButton { background: transparent; color: #a8332a; font-weight: 700;"
+            " border: none; padding: 0; min-width: 0; min-height: 0; max-height: 22px; }"
+            "QPushButton:hover { background: #f4e4e1; }"
+        )
         close.clicked.connect(self._hide_search_panel)
         layout.addWidget(close)
         return panel
@@ -622,9 +672,11 @@ class OpenInspectionRecipeDialog(QDialog):
     def _bottom_area(self) -> QWidget:
         panel = QFrame()
         layout = QGridLayout(panel)
-        layout.setContentsMargins(118, 8, 8, 0)
-        layout.setHorizontalSpacing(8)
-        layout.setVerticalSpacing(4)
+        layout.setContentsMargins(FORM_INSET, SPACE["md"], 0, 0)
+        layout.setHorizontalSpacing(SPACE["md"])
+        layout.setVerticalSpacing(SPACE["sm"])
+        layout.setColumnStretch(1, 1)
+        layout.setColumnStretch(3, 1)
 
         self.inspection_edit = self._editable_line()
         self.device_edit = self._editable_line()
@@ -634,9 +686,9 @@ class OpenInspectionRecipeDialog(QDialog):
         for line in [self.inspection_edit, self.device_edit, self.step_edit, self.state_edit, self.path_edit]:
             line.textEdited.connect(self._mark_current_recipe_dirty)
 
-        layout.addWidget(QLabel("Inspection"), 0, 0)
+        layout.addWidget(self._field_label("Inspection"), 0, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         layout.addWidget(self.inspection_edit, 0, 1)
-        layout.addWidget(QLabel("Recipe Filter"), 0, 2)
+        layout.addWidget(self._field_label("Recipe Filter"), 0, 2, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         self.recipe_filter = QComboBox()
         self.recipe_filter.addItems(["All Recipes", "Valid Recipes", "Invalid Recipes"])
         self.recipe_filter.setEditable(True)
@@ -645,34 +697,35 @@ class OpenInspectionRecipeDialog(QDialog):
         filter_row.setSpacing(5)
         filter_row.addWidget(self.recipe_filter, 1)
         self.clear_recipe_filter_button = QPushButton("Clear")
-        self.clear_recipe_filter_button.setFixedWidth(58)
+        self.clear_recipe_filter_button.setMinimumWidth(64)
+        compact(self.clear_recipe_filter_button)
         self.clear_recipe_filter_button.setEnabled(False)
         self.clear_recipe_filter_button.clicked.connect(self._clear_recipe_filter)
         filter_row.addWidget(self.clear_recipe_filter_button)
         layout.addLayout(filter_row, 0, 3)
 
-        layout.addWidget(QLabel("Device Id"), 1, 0)
+        layout.addWidget(self._field_label("Device Id"), 1, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         layout.addWidget(self.device_edit, 1, 1)
-        layout.addWidget(QLabel("Recipe Type"), 1, 2)
+        layout.addWidget(self._field_label("Recipe Type"), 1, 2, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         self.recipe_type = QComboBox()
         self.recipe_type.addItems(["Normal"])
         self.recipe_type.setEditable(True)
         layout.addWidget(self.recipe_type, 1, 3)
 
-        layout.addWidget(QLabel("Step Id"), 2, 0)
+        layout.addWidget(self._field_label("Step Id"), 2, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         layout.addWidget(self.step_edit, 2, 1)
         self.production_only = QCheckBox("Show Production Recipes Only")
         self.production_only.toggled.connect(lambda checked: self._populate_recipes())
         layout.addWidget(self.production_only, 2, 2, 1, 2)
 
-        layout.addWidget(QLabel("State"), 3, 0)
+        layout.addWidget(self._field_label("State"), 3, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         state_row = QHBoxLayout()
         state_row.setSpacing(4)
         state_bar = QFrame()
         state_bar.setObjectName("recipeStateBar")
         state_bar.setStyleSheet(
-            "QFrame#recipeStateBar { background: #fff6b8; border: 1px solid #d5d0b0; }"
-            "QFrame#recipeStateBar QLineEdit { background: transparent; border: none; color: #111111; }"
+            f"QFrame#recipeStateBar {{ background: #f7f0d4; border: 1px solid {PALETTE['line']}; }}"
+            f"QFrame#recipeStateBar QLineEdit {{ background: transparent; border: none; color: {PALETTE['ink']}; }}"
         )
         state_bar_layout = QHBoxLayout(state_bar)
         state_bar_layout.setContentsMargins(4, 0, 4, 0)
@@ -684,7 +737,7 @@ class OpenInspectionRecipeDialog(QDialog):
         state_bar_layout.addWidget(self.state_edit, 1)
         state_row.addWidget(state_bar, 1)
         self.more_status_button = QPushButton("More  \u25bc")
-        self.more_status_button.setFixedWidth(72)
+        self.more_status_button.setMinimumWidth(80)
         self.more_status_button.setEnabled(False)
         self.more_status_button.clicked.connect(self._show_recipe_status_more)
         state_row.addWidget(self.more_status_button)
@@ -694,8 +747,8 @@ class OpenInspectionRecipeDialog(QDialog):
         self.status_detail_panel.setObjectName("recipeStatusDetail")
         self.status_detail_panel.setVisible(False)
         self.status_detail_panel.setStyleSheet(
-            "QFrame#recipeStatusDetail { background: #fff6b8; border: 1px solid #d5d0b0; }"
-            "QTextEdit { background: #fff6b8; border: none; color: #111111; }"
+            f"QFrame#recipeStatusDetail {{ background: #f7f0d4; border: 1px solid {PALETTE['line']}; }}"
+            f"QTextEdit {{ background: #f7f0d4; border: none; color: {PALETTE['ink']}; }}"
         )
         detail_layout = QVBoxLayout(self.status_detail_panel)
         detail_layout.setContentsMargins(8, 4, 4, 6)
@@ -730,34 +783,50 @@ class OpenInspectionRecipeDialog(QDialog):
             "QPushButton { background: transparent; border: none; min-height: 18px; padding: 0; }"
         )
         self.path_open_button.clicked.connect(self._show_current_recipe_path)
+        path_label_row.addWidget(self._field_label("Path"))
         path_label_row.addWidget(self.path_open_button)
-        path_label_row.addWidget(QLabel("Path"))
-        path_label_row.addStretch(1)
         layout.addLayout(path_label_row, 5, 0)
         self.path_edit.setReadOnly(True)
         self.path_edit.setStyleSheet(
-            "QLineEdit { background: transparent; border: none; color: #222222; }"
+            f"QLineEdit {{ background: transparent; border: none; color: {PALETTE['ink_soft']}; }}"
         )
         layout.addWidget(self.path_edit, 5, 1, 1, 3)
+        button_row_index = self._install_mode_fields(layout, 6)
 
         button_row = QHBoxLayout()
         button_row.addStretch(1)
-        open_button = QPushButton("Open")
-        open_button.setFixedSize(86, 28)
-        open_button.clicked.connect(self._open_selected)
+        open_button = self._create_action_button()
+        open_button.setMinimumWidth(BUTTON_MIN_WIDTH)
+        open_button.setMinimumHeight(THEME_CONTROL_HEIGHT)
+        apply_role(open_button, "primary")
         cancel_button = QPushButton("Cancel")
-        cancel_button.setFixedSize(86, 28)
+        cancel_button.setMinimumWidth(BUTTON_MIN_WIDTH)
+        cancel_button.setMinimumHeight(THEME_CONTROL_HEIGHT)
         cancel_button.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
         cancel_button.clicked.connect(self.reject)
         button_row.addWidget(open_button)
         button_row.addWidget(cancel_button)
         button_row.addStretch(1)
-        layout.addLayout(button_row, 6, 0, 1, 4)
+        layout.addLayout(button_row, button_row_index, 0, 1, 4)
         return panel
+
+    def _install_mode_fields(self, layout, start_row: int) -> int:
+        return start_row
+
+    def _create_action_button(self) -> QPushButton:
+        button = QPushButton("Open")
+        button.clicked.connect(self._open_selected)
+        return button
+
+    def _field_label(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setProperty("role", "field")
+        label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        return label
 
     def _editable_line(self) -> QLineEdit:
         line = QLineEdit()
-        line.setMinimumHeight(CONTROL_HEIGHT)
+        line.setMinimumHeight(THEME_CONTROL_HEIGHT)
         return line
 
     def _magnifier_icon(self) -> QPixmap:
@@ -989,7 +1058,8 @@ class OpenInspectionRecipeDialog(QDialog):
         self.delete_button.setEnabled(True)
         self.path_open_button.setEnabled(True)
         self.path_open_button.setVisible(True)
-        self.wafer_panel.update_recipe(recipe)
+        if self.show_wafer:
+            self.wafer_panel.update_recipe(recipe)
 
     def _clear_details(self):
         self.inspection_edit.clear()
@@ -1115,7 +1185,8 @@ class OpenInspectionRecipeDialog(QDialog):
         recipe = self._current_recipe()
 
         menu = QMenu(self)
-        open_recipe = menu.addAction("Open Recipe\tEnter")
+        open_label = "Save\tEnter" if getattr(self, "save_mode", False) else "Open Recipe\tEnter"
+        open_recipe = menu.addAction(open_label)
         save_recipe = None
         if self._recipe_needs_save(recipe):
             save_recipe = menu.addAction("Save Recipe")
@@ -1167,7 +1238,7 @@ class OpenInspectionRecipeDialog(QDialog):
         check_image = self._column_check_image()
         menu = QMenu(self)
         menu.setStyleSheet(
-            "QMenu { background: #f6f4ea; border: 1px solid #8d8a82; font-family: Arial; font-size: 11px; }"
+            f"QMenu {{ background: {PALETTE['surface']}; border: 1px solid {PALETTE['line_dark']}; font-size: {TYPE['body']}px; }}"
             "QMenu::item { padding: 5px 22px 5px 4px; background: transparent; }"
             "QMenu::item:selected { background: #d7e4f8; }"
             "QMenu::separator { height: 1px; background: #c9c5bb; margin: 4px 6px; }"
@@ -1306,8 +1377,8 @@ class OpenInspectionRecipeDialog(QDialog):
         for place in self.places:
             button = QPushButton(place["name"])
             button.setIcon(self.style().standardIcon(QStyle.SP_DirIcon))
-            button.setIconSize(QSize(32, 32))
-            button.setMinimumHeight(72)
+            button.setIconSize(QSize(18, 18))
+            button.setMinimumHeight(48)
             button.setCheckable(True)
             button.setToolTip(place["path"])
             button.clicked.connect(lambda checked=False, selected=place: self._select_place(selected))

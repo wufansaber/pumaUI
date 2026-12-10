@@ -104,6 +104,7 @@ from .modules.recipe_lifecycle import (
     InsertComponentDialog,
     RecipeGenerationDialog,
     RecipeHistoryDialog,
+    OverwriteConfirmationDialog,
     RecipeImportDialog,
     SaveInspectionDialog,
 )
@@ -2619,38 +2620,12 @@ class PumaMainWindow(QMainWindow):
                 background: #cfcbc2;
                 border-right: 2px solid #77746c;
             }
-            QLabel#waferDrawerTitle {
-                color: #222222;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QPushButton#waferDrawerClose {
-                background: transparent;
-                border: 0;
-                padding: 2px;
-            }
-            QPushButton#waferDrawerClose:hover {
-                background: #cbc7bd;
-            }
             """
         )
 
         layout = QVBoxLayout(drawer)
         layout.setContentsMargins(8, 14, 6, 12)
         layout.setSpacing(8)
-        header = QHBoxLayout()
-        title = QLabel("Wafer Setup")
-        title.setObjectName("waferDrawerTitle")
-        header.addWidget(title)
-        header.addStretch(1)
-        close_button = QPushButton()
-        close_button.setObjectName("waferDrawerClose")
-        close_button.setIcon(self.style().standardIcon(QStyle.SP_TitleBarCloseButton))
-        close_button.setToolTip("Close Wafer menu")
-        close_button.setFixedSize(24, 24)
-        close_button.clicked.connect(lambda: self._set_wafer_drawer_expanded(False))
-        header.addWidget(close_button)
-        layout.addLayout(header)
 
         self.wafer_drawer_buttons = {}
         for label, arrow, route_key in (
@@ -2675,6 +2650,7 @@ class PumaMainWindow(QMainWindow):
         self.wafer_drawer_animation = QPropertyAnimation(drawer, b"maximumWidth", self)
         self.wafer_drawer_animation.setDuration(180)
         self.wafer_drawer_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.wafer_drawer_animation.valueChanged.connect(self._match_wafer_drawer_width)
         self.wafer_drawer_animation.finished.connect(self._finish_wafer_drawer_animation)
         drawer.hide()
         return drawer
@@ -2697,8 +2673,22 @@ class PumaMainWindow(QMainWindow):
         if expanded:
             self.wafer_drawer.show()
         self.wafer_drawer_animation.setStartValue(self.wafer_drawer.maximumWidth())
-        self.wafer_drawer_animation.setEndValue(148 if expanded else 0)
+        self.wafer_drawer_animation.setEndValue(self._navigation_panel_width() if expanded else 0)
         self.wafer_drawer_animation.start()
+
+    def _navigation_panel_width(self) -> int:
+        panel = getattr(self, "left_navigation", None)
+        if panel is not None:
+            fixed = panel.maximumWidth()
+            if 80 <= fixed < 10000:
+                return int(fixed)
+        return 148
+
+    def _match_wafer_drawer_width(self, value):
+        if not hasattr(self, "wafer_drawer"):
+            return
+        width = max(0, int(value))
+        self.wafer_drawer.setMinimumWidth(width)
 
     def _finish_wafer_drawer_animation(self):
         if not self._wafer_drawer_open:
@@ -4184,14 +4174,9 @@ class PumaMainWindow(QMainWindow):
         )
         overwrite_recipe_id = None
         if existing is not None:
-            overwrite = QMessageBox.question(
-                self,
-                "Overwrite Confirmation",
-                f"The inspection recipe '{target['inspection']}' already exists.\nOverwrite it?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if overwrite != QMessageBox.Yes:
+            overwrite = OverwriteConfirmationDialog(self)
+            overwrite_result = overwrite.exec() if hasattr(overwrite, "exec") else overwrite.exec_()
+            if overwrite_result != QDialog.Accepted:
                 return False
             overwrite_recipe_id = existing["id"]
         self._apply_save_inspection(
@@ -7059,7 +7044,17 @@ class PumaMainWindow(QMainWindow):
             self.recipe_store.update_preferences({"display_colors": dialog.result_scheme})
             self.statusBar().showMessage("Display color preferences updated", 5000)
 
+    def _sync_live_wafer_handling(self):
+        dialog = getattr(self, "_wafer_handling_dialog", None)
+        if dialog is None:
+            return
+        try:
+            self.wafer_runtime_state = dialog.result_state()
+        except RuntimeError:
+            self._wafer_handling_dialog = None
+
     def open_alignment_menu(self):
+        self._sync_live_wafer_handling()
         wafer_type = self._current_wafer_properties().get("type", "Patterned")
         if wafer_type == "Blank":
             QMessageBox.information(
@@ -7320,6 +7315,16 @@ class PumaMainWindow(QMainWindow):
         )
 
     def open_wafer_handling(self):
+        existing = getattr(self, "_wafer_handling_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    self._sync_live_wafer_handling()
+                    return existing
+            except RuntimeError:
+                self._wafer_handling_dialog = None
         preferences = self.recipe_store.get_preferences()
         config_path = self.recipe_store.path.with_name("config.xml")
         dialog = WaferHandlingDialog(
@@ -7334,7 +7339,10 @@ class PumaMainWindow(QMainWindow):
             ),
             config_laser_sensitive=self._config_laser_power_sensitive(),
         )
+        self._wafer_handling_dialog = dialog
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if getattr(self, "_wafer_handling_dialog", None) is dialog:
+            self._wafer_handling_dialog = None
         result_state = dialog.result_state()
         if result_state is not None:
             self.wafer_runtime_state = result_state

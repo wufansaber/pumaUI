@@ -81,6 +81,17 @@ class EndToEndWorkflowTests(unittest.TestCase):
         self.assertIn("Lot ID is required", errors)
         self.assertIn("Select at least one test to run", errors)
 
+    def test_lot_result_name_uses_the_config_character_limit(self):
+        recipe = self._valid_recipe()
+        setup = default_run_setup(recipe)
+        setup["lot_id"] = "L" * 65
+        errors = validate_run_setup(setup, recipe)
+        self.assertTrue(any("64" in item for item in errors))
+        recipe["_inspection_config"] = {"config_xml": {"ENABLE_EXTENDED_NAMES": "1"}}
+        setup["lot_id"] = "L" * 17
+        extended = validate_run_setup(setup, recipe)
+        self.assertTrue(any("16" in item for item in extended))
+
 
 if __name__ == "__main__":
     unittest.main()

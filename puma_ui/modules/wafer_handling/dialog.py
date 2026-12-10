@@ -375,6 +375,18 @@ class WaferHandlingDialog(QDialog):
             state["recovered_slot"] = self.recovered_slot
         return state
 
+    def _publish_runtime_state(self):
+        """Copy the chuck state to the main window while this dialog is still open."""
+        host = self.parent()
+        while host is not None and not hasattr(host, "wafer_runtime_state"):
+            host = host.parent()
+        if host is None:
+            return
+        host.wafer_runtime_state = self.result_state()
+        refresh = getattr(host, "_refresh_wafer_status", None)
+        if callable(refresh):
+            refresh()
+
     def _build_ui(self):
         self.setStyleSheet(
             """
@@ -959,6 +971,7 @@ class WaferHandlingDialog(QDialog):
         self.last_transfer_outcome = "Wafer ID Failure"
         self.operation_status.setText("Present")
         self._refresh_all()
+        self._publish_runtime_state()
 
     def _mock_wafer_id(self, port: int, slot: int) -> str:
         return semi_wafer_id(port, slot)
@@ -1055,6 +1068,7 @@ class WaferHandlingDialog(QDialog):
             final = "Aligned" if align else "Loaded"
             self.operation_status.setText(final)
             self._refresh_all()
+            self._publish_runtime_state()
             result = "Loaded and aligned wafer" if align else "Loaded wafer"
             self._set_status(f"{result} from Port {port}, Slot {slot}.")
 
@@ -1132,6 +1146,7 @@ class WaferHandlingDialog(QDialog):
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
         if self._terminate_operation_for_close():
+            self._publish_runtime_state()
             event.accept()
         else:
             event.ignore()
@@ -1155,6 +1170,7 @@ class WaferHandlingDialog(QDialog):
             self._prepare_simulated_alignment_image()
             self.operation_status.setText("Aligned")
             self._refresh_all()
+            self._publish_runtime_state()
             self._set_status("Wafer aligned. Simulated alignment image ready.")
 
         self._play_slot_animation(port, slot, ["Aligning"], finish)
@@ -1186,6 +1202,7 @@ class WaferHandlingDialog(QDialog):
             self.last_transfer_error = ""
             self.operation_status.setText("Unloaded")
             self._refresh_all()
+            self._publish_runtime_state()
             self._set_status("Wafer unloaded.")
 
         self._play_slot_animation(port, slot, ["Unloading"], finish)
@@ -1353,6 +1370,7 @@ class WaferHandlingDialog(QDialog):
             self.last_transfer_error = ""
             self.operation_status.setText("Unloaded")
             self._refresh_all()
+            self._publish_runtime_state()
             self._set_status(
                 f"Automatic wafer recovery stored slot {slot} and returned the wafer to Port {port}."
             )

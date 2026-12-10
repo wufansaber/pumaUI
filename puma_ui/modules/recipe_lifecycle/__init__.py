@@ -5,6 +5,7 @@ from .dialogs import (
     InspectionPropertiesDialog,
     RecipeGenerationDialog,
     RecipeHistoryDialog,
+    OverwriteConfirmationDialog,
     RecipeImportDialog,
     SaveInspectionDialog,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "InspectionPropertiesDialog",
     "RecipeGenerationDialog",
     "RecipeHistoryDialog",
+    "OverwriteConfirmationDialog",
     "RecipeImportDialog",
     "SaveInspectionDialog",
 ]

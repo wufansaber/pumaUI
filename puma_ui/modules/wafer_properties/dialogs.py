@@ -89,7 +89,16 @@ def canonical_darkness(value) -> str:
 
 
 def layer_display_text(layer) -> str:
-    return f"{layer['name']} [ {float(layer['laser_power_limit']):.5f} ]"
+    """Combo text for a layer. A missing power limit keeps the name alone."""
+    record = layer if isinstance(layer, dict) else {}
+    name = str(record.get("name", "")).strip()
+    limit = record.get("laser_power_limit")
+    if limit in (None, ""):
+        return name or "-"
+    try:
+        return f"{name} [ {float(limit):.5f} ]"
+    except (TypeError, ValueError):
+        return name or "-"
 
 
 def canonical_layer(value, layer_types) -> str:
@@ -490,10 +499,12 @@ class WaferPropertiesDialog(QDialog):
         self.layer_combo.blockSignals(True)
         self.layer_combo.clear()
         for layer in layers:
+            if not isinstance(layer, dict):
+                continue
             self.layer_combo.addItem(self._layer_text(layer), layer)
         match = next(
             (index for index in range(self.layer_combo.count())
-             if self.layer_combo.itemData(index).get("name") == selected_name),
+             if (self.layer_combo.itemData(index) or {}).get("name") == selected_name),
             0,
         )
         self.layer_combo.setCurrentIndex(match)
@@ -605,8 +616,11 @@ class WaferPropertiesDialog(QDialog):
             "laser_power_factor": factor_text,
             "layer": self.layer_combo.currentText(),
             "layer_types": [
-                deepcopy(self.layer_combo.itemData(index))
+                deepcopy(data)
                 for index in range(self.layer_combo.count())
+                if isinstance(data := self.layer_combo.itemData(index), dict)
+                and not data.get("unlisted")
+                and data.get("laser_power_limit") not in (None, "")
             ],
             "dark_wafer_auto_focus": self.dark_wafer_auto_focus.isChecked(),
             "wafer_darkness_level": self.dark_level_value.text(),
@@ -630,7 +644,10 @@ class LayerSettingDialog(QDialog):
         self.limit = QDoubleSpinBox()
         self.limit.setRange(0.0, 10.0)
         self.limit.setDecimals(7)
-        self.limit.setValue(float((layer or {}).get("laser_power_limit", 0.035)))
+        try:
+            self.limit.setValue(float((layer or {}).get("laser_power_limit", 0.035)))
+        except (TypeError, ValueError):
+            self.limit.setValue(0.035)
         layout.addWidget(self.limit, 1, 1)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -746,8 +763,13 @@ class EditLayerDatabaseDialog(QDialog):
         for layer in self.layers:
             row = self.table.rowCount()
             self.table.insertRow(row)
-            self.table.setItem(row, 0, QTableWidgetItem(layer["name"]))
-            self.table.setItem(row, 1, QTableWidgetItem(f"{float(layer['laser_power_limit']):.7f}"))
+            self.table.setItem(row, 0, QTableWidgetItem(str(layer.get("name", ""))))
+            limit = layer.get("laser_power_limit")
+            try:
+                limit_text = f"{float(limit):.7f}"
+            except (TypeError, ValueError):
+                limit_text = ""
+            self.table.setItem(row, 1, QTableWidgetItem(limit_text))
             if layer["name"] == selected_name:
                 selected_row = row
         self.table.blockSignals(False)

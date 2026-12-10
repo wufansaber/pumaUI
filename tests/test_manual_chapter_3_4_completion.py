@@ -62,8 +62,9 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         dialog.recipe_table.selectRow(0)
         process_events()
         self.assertEqual(dialog.name_edit.text(), "Recipe-B")
-        self.assertEqual(dialog.state_label.text(), "Incomplete")
+        self.assertIn("incomplete", dialog.state_label.text().lower())
         self.assertTrue(dialog.more_button.isEnabled())
+        self.assertFalse(hasattr(dialog, "wafer_panel"))
         click(visible_button(dialog, "Cancel"))
         self.assertEqual(dialog.result(), QDialog.Rejected)
 

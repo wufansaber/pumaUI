@@ -108,6 +108,23 @@ def config_tag(preferences, name: str, default: str = "0", config_path=None) -> 
     return value
 
 
+def extended_names_enabled(preferences=None, config_path=None) -> bool:
+    """ENABLE_EXTENDED_NAMES in config.xml.
+
+    1 limits a recipe name to 32 characters and a lot result name to 16.
+    0, or a missing tag, allows 80 and 64.
+    """
+    return config_tag(preferences, "ENABLE_EXTENDED_NAMES", "0", config_path) == "1"
+
+
+def recipe_name_limit(preferences=None, config_path=None) -> int:
+    return 32 if extended_names_enabled(preferences, config_path) else 80
+
+
+def lot_result_name_limit(preferences=None, config_path=None) -> int:
+    return 16 if extended_names_enabled(preferences, config_path) else 64
+
+
 def backup_more_lot_results_enabled(preferences=None, config_path=None) -> bool:
     """Return whether lot-result backup is on.
 
@@ -1487,8 +1504,15 @@ def apply_wafer_post_processing(
 
 def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
     errors = []
-    if not str(setup.get("lot_id", "")).strip():
+    lot_id = str(setup.get("lot_id", "")).strip()
+    if not lot_id:
         errors.append("Lot ID is required")
+    else:
+        preferences = recipe.get("_inspection_config") if isinstance(recipe, dict) else None
+        config_path = recipe.get("_config_path") if isinstance(recipe, dict) else None
+        limit = lot_result_name_limit(preferences, config_path)
+        if len(lot_id) > limit:
+            errors.append(f"Lot result names can contain at most {limit} characters.")
     available = set(_test_names(recipe))
     selected = [name for name in setup.get("selected_tests", []) if name in available]
     if not selected:

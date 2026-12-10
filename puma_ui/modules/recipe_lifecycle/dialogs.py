@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import re
 import tempfile
 from typing import Optional
 
@@ -21,14 +22,19 @@ from ...qt_compat import (
     QListWidget,
     QMenu,
     QMessageBox,
+    QDesktopServices,
     QPainter,
     QPen,
     QPixmap,
     QPrintDialog,
+    QRadioButton,
+    QSize,
+    QStyle,
+    QTextEdit,
+    QUrl,
     QPrinter,
     QPushButton,
     QSpinBox,
-    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
@@ -40,6 +46,7 @@ from ...qt_compat import (
 from ...recipe_store import RecipeStore
 from ...widgets import ClassicButton
 from ..wafer_post_processing import validate_wpp
+from .save_inspection_dialog import SaveInspectionDialog
 
 
 BASE_COMPONENT_NAMES = ["Wafer Layout", "Alignment", "Data Analysis", "Lot Plan"]
@@ -204,273 +211,97 @@ class RecipeGenerationDialog(QDialog):
         self.accept()
 
 
-class SaveInspectionDialog(QDialog):
-    def __init__(self, recipe: dict, *, save_copy: bool = False, derivative: bool = False, recipe_store=None, parent=None):
+class RecipeStatusInformationDialog(QDialog):
+    """Figure 3-130. Reasons a recipe is incomplete, nonoptimal, or valid with warnings."""
+
+    def __init__(self, heading: str, lines: list[str], parent=None):
         super().__init__(parent)
-        self.recipe_values = None
-        self.save_copy = save_copy
-        self.derivative = derivative
-        self.original_name = recipe.get("inspection", "New")
-        self.recipe_status = str(recipe.get("status", "Incomplete"))
-        self.recipe_state = str(recipe.get("state", "Recipe setup is incomplete."))
-        self.recipe_store = recipe_store
-        self.available_recipes = (
-            recipe_store.list_recipes() if recipe_store is not None else [deepcopy(recipe)]
+        self.detail_text = heading if not lines else heading + "\n" + "\n".join(lines)
+        self.setWindowTitle("Recipe Status Information")
+        self.setMinimumWidth(520)
+        self.setStyleSheet(
+            "QDialog { background: #fff6b8; }"
+            "QLabel { background: transparent; color: #16181c; }"
         )
-        self.setWindowTitle("Create Derivative Inspection" if derivative else "Save Inspection Recipe")
-        self.resize(780, 620)
-        self.setMinimumSize(700, 560)
-        self.setStyleSheet(_dialog_style().replace("#d8ead4", "#efede2"))
-
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 22, 26, 18)
-        layout.setSpacing(14)
-        form = QGridLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(10)
-
-        suggested = recipe.get("inspection", "New")
-        if save_copy:
-            suggested = f"{suggested}_Copy"
-        if derivative:
-            suggested = f"{suggested}_Derivative"
-        self.name_edit = QLineEdit(suggested)
-        self.device_edit = QLineEdit(recipe.get("device", "Device1"))
-        self.step_edit = QLineEdit(recipe.get("step", "Layer1"))
-        self.approval_combo = QComboBox()
-        self.approval_combo.addItems(["Engineering", "Production", "Development"])
-        self.approval_combo.setCurrentText(recipe.get("approval", "Engineering"))
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(["Normal", "Derivative", "Imported"])
-        self.type_combo.setCurrentText("Derivative" if derivative else recipe.get("recipe_type", "Normal"))
-        self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["All Recipes", "Normal", "FEM", "PWQ"])
-        self.filter_combo.setCurrentText(recipe.get("save_filter", "All Recipes"))
-        self.comments_edit = QLineEdit(recipe.get("comments", ""))
-        self.comments_edit.setPlaceholderText("Version, change reason, or operator note")
-
-        for row, (label, widget) in enumerate(
-            [
-                ("Inspection Name:", self.name_edit),
-                ("Device Name:", self.device_edit),
-                ("Layer / Step:", self.step_edit),
-                ("Approval:", self.approval_combo),
-                ("Recipe Type:", self.type_combo),
-                ("Recipe Filter:", self.filter_combo),
-                ("Comments:", self.comments_edit),
-            ]
-        ):
-            form.addWidget(QLabel(label), row, 0, alignment=Qt.AlignRight)
-            form.addWidget(widget, row, 1)
-        layout.addLayout(form)
-
-        browser = QGridLayout()
-        browser.addWidget(QLabel("Existing Devices"), 0, 0)
-        browser.addWidget(QLabel("Existing Steps"), 0, 1)
-        browser.addWidget(QLabel("Recipes at Device / Step"), 0, 2)
-        self.device_list = QListWidget()
-        self.step_list = QListWidget()
-        self.recipe_table = QTableWidget(0, 3)
-        self.recipe_table.setHorizontalHeaderLabels(["Inspection", "State", "Approval"])
-        self.recipe_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.recipe_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.recipe_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.recipe_table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.recipe_table.customContextMenuRequested.connect(self._show_recipe_operations)
-        self.recipe_table.itemSelectionChanged.connect(self._recipe_selected)
-        browser.addWidget(self.device_list, 1, 0)
-        browser.addWidget(self.step_list, 1, 1)
-        browser.addWidget(self.recipe_table, 1, 2)
-        browser.setColumnStretch(2, 2)
-        layout.addLayout(browser, 1)
-        self.device_list.currentTextChanged.connect(self._device_selected)
-        self.step_list.currentTextChanged.connect(self._step_selected)
-        self.filter_combo.currentTextChanged.connect(self._refresh_recipe_browser)
-        self._populate_devices(recipe.get("device", "Device1"), recipe.get("step", "Layer1"))
-
-        state_row = QHBoxLayout()
-        state_row.addWidget(QLabel("State:"))
-        self.state_label = QLabel(self.recipe_status)
-        self.state_label.setWordWrap(True)
-        state_row.addWidget(self.state_label, 1)
-        self.more_button = QPushButton("More")
-        self.more_button.setEnabled(self.recipe_status != "Valid")
-        self.more_button.clicked.connect(self._show_status_details)
-        state_row.addWidget(self.more_button)
-        layout.addLayout(state_row)
-
-        note = QLabel(
-            "The first alignment site or die origin must be reselected after saving."
-            if derivative
-            else "The recipe name, device, and process step identify the saved recipe."
+        layout.setContentsMargins(12, 8, 8, 12)
+        layout.setSpacing(4)
+        header = QHBoxLayout()
+        title = QLabel(heading)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: 700;")
+        header.addWidget(title, 1)
+        close = QPushButton("X")
+        close.setFixedSize(22, 22)
+        close.setToolTip("Close")
+        close.setStyleSheet(
+            "QPushButton { color: #c40000; background: transparent; border: none;"
+            " font-weight: 700; min-height: 18px; min-width: 18px; padding: 0; }"
         )
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        close.clicked.connect(self.accept)
+        header.addWidget(close, alignment=Qt.AlignTop)
+        layout.addLayout(header)
+        for line in lines:
+            bullet = QLabel(f"•  {line}")
+            bullet.setWordWrap(True)
+            layout.addWidget(bullet)
         layout.addStretch(1)
 
+
+class OverwriteConfirmationDialog(QDialog):
+    """Figure 3-131. Save overwrites the existing inspection recipe. Cancel leaves it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Overwrite Confirmation")
+        self.setFixedSize(460, 260)
+        self.setStyleSheet("QDialog { background: #e7e4dc; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        picture = QLabel()
+        picture.setPixmap(_overwrite_document_pixmap())
+        picture.setFixedSize(150, 130)
+        body.addWidget(picture, alignment=Qt.AlignTop)
+        message = QLabel("Overwrite existing\ninspection recipe?")
+        message.setAlignment(Qt.AlignCenter)
+        message.setStyleSheet("font-size: 13px;")
+        body.addWidget(message, 1)
+        layout.addLayout(body, 1)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        ok = QPushButton("Save")
-        ok.setFixedWidth(94)
-        ok.clicked.connect(self._accept)
+        save = QPushButton("Save")
+        save.setFixedSize(96, 32)
+        save.clicked.connect(self.accept)
         cancel = QPushButton("Cancel")
-        cancel.setFixedWidth(94)
+        cancel.setFixedSize(96, 32)
         cancel.clicked.connect(self.reject)
-        buttons.addWidget(ok)
+        buttons.addWidget(save)
+        buttons.addSpacing(12)
         buttons.addWidget(cancel)
+        buttons.addStretch(1)
         layout.addLayout(buttons)
 
-    def _populate_devices(self, selected_device: str, selected_step: str):
-        devices = sorted({str(item.get("device") or "Device1") for item in self.available_recipes})
-        if selected_device and selected_device not in devices:
-            devices.append(selected_device)
-        self.device_list.blockSignals(True)
-        self.device_list.clear()
-        self.device_list.addItems(devices)
-        matches = self.device_list.findItems(selected_device, Qt.MatchExactly)
-        if matches:
-            self.device_list.setCurrentItem(matches[0])
-        elif self.device_list.count():
-            self.device_list.setCurrentRow(0)
-        self.device_list.blockSignals(False)
-        self._populate_steps(self.device_list.currentItem().text() if self.device_list.currentItem() else selected_device, selected_step)
 
-    def _populate_steps(self, device: str, selected_step: str = ""):
-        steps = sorted({
-            str(item.get("step") or "Layer1")
-            for item in self.available_recipes if str(item.get("device") or "Device1") == device
-        })
-        if selected_step and selected_step not in steps:
-            steps.append(selected_step)
-        self.step_list.blockSignals(True)
-        self.step_list.clear()
-        self.step_list.addItems(steps)
-        matches = self.step_list.findItems(selected_step, Qt.MatchExactly)
-        if matches:
-            self.step_list.setCurrentItem(matches[0])
-        elif self.step_list.count():
-            self.step_list.setCurrentRow(0)
-        self.step_list.blockSignals(False)
-        self._refresh_recipe_browser()
-
-    def _device_selected(self, device: str):
-        if not device:
-            return
-        self.device_edit.setText(device)
-        self._populate_steps(device)
-
-    def _step_selected(self, step: str):
-        if step:
-            self.step_edit.setText(step)
-        self._refresh_recipe_browser()
-
-    def _filtered_recipes(self):
-        device = self.device_list.currentItem().text() if self.device_list.currentItem() else self.device_edit.text().strip()
-        step = self.step_list.currentItem().text() if self.step_list.currentItem() else self.step_edit.text().strip()
-        recipe_filter = self.filter_combo.currentText()
-        return [
-            item for item in self.available_recipes
-            if str(item.get("device") or "Device1") == device
-            and str(item.get("step") or "Layer1") == step
-            and (
-                recipe_filter == "All Recipes"
-                or str(item.get("recipe_type") or "Normal") == recipe_filter
-            )
-        ]
-
-    def _refresh_recipe_browser(self):
-        rows = self._filtered_recipes()
-        self.recipe_table.setRowCount(len(rows))
-        for row, recipe in enumerate(rows):
-            name = QTableWidgetItem(str(recipe.get("inspection") or ""))
-            name.setData(Qt.UserRole, recipe.get("id"))
-            self.recipe_table.setItem(row, 0, name)
-            self.recipe_table.setItem(row, 1, QTableWidgetItem(str(recipe.get("status") or "Incomplete")))
-            self.recipe_table.setItem(row, 2, QTableWidgetItem(str(recipe.get("approval") or "Engineering")))
-
-    def _recipe_selected(self):
-        row = self.recipe_table.currentRow()
-        if row < 0:
-            return
-        name = self.recipe_table.item(row, 0).text()
-        recipe = next((item for item in self._filtered_recipes() if item.get("inspection") == name), None)
-        if recipe is None:
-            return
-        self.name_edit.setText(name)
-        self.recipe_status = str(recipe.get("status") or "Incomplete")
-        self.recipe_state = str(recipe.get("state") or "")
-        self.state_label.setText(self.recipe_status)
-        self.more_button.setEnabled(self.recipe_status != "Valid")
-
-    def _show_recipe_operations(self, position):
-        if self.recipe_table.currentRow() < 0:
-            return
-        menu = QMenu(self)
-        select = menu.addAction("Save Recipe")
-        path = menu.addAction("Open in Explorer")
-        refresh = menu.addAction("Refresh")
-        delete = menu.addAction("Delete")
-        action = menu.exec(self.recipe_table.viewport().mapToGlobal(position)) if hasattr(menu, "exec") else menu.exec_(self.recipe_table.viewport().mapToGlobal(position))
-        if action == select:
-            self._recipe_selected()
-            self.name_edit.setFocus()
-        elif action == path:
-            device = self.device_edit.text().strip()
-            step = self.step_edit.text().strip()
-            QMessageBox.information(self, "Recipe Path", f"Local Recipes / {device} / {step}")
-        elif action == refresh:
-            if self.recipe_store is not None:
-                self.available_recipes = self.recipe_store.list_recipes()
-            self._populate_devices(self.device_edit.text().strip(), self.step_edit.text().strip())
-        elif action == delete:
-            row = self.recipe_table.currentRow()
-            recipe_id = self.recipe_table.item(row, 0).data(Qt.UserRole)
-            answer = QMessageBox.question(
-                self,
-                "Delete Confirmation",
-                "Delete the selected inspection recipe?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if answer == QMessageBox.Yes and recipe_id and self.recipe_store is not None:
-                self.recipe_store.delete_recipe(recipe_id)
-                self.available_recipes = self.recipe_store.list_recipes()
-                self._populate_devices(self.device_edit.text().strip(), self.step_edit.text().strip())
-
-    def _show_status_details(self):
-        QMessageBox.information(
-            self,
-            "Recipe Status Information",
-            self.recipe_state or "Recipe setup is incomplete.",
-        )
-
-    def _accept(self):
-        name = self.name_edit.text().strip()
-        device = self.device_edit.text().strip()
-        step = self.step_edit.text().strip()
-        if not name or not device or not step:
-            QMessageBox.warning(self, "Save Inspection Recipe", "Inspection, Device, and Layer are required.")
-            return
-        if name.startswith("_") and (self.save_copy or self.derivative or name != self.original_name):
-            QMessageBox.warning(
-                self,
-                "Save Inspection Recipe",
-                "Inspection names cannot start with an underscore because that prefix is reserved for default files.",
-            )
-            return
-        if len(name) > 80:
-            QMessageBox.warning(self, "Save Inspection Recipe", "Inspection names can contain at most 80 characters.")
-            return
-        self.recipe_values = {
-            "inspection": name,
-            "device": device,
-            "step": step,
-            "approval": self.approval_combo.currentText(),
-            "recipe_type": self.type_combo.currentText(),
-            "save_filter": self.filter_combo.currentText(),
-            "comments": self.comments_edit.text().strip(),
-        }
-        self.accept()
+def _overwrite_document_pixmap() -> QPixmap:
+    pixmap = QPixmap(140, 120)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor("#8a8680"), 1))
+    painter.setBrush(QColor("#f7f7f5"))
+    painter.drawRoundedRect(18, 8, 78, 96, 2, 2)
+    painter.setPen(QPen(QColor("#b9b6ae"), 1))
+    for offset in range(18, 90, 7):
+        painter.drawLine(28, offset, 84, offset)
+    painter.setPen(QPen(QColor("#c4a15a"), 2))
+    painter.setBrush(QColor("#e6c36a"))
+    painter.drawLine(96, 78, 124, 96)
+    painter.drawEllipse(112, 88, 16, 10)
+    painter.end()
+    return pixmap
 
 
 class InspectionPropertiesDialog(QDialog):
