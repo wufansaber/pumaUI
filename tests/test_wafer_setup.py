@@ -92,6 +92,8 @@ from puma_ui.modules.wafer_alignment.dialogs import (
     AlignmentImagingModeDialog,
     AlignmentMenuDialog,
     AlignmentParametersDialog,
+    AlignmentRunDialog,
+    LowMagDieCornerImageDialog,
     AlignmentSettingsDialog,
     AlignmentSiteImageDialog,
     BFAlignmentParametersDialog,
@@ -3785,6 +3787,202 @@ EndOfFile;
         self.assertTrue(existing.align_wafer_button.isEnabled())
         self.assertTrue(existing.qualify_button.isEnabled())
         self.assertTrue(existing.manual_button.isEnabled())
+
+    def test_registration_failure_offers_die_origin_only_when_manual_alignment_is_enabled(self):
+        def fail_registration(dialog):
+            dialog.simulate_registration_failure.setChecked(True)
+            return QDialog.Accepted
+
+        disabled = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "_manual_alignment_enabled": False,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+        ) as question, patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.warning",
+        ) as warning:
+            disabled._align_wafer()
+        question.assert_not_called()
+        self.assertEqual(warning.call_args.args[1], "Alignment Failed")
+        self.assertIn("did not match the die corner image", warning.call_args.args[2])
+        self.assertIsNone(disabled.alignment_result)
+
+        enabled = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "_manual_alignment_enabled": True,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+            return_value=QMessageBox.No,
+        ) as question, patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.warning",
+        ) as warning:
+            enabled._align_wafer()
+        self.assertEqual(question.call_args.args[1], "Registration Failed")
+        self.assertIn("manually selecting the die corner", question.call_args.args[2])
+        self.assertEqual(warning.call_args.args[1], "Alignment Failed")
+        self.assertIsNone(enabled.alignment_result)
+
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ), patch.object(LowMagDieCornerImageDialog, "exec", return_value=QDialog.Accepted):
+            enabled._align_wafer()
+        self.assertTrue(enabled.alignment_result["aligned"])
+        self.assertTrue(enabled.alignment_result["manual_registration"])
+        self.assertNotIn("temporary_alignment", enabled.alignment_result)
+        self.assertEqual(enabled.result(), QDialog.Accepted)
+
+    def test_registration_die_origin_is_stored_for_the_rest_of_the_lot(self):
+        from puma_ui.modules.run_control.models import (
+            clear_temporary_alignment,
+            current_temporary_alignment,
+            recipe_alignment_without_temporary,
+        )
+
+        def fail_registration(dialog):
+            dialog.simulate_registration_failure.setChecked(True)
+            return QDialog.Accepted
+
+        def mark_origin(dialog):
+            dialog.marked_position = (40.0, 22.0)
+            return QDialog.Accepted
+
+        clear_temporary_alignment()
+        held = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "mode": "DF",
+            "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
+            "_manual_alignment_enabled": True,
+            "_temporary_alignment_enabled": False,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ), patch.object(LowMagDieCornerImageDialog, "exec", mark_origin):
+            held._align_wafer()
+        self.assertNotIn("temporary_die_origin", held.alignment_result)
+        self.assertIsNone(current_temporary_alignment())
+
+        def yes_failed(dialog):
+            seen["title"] = dialog.windowTitle()
+            seen["text"] = " ".join(label.text() for label in dialog.findChildren(QLabel))
+            seen["countdown"] = dialog.countdown.text()
+            dialog.choice = "yes"
+            return QDialog.Accepted
+
+        def no_failed(dialog):
+            dialog.choice = "no"
+            return QDialog.Accepted
+
+        seen = {}
+        declined = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "mode": "DF",
+            "_manual_alignment_enabled": True,
+            "_temporary_alignment_enabled": True,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog.exec",
+            no_failed,
+        ), patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.warning",
+        ) as warning, patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+        ) as question:
+            declined._align_wafer()
+        question.assert_not_called()
+        self.assertEqual(warning.call_args.args[1], "Alignment Failed")
+        self.assertIsNone(current_temporary_alignment())
+
+        cancelled = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "mode": "DF",
+            "_manual_alignment_enabled": True,
+            "_temporary_alignment_enabled": True,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog.exec",
+            yes_failed,
+        ), patch.object(AutoSiteAlignmentParametersDialog, "exec", return_value=QDialog.Rejected):
+            cancelled._align_wafer()
+        self.assertIn("cancelled", cancelled.windowTitle().lower())
+        self.assertIsNone(current_temporary_alignment())
+
+        stored = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "mode": "DF",
+            "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
+            "_manual_alignment_enabled": True,
+            "_temporary_alignment_enabled": True,
+        })
+        with patch.object(AlignmentRunDialog, "exec", fail_registration), patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog.exec",
+            yes_failed,
+        ), patch.object(AutoSiteAlignmentParametersDialog, "exec", return_value=QDialog.Accepted):
+            stored._align_wafer()
+        self.assertEqual(seen["title"], "Alignment Failed")
+        self.assertIn("Alignment failed with registration error.", seen["text"])
+        self.assertIn("Temporary Manual Alignment", seen["text"])
+        self.assertIn("next wafer in the lot", seen["text"])
+        self.assertIn("20 seconds", seen["countdown"])
+        self.assertEqual(stored.alignment_result["pixel_size"], "SL610")
+        self.assertEqual(stored.alignment_result["alignment_channel"], "3 (Center)")
+        self.assertEqual(stored.alignment_result["optics_to_use"], "User defined")
+        self.assertTrue(stored.alignment_result["keep_old_wafer_center"])
+        self.assertIn("Alignment screen", stored.windowTitle())
+        self.assertNotEqual(stored.result(), QDialog.Accepted)
+        self.assertEqual(stored.alignment_result["site_coordinates"], [[-1800.0, 1200.0], [-800.0, 1200.0]])
+        saved = recipe_alignment_without_temporary(stored.alignment_result)
+        self.assertNotIn("temporary_alignment", saved)
+        self.assertEqual(saved["site_coordinates"], [[-1800.0, 1200.0], [-800.0, 1200.0]])
+        runtime = current_temporary_alignment()
+        self.assertEqual(runtime["pixel_size"], "SL610")
+        self.assertEqual(runtime["channel"], "3 (Center)")
+        self.assertEqual(runtime["source"], "temporary_manual_alignment")
+        self.assertTrue(runtime["alignment_image_saved"])
+        self.assertTrue(runtime["keep_old_wafer_center"])
+        clear_temporary_alignment()
+
+    def test_manual_alignment_alert_uses_stored_sites_and_keeps_the_first_site(self):
+        menu = AlignmentMenuDialog(alignment_state={
+            "sites_defined": True,
+            "mode": "DF",
+            "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
+            "site_images": ["Sim Cross Mark 1 (DF)", "Sim Cross Mark 2 (DF)"],
+            "_manual_alignment_enabled": True,
+            "_alignment_failed": True,
+        })
+        with patch(
+            "puma_ui.modules.wafer_alignment.dialogs.QMessageBox.question",
+            return_value=QMessageBox.No,
+        ) as question:
+            menu._open_manual_alignment()
+        self.assertEqual(question.call_args.args[1], "Manual Alignment")
+        self.assertIn("will not be saved to the inspection file", question.call_args.args[2])
+        self.assertIn("Do you want to proceed?", question.call_args.args[2])
+        self.assertIsNone(menu.alignment_result)
+
+        dialog = SelectAlignmentSitesDialog(
+            "DF",
+            existing_sites=[[-1800.0, 1200.0], [-800.0, 1200.0]],
+            existing_images=["Sim Cross Mark 1 (DF)", "Sim Cross Mark 2 (DF)"],
+            manual_alignment=True,
+        )
+        self.assertEqual(dialog.wafer_view.stage_position, (-1800.0, 1200.0))
+        dialog._next_site()
+        self.assertEqual(dialog.current_site_index, 1)
+        self.assertEqual(dialog.marked_sites[0], (-1800.0, 1200.0))
+        self.assertEqual(dialog.wafer_view.stage_position, (-800.0, 1200.0))
+        dialog.current_site_index = 0
+        dialog._set_stage_position(-1800.0, 1200.0)
+        dialog._mark_site()
+        self.assertEqual(dialog.current_site_index, 1)
+        self.assertFalse(dialog.sites_changed)
+        dialog._next_site()
+        self.assertTrue(dialog.aligned)
+        self.assertIn("Click Finish", dialog.instruction_label.text())
 
     def test_auto_site_reselection_uses_the_existing_sites_prompt(self):
         dialog = AlignmentMenuDialog(alignment_state={"sites_defined": True})

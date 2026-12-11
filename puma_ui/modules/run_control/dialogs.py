@@ -50,7 +50,11 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ..wafer_alignment.dialogs import AlignmentMenuDialog, LowMagDieCornerImageDialog
+from ..wafer_alignment.dialogs import (
+    AlignmentMenuDialog,
+    AutoSiteAlignmentParametersDialog,
+    LowMagDieCornerImageDialog,
+)
 from ..lot_plan import lot_plan_runtime_permissions
 from .models import (
     apply_high_defect_abort,
@@ -63,6 +67,10 @@ from .models import (
     format_elapsed,
     generate_inspection_result,
     manual_alignment_enabled,
+    current_temporary_alignment,
+    recipe_alignment_without_temporary,
+    remember_temporary_alignment,
+    temporary_alignment_enabled,
     matching_result_ids,
     transfer_prerequisite_errors,
     validate_run_setup,
@@ -929,24 +937,34 @@ class AbortRunDialog(QDialog):
 class AlignmentFailedDialog(QDialog):
     """Prompt shown when automatic alignment or registration fails during a run."""
 
-    def __init__(self, parent=None, *, kind="alignment", seconds=60):
+    def __init__(self, parent=None, *, kind="alignment", seconds=None, temporary=False):
         super().__init__(parent)
+        self.temporary = bool(temporary)
         self.kind = "registration" if kind == "registration" else "alignment"
         self.choice = ""
+        if seconds is None:
+            seconds = 20 if self.temporary else 25
         self.remaining = max(1, int(seconds))
         self._timer_stopped = False
-        self.setWindowTitle("Registration Failed" if self.kind == "registration" else "Alignment Failed")
+        self.setWindowTitle("Alignment Failed" if self.temporary or self.kind != "registration" else "Registration Failed")
         self.setMinimumWidth(460)
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 12)
         root.setSpacing(12)
-        action = "Manual Registration" if self.kind == "registration" else "Manual Alignment"
-        failed = "Registration failed." if self.kind == "registration" else "Alignment failed."
-        message = QLabel(
-            f"{failed}\n"
-            f"Would you like to perform {action}?\n"
-            "No will unload the wafer and continue with next wafer."
-        )
+        if self.temporary:
+            message = QLabel(
+                "Alignment failed with registration error.\n"
+                "Would you like to perform Temporary Manual Alignment and reuse\n"
+                "the alignment results to align the next wafer in the lot?"
+            )
+        else:
+            action = "Manual Registration" if self.kind == "registration" else "Manual Alignment"
+            failed = "Registration failed." if self.kind == "registration" else "Alignment failed."
+            message = QLabel(
+                f"{failed}\n"
+                f"Would you like to perform {action}?\n"
+                "No will unload the wafer and continue with next wafer."
+            )
         message.setWordWrap(True)
         root.addWidget(message)
         buttons = QHBoxLayout()
@@ -1352,6 +1370,12 @@ class RunStatusDialog(QDialog):
         started = getattr(self, "_repeat_started", None)
         if started is not None:
             result["duration"] = format_elapsed(time.monotonic() - started)
+        captured = self.setup.get("temporary_alignment_captured")
+        applied = self.setup.get("temporary_alignment")
+        if isinstance(captured, dict) and captured:
+            result["temporary_alignment"] = deepcopy(captured)
+        elif isinstance(applied, dict) and applied:
+            result["temporary_alignment"] = deepcopy(applied)
         self.results.append(result)
         return result
 
@@ -1562,16 +1586,58 @@ class RunStatusDialog(QDialog):
             )
         )
 
+    def _temporary_alignment_allowed(self):
+        preferences = self.recipe.get("_inspection_config")
+        config_path = self.recipe.get("_config_path")
+        if preferences or config_path:
+            return temporary_alignment_enabled(preferences, config_path)
+        return bool(self.setup.get("temporary_alignment_enabled", False))
+
+    def _apply_temporary_alignment(self):
+        """Reuse a die origin captured earlier in this lot. The recipe is not changed."""
+        if not self._temporary_alignment_allowed():
+            return False
+        stored = current_temporary_alignment(
+            self.setup.get("lot_id", ""),
+            self.recipe.get("inspection") or self.recipe.get("id") or "",
+        )
+        if not stored:
+            return False
+        self.setup["temporary_alignment"] = stored
+        self.setup["manual_recovery"] = {
+            "kind": "registration",
+            "saved_to_recipe": False,
+            "temporary_alignment": True,
+        }
+        self._append_log(
+            "Temporary alignment parameters stored for this lot were used. "
+            "The recipe alignment image was not changed."
+        )
+        self.message.setText("Temporary alignment applied; inspection continues.")
+        return True
+
     def _recover_startup_failure(self):
         failure = str(self.setup.get("simulate_failure", "")).strip().lower()
         if failure not in ("alignment", "registration"):
             return True
+        if failure == "registration" and self._apply_temporary_alignment():
+            return True
         label = "wafer alignment" if failure == "alignment" else "wafer registration"
         if not self._manual_alignment_allowed():
-            return self._record_startup_failure(
+            return self._unload_failed_wafer(
                 label,
-                "Manual recovery is disabled (DO_MANUAL_ALIGNMENT = 0)",
+                not_inspected=True,
+                detail="Manual recovery is disabled (DO_MANUAL_ALIGNMENT = 0).",
             )
+        if failure == "registration" and self._temporary_alignment_allowed():
+            prompt = AlignmentFailedDialog(self, temporary=True)
+            if _exec(prompt) != QDialog.Accepted or prompt.choice != "yes":
+                return self._unload_failed_wafer(label)
+            if not self._begin_temporary_alignment():
+                return self._unload_failed_wafer(label)
+            self.message.setText("Temporary manual alignment completed; inspection continues.")
+            self._append_log(self.message.text())
+            return True
         prompt = AlignmentFailedDialog(self, kind=failure)
         if _exec(prompt) != QDialog.Accepted or prompt.choice != "yes":
             return self._unload_failed_wafer(label)
@@ -1579,6 +1645,75 @@ class RunStatusDialog(QDialog):
             return self._unload_failed_wafer(label)
         self.message.setText(f"Manual {label} completed; inspection continues.")
         self._append_log(self.message.text())
+        return True
+
+    def _begin_temporary_alignment(self):
+        """Registration failure: parameters, then the Alignment screen.
+
+        Cancel stops the process. OK opens Alignment. Results are kept with
+        the lot result and reused for the same inspection later in the job.
+        The inspection recipe file is not changed.
+        """
+        optics_defined = any(
+            isinstance(test, dict) and test.get("mode") not in (None, "", "No Test")
+            for test in self.recipe.get("tests") or []
+        )
+        parameters = AutoSiteAlignmentParametersDialog(
+            self,
+            test_optics_defined=optics_defined,
+        )
+        if _exec(parameters) != QDialog.Accepted:
+            self._append_log("Temporary alignment cancelled.")
+            return False
+        use_primary = bool(parameters.production_optics.isChecked())
+        stored_alignment = deepcopy(self.recipe.get("alignment") or {})
+        mode = str(stored_alignment.get("mode") or "DF").strip().upper()
+        if mode not in {"DF", "BF"}:
+            mode = "DF"
+        screen = AlignmentMenuDialog(
+            self,
+            {
+                **stored_alignment,
+                "mode": mode,
+                "_manual_alignment_enabled": True,
+                "_alignment_failed": True,
+                "_registration_failed": True,
+                "_temporary_alignment_enabled": True,
+                "pixel_size": parameters.pixel_size.currentText(),
+                "alignment_channel": parameters.channel.currentText(),
+            },
+        )
+        screen.setWindowTitle("Alignment")
+        _exec(screen)
+        recovered = bool((screen.alignment_result or {}).get("aligned"))
+        if (self.recipe.get("alignment") or {}) != stored_alignment:
+            self.recipe["alignment"] = deepcopy(stored_alignment)
+        if not recovered:
+            self._append_log("Temporary alignment stopped before the wafer was aligned.")
+            return False
+        payload = {
+            "source": "temporary_manual_alignment",
+            "inspection": str(self.recipe.get("inspection") or self.recipe.get("id") or ""),
+            "alignment_image_saved": True,
+            "pixel_size": parameters.pixel_size.currentText(),
+            "channel": parameters.channel.currentText(),
+            "optics_to_use": "Primary Production Test" if use_primary else "User defined",
+            "primary_production_test": parameters.production_test.currentText() if use_primary else "",
+            "keep_old_wafer_center": bool(parameters.keep_center.isChecked()),
+            "alignment": recipe_alignment_without_temporary(screen.alignment_result),
+        }
+        remember_temporary_alignment(payload, self.setup.get("lot_id", ""))
+        self.setup["temporary_alignment_captured"] = payload
+        self.setup["manual_recovery"] = {
+            "kind": "registration",
+            "saved_to_recipe": False,
+            "temporary_alignment": True,
+            "stored_in_lot_result": True,
+        }
+        self._append_log(
+            "Temporary alignment results stored for this inspection. "
+            "Subsequent wafers in the job queue use these results."
+        )
         return True
 
     def _begin_manual_recovery(self, failure):
@@ -1593,27 +1728,59 @@ class RunStatusDialog(QDialog):
                     "The selected recipe has no stored alignment sites.",
                 )
                 return False
+            mode = str(stored_alignment.get("mode") or "DF").strip().upper()
+            if mode not in {"DF", "BF"}:
+                mode = "DF"
             dialog = AlignmentMenuDialog(
                 self,
-                {**stored_alignment, "_start_manual_alignment": True},
+                {
+                    **stored_alignment,
+                    "mode": mode,
+                    "_start_manual_alignment": True,
+                    "_manual_alignment_enabled": True,
+                    "_alignment_failed": True,
+                },
             )
             _exec(dialog)
             recovered = bool((dialog.alignment_result or {}).get("aligned"))
         else:
             proceed = QMessageBox.question(
                 self,
-                "Manual Registration Alert",
-                "The manual die origin will not be saved to the inspection file.\n\n"
-                "Continue with manual registration?",
+                "Registration Failed",
+                "Registration part of the alignment process failed.\n"
+                "Do you want to ignore it by manually selecting the die corner?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes,
             )
             if proceed != QMessageBox.Yes:
+                QMessageBox.warning(
+                    self,
+                    "Alignment Failed",
+                    "Registration part of the alignment process failed. "
+                    "The acquired die corner image did not match the die corner image stored in the recipe.",
+                )
                 return False
             self._enable_remote_optics()
             dialog = LowMagDieCornerImageDialog("Select Die Origin", self)
             dialog.setWindowTitle("Manual Wafer Registration - Select Die Origin")
             recovered = _exec(dialog) == QDialog.Accepted
+            if recovered and self._temporary_alignment_allowed():
+                origin = getattr(dialog, "marked_position", None)
+                view = getattr(dialog, "image_view", None)
+                if origin is None and view is not None:
+                    origin = tuple(view.crosshair_position)
+                payload = {
+                    "source": "manual_registration",
+                    "alignment_image_saved": True,
+                    "die_origin": (
+                        [float(origin[0]), float(origin[1])] if origin is not None else None
+                    ),
+                }
+                remember_temporary_alignment(payload, self.setup.get("lot_id", ""))
+                self.setup["temporary_alignment_captured"] = dict(payload)
+                self._append_log(
+                    "Manual die origin stored temporarily for the remaining wafers in this lot."
+                )
         if recovered and (self.recipe.get("alignment") or {}) != stored_alignment:
             self.recipe["alignment"] = deepcopy(stored_alignment)
         if recovered:
@@ -1635,17 +1802,22 @@ class RunStatusDialog(QDialog):
                 return
             parent = parent.parent() if hasattr(parent, "parent") else None
 
-    def _unload_failed_wafer(self, label):
+    def _unload_failed_wafer(self, label, *, not_inspected=False, detail=""):
         result = generate_inspection_result(
             self.recipe,
             self.setup,
             repeat_index=self.current_repeat,
             status="Failed",
         )
-        result["failure_reason"] = (
-            f"Automatic {label} failed. The wafer was unloaded. "
-            "Correct the problem and run the inspection again."
-        )
+        reason = f"Automatic {label} failed. The wafer was unloaded"
+        if not_inspected:
+            reason += " and not inspected"
+        reason += "."
+        if detail:
+            reason += f" {detail}"
+        else:
+            reason += " Correct the problem and run the inspection again."
+        result["failure_reason"] = reason
         result["run_log"].append({
             "time": result.get("created", ""),
             "level": "Error",

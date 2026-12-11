@@ -46,6 +46,9 @@ from .modules.run_control import (
     generate_inspection_result,
     job_execution_plan,
     lot_wafer_statistics,
+    manual_alignment_enabled,
+    recipe_alignment_without_temporary,
+    temporary_alignment_enabled,
     run_reference_results,
 )
 from .modules.run_control.setup_view import (
@@ -7083,8 +7086,10 @@ class PumaMainWindow(QMainWindow):
         alignment_state["_test_optics_defined"] = any(
             test.get("mode") != "No Test" for test in self.current_recipe.get("tests", [])
         )
-        alignment_state["_manual_alignment_enabled"] = bool(
-            self.current_recipe.get("manual_alignment_enabled", False)
+        config_path = self.recipe_store.path.with_name("config.xml")
+        alignment_state["_manual_alignment_enabled"] = manual_alignment_enabled(
+            self.recipe_store.get_preferences(),
+            config_path,
         )
         alignment_state["_alignment_failed"] = bool(
             self.current_recipe.get("alignment_failed", False)
@@ -7092,15 +7097,18 @@ class PumaMainWindow(QMainWindow):
         alignment_state["_registration_failed"] = (
             self.current_recipe.get("alignment_failure_kind") == "registration"
         )
-        alignment_state["_temporary_alignment_enabled"] = bool(
-            self.current_recipe.get("temporary_alignment_enabled", False)
+        alignment_state["_temporary_alignment_enabled"] = temporary_alignment_enabled(
+            self.recipe_store.get_preferences(),
+            config_path,
         )
         alignment_state["_orientation"] = self._active_orientation_key(self.current_recipe)
         alignment = AlignmentMenuDialog(alignment_state=alignment_state)
 
         def apply_alignment(page):
             if page.alignment_result:
-                self.current_recipe["alignment"] = dict(page.alignment_result)
+                self.current_recipe["alignment"] = recipe_alignment_without_temporary(
+                    page.alignment_result
+                )
                 self._store_active_orientation_setup(self.current_recipe)
                 self.wafer_runtime_state["wafer_aligned"] = bool(
                     page.alignment_result.get("aligned")

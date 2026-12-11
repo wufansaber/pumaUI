@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +29,9 @@ from puma_ui.modules.run_control import (
     backup_more_lot_results_enabled,
     default_run_setup,
     manual_alignment_enabled,
+    clear_temporary_alignment,
+    current_temporary_alignment,
+    temporary_alignment_enabled,
     wafer_presence_from_runtime,
 )
 from puma_ui.modules.run_control.dialogs import AlignmentFailedDialog, RunLotResultsDialog
@@ -1523,6 +1527,10 @@ class LotPlanTests(unittest.TestCase):
         self.assertFalse(manual_alignment_enabled({"DO_MANUAL_ALIGNMENT": "0"}))
         self.assertTrue(manual_alignment_enabled({"config_xml": {"DO_MANUAL_ALIGNMENT": "1"}}))
 
+        default_prompt = AlignmentFailedDialog()
+        self.assertIn("25 seconds", default_prompt.countdown.text())
+        default_prompt.close()
+
         prompt = AlignmentFailedDialog(seconds=60)
         self.assertEqual(prompt.windowTitle(), "Alignment Failed")
         prompt_text = " ".join(label.text() for label in prompt.findChildren(QLabel))
@@ -1582,8 +1590,11 @@ class LotPlanTests(unittest.TestCase):
         accepted.choice = "yes"
         accepted.exec = lambda: QDialog.Accepted
 
+        captured = {}
+
         class FakeMenu:
             def __init__(self, *_args, **_kwargs):
+                captured["args"] = _args
                 self.alignment_result = {"aligned": True, "site_coordinates": [[9, 9]]}
 
             def exec(self):
@@ -1595,6 +1606,10 @@ class LotPlanTests(unittest.TestCase):
         ):
             recovered = dialog._recover_startup_failure()
         self.assertTrue(recovered)
+        self.assertEqual(captured["args"][1]["mode"], "DF")
+        self.assertTrue(captured["args"][1]["_start_manual_alignment"])
+        self.assertTrue(captured["args"][1]["_manual_alignment_enabled"])
+        self.assertTrue(captured["args"][1]["_alignment_failed"])
         self.assertTrue(host.optics_enabled)
         self.assertFalse(dialog.setup["manual_recovery"]["saved_to_recipe"])
         self.assertEqual(recipe["alignment"], stored)
@@ -1621,6 +1636,205 @@ class LotPlanTests(unittest.TestCase):
         self.assertFalse(recovered)
         self.assertEqual(dialog.results[-1]["status"], "Failed")
         self.assertIn("DO_MANUAL_ALIGNMENT = 0", dialog.results[-1]["failure_reason"])
+        self.assertIn("not inspected", dialog.results[-1]["failure_reason"])
+        self.assertIn("unloaded", dialog.results[-1]["failure_reason"])
+
+    def test_temporary_alignment_is_reused_for_later_wafers_in_the_lot(self):
+        self.assertFalse(temporary_alignment_enabled({}))
+        self.assertFalse(temporary_alignment_enabled({
+            "STORE_MANUAL_ALIGNMENT_INFO_FOR_MULTI_WAFERS_LOT": "0",
+        }))
+        self.assertTrue(temporary_alignment_enabled({
+            "config_xml": {"STORE_MANUAL_ALIGNMENT_INFO_FOR_MULTI_WAFERS_LOT": "1"},
+        }))
+        temporary_prompt = AlignmentFailedDialog(temporary=True)
+        temporary_text = " ".join(label.text() for label in temporary_prompt.findChildren(QLabel))
+        self.assertEqual(temporary_prompt.windowTitle(), "Alignment Failed")
+        self.assertIn("Alignment failed with registration error.", temporary_text)
+        self.assertIn("Temporary Manual Alignment", temporary_text)
+        self.assertIn("next wafer in the lot", temporary_text)
+        self.assertIn("20 seconds", temporary_prompt.countdown.text())
+        temporary_prompt._stop()
+        self.assertEqual(temporary_prompt.countdown.text(), "Automatic unload is stopped.")
+        plain = AlignmentFailedDialog()
+        plain_text = " ".join(label.text() for label in plain.findChildren(QLabel))
+        self.assertIn("25 seconds", plain.countdown.text())
+        self.assertNotIn("Temporary Manual Alignment", plain_text)
+        clear_temporary_alignment()
+
+        recipe = {
+            "id": "temp-align",
+            "inspection": "Temporary",
+            "tests": [{"name": "Test 1", "mode": "Random"}],
+            "alignment": {
+                "sites_defined": True,
+                "mode": "DF",
+                "site_coordinates": [[-1800.0, 1200.0], [-800.0, 1200.0]],
+            },
+            "_inspection_config": {
+                "DO_MANUAL_ALIGNMENT": "1",
+                "STORE_MANUAL_ALIGNMENT_INFO_FOR_MULTI_WAFERS_LOT": "1",
+            },
+        }
+        stored = deepcopy(recipe["alignment"])
+        setup = default_run_setup(recipe)
+        setup.update({"lot_id": "LOT-A", "simulate_failure": "registration"})
+
+        class MarkedOrigin:
+            def __init__(self, *_args, **_kwargs):
+                self.marked_position = (40.0, 22.0)
+                self.title = ""
+
+            def setWindowTitle(self, title):
+                self.title = title
+
+            def exec(self):
+                return QDialog.Accepted
+
+        class FakeAlignmentScreen:
+            def __init__(self, *_args, **_kwargs):
+                self.alignment_result = {
+                    "aligned": True,
+                    "sites_defined": True,
+                    "site_coordinates": [[1.0, 2.0], [3.0, 4.0]],
+                }
+                self.title = ""
+
+            def setWindowTitle(self, title):
+                self.title = title
+
+            def exec(self):
+                return QDialog.Accepted
+
+        def choose_parameters(dialog):
+            dialog.pixel_size.setCurrentText("SL8685")
+            dialog.channel.setCurrentText("1 (Left)")
+            return QDialog.Accepted
+
+        real_failed = AlignmentFailedDialog
+
+        def yes_temporary(*args, **kwargs):
+            self.assertTrue(kwargs.get("temporary"))
+            dialog = real_failed(*args, **kwargs)
+            dialog.choice = "yes"
+            dialog.exec = lambda: QDialog.Accepted
+            return dialog
+
+        def no_temporary(*args, **kwargs):
+            self.assertTrue(kwargs.get("temporary"))
+            dialog = real_failed(*args, **kwargs)
+            dialog.choice = "no"
+            dialog.exec = lambda: QDialog.Accepted
+            return dialog
+
+        cancelled = RunStatusDialog(recipe, deepcopy(setup), auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            side_effect=yes_temporary,
+        ), patch(
+            "puma_ui.modules.run_control.dialogs.AutoSiteAlignmentParametersDialog.exec",
+            return_value=QDialog.Rejected,
+        ):
+            self.assertFalse(cancelled._recover_startup_failure())
+        self.assertIsNone(current_temporary_alignment("LOT-A", "Temporary"))
+        self.assertIn("unloaded", cancelled.message.text().lower())
+        self.assertEqual(recipe["alignment"], stored)
+
+        first = RunStatusDialog(recipe, setup, auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            side_effect=yes_temporary,
+        ), patch(
+            "puma_ui.modules.run_control.dialogs.AutoSiteAlignmentParametersDialog.exec",
+            choose_parameters,
+        ), patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentMenuDialog",
+            FakeAlignmentScreen,
+        ), patch(
+            "puma_ui.modules.run_control.dialogs.QMessageBox.question",
+        ) as question:
+            self.assertTrue(first._recover_startup_failure())
+        question.assert_not_called()
+        captured = first.setup["temporary_alignment_captured"]
+        self.assertEqual(captured["pixel_size"], "SL8685")
+        self.assertEqual(captured["channel"], "1 (Left)")
+        self.assertEqual(captured["optics_to_use"], "User defined")
+        self.assertTrue(captured["keep_old_wafer_center"])
+        self.assertEqual(captured["inspection"], "Temporary")
+        self.assertEqual(captured["alignment"]["site_coordinates"], [[1.0, 2.0], [3.0, 4.0]])
+        self.assertTrue(captured["alignment_image_saved"])
+        self.assertFalse(first.setup["manual_recovery"]["saved_to_recipe"])
+        self.assertTrue(first.setup["manual_recovery"]["stored_in_lot_result"])
+        self.assertEqual(recipe["alignment"], stored)
+        lot_result = {"status": "Complete", "inspection": "Temporary"}
+        first._append_result(lot_result)
+        self.assertEqual(lot_result["temporary_alignment"]["pixel_size"], "SL8685")
+        self.assertEqual(lot_result["temporary_alignment"]["alignment"]["site_coordinates"], [[1.0, 2.0], [3.0, 4.0]])
+
+        second = RunStatusDialog(recipe, deepcopy(setup), auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            side_effect=AssertionError,
+        ):
+            self.assertTrue(second._recover_startup_failure())
+        self.assertTrue(second.setup["manual_recovery"]["temporary_alignment"])
+        self.assertEqual(second.setup["temporary_alignment"]["pixel_size"], "SL8685")
+        self.assertIn("Temporary alignment applied", second.message.text())
+        self.assertEqual(recipe["alignment"], stored)
+
+        other_recipe = deepcopy(recipe)
+        other_recipe["inspection"] = "Other"
+        other = RunStatusDialog(other_recipe, deepcopy(setup), auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            side_effect=no_temporary,
+        ):
+            self.assertFalse(other._recover_startup_failure())
+        self.assertIn("unloaded", other.message.text().lower())
+        self.assertEqual(recipe["alignment"], stored)
+
+        other_lot = deepcopy(setup)
+        other_lot["lot_id"] = "LOT-B"
+        third = RunStatusDialog(recipe, other_lot, auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            side_effect=no_temporary,
+        ):
+            self.assertFalse(third._recover_startup_failure())
+        self.assertEqual(recipe["alignment"], stored)
+
+        clear_temporary_alignment()
+        disabled = deepcopy(recipe)
+        disabled["_inspection_config"] = {"DO_MANUAL_ALIGNMENT": "1"}
+        prompt = AlignmentFailedDialog(kind="registration", seconds=25)
+        prompt.choice = "yes"
+        prompt.exec = lambda: QDialog.Accepted
+        held = RunStatusDialog(disabled, deepcopy(setup), auto_start=False)
+        with patch(
+            "puma_ui.modules.run_control.dialogs.AlignmentFailedDialog",
+            return_value=prompt,
+        ), patch(
+            "puma_ui.modules.run_control.dialogs.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ) as question, patch(
+            "puma_ui.modules.run_control.dialogs.LowMagDieCornerImageDialog",
+            MarkedOrigin,
+        ):
+            self.assertTrue(held._recover_startup_failure())
+        self.assertEqual(question.call_args.args[1], "Registration Failed")
+        self.assertNotIn("temporary_alignment_captured", held.setup)
+        self.assertIsNone(current_temporary_alignment("LOT-A", "Temporary"))
+        self.assertEqual(disabled["alignment"], stored)
+        clear_temporary_alignment()
+        temporary_prompt.close()
+        plain.close()
+        prompt.close()
+        cancelled.close()
+        first.close()
+        second.close()
+        other.close()
+        third.close()
+        held.close()
 
     def test_run_one_wafer_lot_and_wafer_ids_start_empty(self):
         recipe = {"inspection": "Setup", "tests": [{"name": "Test 1", "mode": "Random"}]}

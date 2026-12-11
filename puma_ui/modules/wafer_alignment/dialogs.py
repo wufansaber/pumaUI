@@ -160,6 +160,7 @@ class AlignmentMenuDialog(QDialog):
         self.test_optics_defined = bool(self.alignment_state.pop("_test_optics_defined", False))
         self.manual_alignment_enabled = bool(self.alignment_state.pop("_manual_alignment_enabled", False))
         self._start_manual_alignment = bool(self.alignment_state.pop("_start_manual_alignment", False))
+        self._production_manual_recovery = self._start_manual_alignment
         self.alignment_failed = bool(self.alignment_state.pop("_alignment_failed", False))
         self.registration_failed = bool(self.alignment_state.pop("_registration_failed", False))
         self.temporary_alignment_enabled = bool(
@@ -253,6 +254,18 @@ class AlignmentMenuDialog(QDialog):
         view_menu = menu.addMenu("View")
         view_menu.addAction("Image Display", self._show_image_display_window)
         return menu
+
+    def show_stored_alignment_image(self, x_value, y_value, image_name: str):
+        window = self._show_image_display_window()
+        if window is None:
+            return None
+        if image_name:
+            if window.current_image.findText(image_name) < 0:
+                window.current_image.addItem(image_name)
+            window.current_image.setCurrentText(image_name)
+        window.apply_stage(x_value, y_value)
+        window.raise_()
+        return window
 
     def _show_image_display_window(self):
         existing = getattr(self, "image_display_window", None)
@@ -703,32 +716,135 @@ class AlignmentMenuDialog(QDialog):
             self.accept()
             return
 
-        manual = QMessageBox.question(
-            self,
-            "Registration Failed",
-            "Registration part of the alignment process failed.\n"
-            "Do you want to ignore it by manually selecting the die corner?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
+        error = (
+            "Registration part of the alignment process failed. "
+            "The acquired die corner image did not match the die corner image stored in the recipe."
         )
-        if manual != QMessageBox.Yes:
-            self._set_alignment_status("Registration failed")
+        if self.manual_alignment_enabled and self.temporary_alignment_enabled:
+            self._offer_temporary_alignment(error)
             return
+        if self.manual_alignment_enabled:
+            manual = QMessageBox.question(
+                self,
+                "Registration Failed",
+                "Registration part of the alignment process failed.\n"
+                "Do you want to ignore it by manually selecting the die corner?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if manual == QMessageBox.Yes:
+                self._complete_manual_die_origin()
+                return
+        QMessageBox.warning(self, "Alignment Failed", error)
+        self._set_alignment_status("Registration failed")
+        self._refresh_action_states()
+
+    def _offer_temporary_alignment(self, error):
+        """Figure 3-94, then Alignment Parameters, then back to this Alignment screen."""
+        from ..run_control.dialogs import AlignmentFailedDialog
+
+        prompt = AlignmentFailedDialog(self, temporary=True)
+        prompt_result = prompt.exec() if hasattr(prompt, "exec") else prompt.exec_()
+        if prompt_result != QDialog.Accepted or prompt.choice != "yes":
+            QMessageBox.warning(self, "Alignment Failed", error)
+            self._set_alignment_status("Registration failed")
+            self._refresh_action_states()
+            return
+        parameters = AutoSiteAlignmentParametersDialog(
+            self,
+            test_optics_defined=self.test_optics_defined,
+        )
+        parameters_result = parameters.exec() if hasattr(parameters, "exec") else parameters.exec_()
+        if parameters_result != QDialog.Accepted:
+            self._set_alignment_status("Temporary alignment cancelled")
+            self._refresh_action_states()
+            return
+        use_primary = bool(parameters.production_optics.isChecked())
+        self.temporary_parameters = {
+            "pixel_size": parameters.pixel_size.currentText(),
+            "channel": parameters.channel.currentText(),
+            "optics_to_use": "Primary Production Test" if use_primary else "User defined",
+            "primary_production_test": parameters.production_test.currentText() if use_primary else "",
+            "keep_old_wafer_center": bool(parameters.keep_center.isChecked()),
+            "inspection": str(self.alignment_state.get("inspection") or ""),
+        }
+        self._remember_temporary_alignment(None)
+        self.alignment_result = dict(self.alignment_result or self.alignment_state)
+        self.alignment_result.update({
+            "temporary_alignment": True,
+            "alignment_image_saved": True,
+            "pixel_size": self.temporary_parameters["pixel_size"],
+            "alignment_channel": self.temporary_parameters["channel"],
+            "optics_to_use": self.temporary_parameters["optics_to_use"],
+            "keep_old_wafer_center": self.temporary_parameters["keep_old_wafer_center"],
+        })
+        self._set_alignment_status(
+            "Temporary alignment parameters selected. Adjust alignment sites on the Alignment screen."
+        )
+        self._refresh_action_states()
+
+    def _complete_manual_die_origin(self):
         corner = LowMagDieCornerImageDialog("Select Die Origin", self)
         corner.setWindowTitle("Manual Wafer Registration - Select Die Origin")
         corner_result = corner.exec() if hasattr(corner, "exec") else corner.exec_()
         if corner_result == QDialog.Accepted:
+            origin = corner.marked_position
+            if origin is None and getattr(corner, "image_view", None) is not None:
+                origin = tuple(corner.image_view.crosshair_position)
             self.alignment_result = dict(self.alignment_result or self.alignment_state)
-            self.alignment_result.update(
-                {
-                    "aligned": True,
-                    "manual_registration": True,
-                    "last_result": "Registration completed by manual die-origin selection",
-                }
-            )
-            self._set_alignment_status("Manual registration complete")
+            update = {
+                "aligned": True,
+                "manual_registration": True,
+                "last_result": "Registration completed by manual die-origin selection",
+            }
+            status = "Manual registration complete"
+            if self._remember_temporary_alignment(origin):
+                update["temporary_alignment"] = True
+                update["alignment_image_saved"] = True
+                if origin is not None:
+                    update["temporary_die_origin"] = [float(origin[0]), float(origin[1])]
+                status = (
+                    "Manual registration complete. "
+                    "Die origin stored for the remaining wafers in the lot."
+                )
+            self.alignment_result.update(update)
+            self._set_alignment_status(status)
             self._refresh_action_states()
             self.accept()
+            return
+        QMessageBox.warning(
+            self,
+            "Alignment Failed",
+            "Registration part of the alignment process failed. "
+            "The acquired die corner image did not match the die corner image stored in the recipe.",
+        )
+        self._set_alignment_status("Registration failed")
+        self._refresh_action_states()
+
+    def _remember_temporary_alignment(self, origin, sites=None):
+        """Save runtime alignment parameters when the multi-wafer tag is 1.
+
+        The recipe's stored die-corner image is left unchanged.
+        """
+        if not self.temporary_alignment_enabled:
+            return False
+        from ..run_control.models import remember_temporary_alignment
+
+        payload = {
+            "source": "manual_alignment" if sites is not None else "manual_registration",
+            "alignment_image_saved": True,
+            "die_origin": (
+                [float(origin[0]), float(origin[1])] if origin is not None else None
+            ),
+        }
+        if sites is not None:
+            payload["sites"] = [list(point) for point in sites]
+        parameters = getattr(self, "temporary_parameters", None)
+        if isinstance(parameters, dict):
+            payload.update(parameters)
+            payload["source"] = "temporary_manual_alignment"
+        remember_temporary_alignment(payload)
+        return True
 
     def _set_optics_and_retrain(self):
         if not self._has_alignment_sites():
@@ -754,62 +870,86 @@ class AlignmentMenuDialog(QDialog):
                 "Manual alignment is available only when it is enabled and wafer alignment has failed.",
             )
             return
-        available = self.alignment_state.get("sites_defined") or (
-            self.alignment_result and self.alignment_result.get("sites_defined")
-        )
-        if not available:
-            QMessageBox.warning(
-                self,
-                "Manual Alignment",
-                "Manual alignment requires a saved recipe with stored alignment data.",
-            )
-            return
         proceed = QMessageBox.question(
             self,
-            "Manual Alignment Alert",
-            "The selected manual alignment sites will not be saved to the inspection file.\n\n"
-            "Continue with manual alignment?",
+            "Manual Alignment",
+            "Selected Manual Alignment sites will not be saved to the inspection file.\n"
+            "Do you want to proceed?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
         if proceed != QMessageBox.Yes:
+            if self._production_manual_recovery:
+                self.reject()
             return
-        stored_sites = self.alignment_state.get("site_coordinates")
+        available = self.alignment_state.get("sites_defined") or (
+            self.alignment_result and self.alignment_result.get("sites_defined")
+        )
+        stored_sites = self.alignment_state.get("site_coordinates") or (
+            (self.alignment_result or {}).get("site_coordinates")
+        )
+        if not available and not stored_sites:
+            QMessageBox.warning(
+                self,
+                "Manual Alignment",
+                "The selected recipe has no stored alignment data.",
+            )
+            if self._production_manual_recovery:
+                self.reject()
+            return
         if not stored_sites:
             stored_sites = [[-1800.0, 1200.0], [-800.0, 1200.0]]
+        mode = str(self.alignment_state.get("mode") or "DF").strip().upper()
+        if mode not in {"DF", "BF"}:
+            mode = "DF"
         dialog = SelectAlignmentSitesDialog(
-            self.alignment_state.get("mode", "DF"),
+            mode,
             self,
             existing_sites=stored_sites,
             existing_images=self.alignment_state.get("site_images"),
+            manual_alignment=True,
         )
         dialog.setWindowTitle("Manual Wafer Alignment")
+        dialog.prepare_manual_alignment()
+        dialog.alignment_order.setChecked(True)
+        dialog.alignment_order.setEnabled(False)
+        dialog.alignment_order.setToolTip(
+            f"{mode} is the primary alignment mode stored in the recipe. "
+            "Manual alignment uses this mode and its stored template."
+        )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted:
+            if self._production_manual_recovery:
+                self.reject()
             return
-        use_temporary_alignment = False
-        if self.registration_failed and self.temporary_alignment_enabled:
-            temporary = QMessageBox.question(
-                self,
-                "Temporary Alignment",
-                "Use these manual alignment parameters for the remaining wafers in the lot?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            use_temporary_alignment = temporary == QMessageBox.Yes
+        sites = [list(point) for point in dialog.marked_sites]
+        use_temporary_alignment = bool(
+            self.registration_failed and self.temporary_alignment_enabled
+        )
         self.alignment_result = dict(self.alignment_result or self.alignment_state)
         self.alignment_result.update(
             {
                 "sites_defined": True,
                 "aligned": True,
                 "method": "Manual",
-                "site_coordinates": [list(point) for point in dialog.marked_sites],
+                "site_coordinates": sites,
                 "site_images": list(dialog.site_images),
                 "temporary_alignment": use_temporary_alignment,
             }
         )
-        self._set_alignment_status("Manual alignment complete")
+        status = "Manual alignment complete"
+        if use_temporary_alignment:
+            self.alignment_result["temporary_sites"] = sites
+            self.alignment_result["alignment_image_saved"] = True
+            self._remember_temporary_alignment(None, sites)
+            status = (
+                "Manual alignment complete. "
+                "Parameters stored for the remaining wafers in the lot."
+            )
+        self._set_alignment_status(status)
         self._refresh_action_states()
+        if self._production_manual_recovery:
+            self.accept()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1757,9 +1897,13 @@ class SelectAlignmentSitesDialog(QDialog):
         derivative_reselection: bool = False,
         old_die_origin: Optional[tuple[float, float]] = None,
         old_die_corner: Optional[tuple[float, float]] = None,
+        manual_alignment: bool = False,
     ):
         super().__init__(parent)
         self.mode = mode
+        self.manual_alignment = bool(manual_alignment)
+        self.sites_changed = False
+        self.original_sites = []
         self.derivative_reselection = bool(derivative_reselection)
         self.old_die_origin = tuple(old_die_origin) if old_die_origin is not None else (-2400.0, 800.0)
         self.old_die_corner = tuple(old_die_corner) if old_die_corner is not None else (-1800.0, 1200.0)
@@ -1849,9 +1993,24 @@ class SelectAlignmentSitesDialog(QDialog):
             self.site_table.setItem(row, 2, QTableWidgetItem(f"{y_value:.3f}"))
             self.site_table.setItem(row, 3, QTableWidgetItem(self.site_images[row]))
         self._sync_site_readouts()
+        self.original_sites = [tuple(point) for point in self.marked_sites]
         if self.marked_sites:
             self.wafer_view.stage_position = self.marked_sites[0]
         self._sync_image_display_from_stage()
+
+    def prepare_manual_alignment(self):
+        """Move to the first stored site and show that image on the video monitor."""
+        if self.marked_sites:
+            self.current_site_index = 0
+            self._set_stage_position(*self.marked_sites[0])
+        image_name = self.site_images[0] if self.site_images else ""
+        host = self._alignment_host()
+        if host is not None and hasattr(host, "show_stored_alignment_image") and self.marked_sites:
+            x_value, y_value = self.marked_sites[0]
+            host.show_stored_alignment_image(x_value, y_value, image_name)
+        self.status_label.setText(
+            "Stage is at the first stored alignment site. The Image window shows the stored alignment image."
+        )
 
     def _build_ui(self):
         self.setStyleSheet(
@@ -2443,8 +2602,15 @@ class SelectAlignmentSitesDialog(QDialog):
         self.site_table.setItem(row, 3, QTableWidgetItem(image_name))
         self._sync_site_readouts()
         self._advance_simulated_image()
+        if self.manual_alignment and self.original_sites:
+            stored = self.original_sites[row] if row < len(self.original_sites) else None
+            if stored is None or abs(stored[0] - x_value) > 0.001 or abs(stored[1] - y_value) > 0.001:
+                self.sites_changed = True
         self._refresh_state()
         self.wafer_view.update()
+        if self.manual_alignment and row == 0 and len(self.marked_sites) >= 1:
+            self.current_site_index = 1
+            self._move_stage_to_current_site()
 
     def _prev_site(self):
         if self.current_site_index == 0:
@@ -2742,6 +2908,11 @@ class SelectAlignmentSitesDialog(QDialog):
         elif self.aligned and self.derivative_reselection and self.derivative_origin_reselected:
             instruction = "Die origin reselected. Click Finish to return to the Alignment menu."
             self.status_label.setText("Current inspection updated with the reselected die origin.")
+        elif self.aligned and self.manual_alignment:
+            instruction = (
+                "The wafer is aligned to the selected sites. Click Finish. "
+                "The Alignment menu becomes active."
+            )
         elif self.aligned:
             instruction = (
                 "Alignment completed. Site coordinates and images are stored. Click Finish."
@@ -2754,6 +2925,14 @@ class SelectAlignmentSitesDialog(QDialog):
                 + magnification_note
             )
             self.status_label.setText("Select alignment site #1.")
+        elif self.current_site_index == 0 and self.manual_alignment:
+            instruction = (
+                "The stage is at the first stored alignment site. "
+                "If it is acceptable, click Next without changing it. "
+                "To adjust it, move the crosshair and click Mark Site. "
+                "The stage then moves to the second site. Click Prev to repeat a site."
+            )
+            self.status_label.setText("Review the first stored alignment site.")
         elif self.current_site_index == 0:
             instruction = (
                 "Site 1 is stored. Click Next to keep it and continue to site 2. "
@@ -2770,6 +2949,19 @@ class SelectAlignmentSitesDialog(QDialog):
                 + magnification_note
             )
             self.status_label.setText("Select alignment site #2.")
+        elif self.manual_alignment and self.sites_changed:
+            instruction = (
+                "A stored site was changed. Click Align, then Finish. "
+                "Click Prev to repeat a previous site."
+            )
+            self.status_label.setText("Site changed. Align before finishing.")
+        elif self.manual_alignment:
+            instruction = (
+                "The stage is at the second stored alignment site. "
+                "If it is acceptable, click Next and the wafer is aligned. "
+                "To adjust it, move the crosshair and click Mark Site, then click Align."
+            )
+            self.status_label.setText("Review the second stored alignment site.")
         else:
             instruction = (
                 "Both sites are marked. Click Align to scan, or click Finish to proceed beyond site 2. "

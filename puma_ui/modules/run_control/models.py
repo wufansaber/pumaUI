@@ -180,6 +180,82 @@ def manual_alignment_enabled(preferences=None, config_path=None) -> bool:
     return config_tag(preferences, "DO_MANUAL_ALIGNMENT", "0", config_path) == "1"
 
 
+def temporary_alignment_enabled(preferences=None, config_path=None) -> bool:
+    """STORE_MANUAL_ALIGNMENT_INFO_FOR_MULTI_WAFERS_LOT in config.xml.
+
+    1 offers Temporary Manual Alignment after a registration failure and
+    keeps those results for later wafers of the same inspection. 0, or a
+    missing tag, does not. The inspection recipe file is not overwritten.
+    """
+    return (
+        config_tag(
+            preferences,
+            "STORE_MANUAL_ALIGNMENT_INFO_FOR_MULTI_WAFERS_LOT",
+            "0",
+            config_path,
+        )
+        == "1"
+    )
+
+
+_temporary_alignment_runtime = None
+_TEMPORARY_ALIGNMENT_RESULT_KEYS = (
+    "temporary_alignment",
+    "temporary_die_origin",
+    "temporary_sites",
+    "alignment_image_saved",
+)
+
+
+def recipe_alignment_without_temporary(alignment):
+    """Recipe alignment stays the stored template. Temporary parameters are separate."""
+    result = dict(alignment or {})
+    for key in _TEMPORARY_ALIGNMENT_RESULT_KEYS:
+        result.pop(key, None)
+    return result
+
+
+def remember_temporary_alignment(payload, lot_id=""):
+    """Keep one manual registration for the remaining wafers in a lot."""
+    global _temporary_alignment_runtime
+    if not payload:
+        _temporary_alignment_runtime = None
+        return
+    stored = deepcopy(payload)
+    stored["lot_id"] = str(lot_id or stored.get("lot_id") or "")
+    _temporary_alignment_runtime = stored
+
+
+def current_temporary_alignment(lot_id="", inspection=""):
+    """Return the stored parameters for this lot and inspection.
+
+    A store captured before a lot id exists binds to the first lot that uses it.
+    A later lot does not reuse it. A different inspection in the job queue
+    does not reuse it either.
+    """
+    stored = _temporary_alignment_runtime
+    if not stored:
+        return None
+    stored_lot = str(stored.get("lot_id") or "")
+    requested = str(lot_id or "")
+    if stored_lot and requested and stored_lot != requested:
+        return None
+    stored_inspection = str(stored.get("inspection") or "")
+    requested_inspection = str(inspection or "")
+    if stored_inspection and requested_inspection and stored_inspection != requested_inspection:
+        return None
+    if stored_lot == "" and requested:
+        stored["lot_id"] = requested
+    if stored_inspection == "" and requested_inspection:
+        stored["inspection"] = requested_inspection
+    return deepcopy(stored)
+
+
+def clear_temporary_alignment():
+    global _temporary_alignment_runtime
+    _temporary_alignment_runtime = None
+
+
 def wafer_id_same_for_repeats(preferences=None, config_path=None) -> bool:
     """IS_WAFER_ID_SAME_FOR_REPEATS in the DATA_TRANSFER section.
 
