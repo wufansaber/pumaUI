@@ -337,35 +337,18 @@ class WaferMapZoomDialog(QDialog):
         self.blank = blank
         self.setWindowTitle("Wafer Map Image")
         self.setFixedSize(560, 610)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background: #ffffff;
-                color: #111111;
-                font-family: Arial, Helvetica, sans-serif;
-            }
-            QLabel {
-                font-size: 22px;
-                font-weight: 700;
-            }
-            QPushButton#closeButton {
-                background: #c93b31;
-                border: 1px solid #ffffff;
-                color: #ffffff;
-                font-size: 18px;
-                font-weight: 700;
-                padding: 0;
-            }
-            """
-        )
+        from .modules.wafer_map.dialog import wafer_map_chrome
+
+        self.setStyleSheet(wafer_map_chrome())
         root = QVBoxLayout(self)
         root.setContentsMargins(26, 18, 18, 18)
         header = QHBoxLayout()
-        header.addWidget(QLabel("Wafer Map Image"))
+        title = QLabel("Wafer Map Image")
+        title.setProperty("role", "section")
+        header.addWidget(title)
         header.addStretch(1)
         close_button = QPushButton("x")
         close_button.setObjectName("closeButton")
-        close_button.setFixedSize(28, 28)
         close_button.clicked.connect(self.accept)
         header.addWidget(close_button)
         root.addLayout(header)
@@ -1691,6 +1674,17 @@ class PumaMainWindow(QMainWindow):
             self.wafermap_zoom_combo.setCurrentText("100")
         self.statusBar().showMessage("Wafermap zoom reset to 100%", 4000)
 
+    def _apply_wafermap_zoom(self, text: str):
+        try:
+            percent = float(text)
+        except (TypeError, ValueError):
+            return
+        if percent <= 0:
+            return
+        page = getattr(self, "workspace_pages", {}).get("wafer_map")
+        if page is not None and hasattr(page, "set_map_zoom"):
+            page.set_map_zoom(100.0 / percent)
+
     def acquire_wafermap_image(self):
         self.wafermap_image_acquired = True
         self.wafermap_image_visible = True
@@ -2353,6 +2347,7 @@ class PumaMainWindow(QMainWindow):
         self.wafermap_zoom_combo.addItems(["100", "75", "50", "25"])
         self.wafermap_zoom_combo.setFixedWidth(66)
         self.wafermap_zoom_combo.setToolTip("Wafermap Zoom")
+        self.wafermap_zoom_combo.currentTextChanged.connect(self._apply_wafermap_zoom)
         self.wafermap_zoom_combo_action = toolbar.addWidget(self.wafermap_zoom_combo)
         self.rotate_wafer_button = self._add_tool_button(
             toolbar,
@@ -5434,6 +5429,27 @@ class PumaMainWindow(QMainWindow):
         mark = properties.get("align_mark") or properties.get("fiducial") or "Notched"
         return self._orientation_degrees(orientation), mark
 
+    def _wafer_map_fiducial(self):
+        """Recipe mark, with the loaded wafer's angle when a wafer is on the chuck."""
+        orientation, mark = self._recipe_wafer_fiducial(self.current_recipe)
+        runtime = getattr(self, "wafer_runtime_state", {}) or {}
+        if runtime.get("wafer_loaded"):
+            loaded = runtime.get("required_orientation")
+            if loaded not in (None, ""):
+                orientation = self._orientation_degrees(loaded)
+        return orientation, mark
+
+    def _wafer_diameter_mm(self) -> float:
+        properties = self._current_wafer_properties()
+        raw = properties.get("diameter_mm")
+        if raw in (None, ""):
+            raw = properties.get("diameter", 300)
+        text = str(raw).lower().replace("mm", "").strip()
+        try:
+            return float(text)
+        except ValueError:
+            return 300.0
+
     def _setup_run_sample_plan(self, recipe):
         tests = [
             test for test in (recipe or {}).get("tests") or []
@@ -7183,8 +7199,23 @@ class PumaMainWindow(QMainWindow):
         return False
 
     def open_wafer_map(self):
+        self._sync_live_wafer_handling()
+        wafer_type = self._current_wafer_properties().get("type", "Patterned")
+        if wafer_type == "Blank":
+            QMessageBox.information(
+                self,
+                "Wafermap",
+                "Blank wafers do not require a wafermap. Continue with Inspection Setup.",
+            )
+            return False
         previous_map = deepcopy(self.current_recipe.get("wafer_map") or {})
         dialog = WaferMapSetupDialog(self, state=previous_map)
+        orientation, mark = self._wafer_map_fiducial()
+        dialog.set_wafer_context(orientation, mark, self._wafer_diameter_mm())
+        from puma_ui.modules.stage_link import current_stage
+
+        stage_x, stage_y = current_stage()
+        dialog.set_stage_position(stage_x, stage_y, source="link")
         self.statusBar().showMessage("Wafermap View displayed")
         return self._show_workspace_dialog(
             "wafer_map",
@@ -7359,33 +7390,70 @@ class PumaMainWindow(QMainWindow):
         self.statusBar().showMessage("Wafer Handling closed")
 
     def open_image_display(self):
-        if not self.alignment_context_active:
-            if self._has_loaded_recipe():
-                self.alignment_context_active = True
-            else:
-                self.statusBar().showMessage("Select Set Up > Wafer > Alignment before opening Image Display.")
-                return
-
-        if self.image_display_window and self.image_display_window.isVisible():
-            self.image_display_window.raise_()
-            self.image_display_window.activateWindow()
+        self.alignment_context_active = True
+        existing = self._live_image_display()
+        if existing is not None:
+            self._attach_wafer_map_camera(existing)
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            self.statusBar().showMessage("Image Display Window opened")
             return
 
-        self.image_display_window = ImageDisplayWindow(self)
-        self.image_display_window.setSizeGripEnabled(True)
+        window = ImageDisplayWindow(self)
+        window.setWindowModality(Qt.NonModal)
+        window.setSizeGripEnabled(True)
         alignment_page = getattr(self, "workspace_pages", {}).get("alignment")
         source = getattr(alignment_page, "image_display", None)
+        if source is None:
+            from puma_ui.modules.stage_link import current_stage
+
+            stage_x, stage_y = current_stage()
+            window.apply_stage(stage_x, stage_y, from_link=True)
         if source is not None:
-            self.image_display_window.set_alignment_mode(source.alignment_mode)
-            self.image_display_window.apply_stage(source.x_edit.text(), source.y_edit.text())
-            self.image_display_window.apply_optics_snapshot(source.optics_snapshot())
-            self.image_display_window.machine_optics = deepcopy(source.machine_optics)
-            alignment_page.bind_image_display(self.image_display_window)
-            alignment_page.image_display_window = self.image_display_window
-            self.image_display_window.stage_position_changed = alignment_page._mirror_image_display_stage
-            self.image_display_window._acquire_image()
-        self.image_display_window.show()
+            try:
+                window.set_alignment_mode(source.alignment_mode)
+                window.apply_stage(source.x_edit.text(), source.y_edit.text())
+                window.apply_optics_snapshot(source.optics_snapshot())
+                window.machine_optics = deepcopy(source.machine_optics)
+                alignment_page.bind_image_display(window)
+                alignment_page.image_display_window = window
+                window.stage_position_changed = alignment_page._mirror_image_display_stage
+                window._acquire_image()
+            except RuntimeError:
+                pass
+        self.image_display_window = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        try:
+            self._attach_wafer_map_camera(window)
+        except RuntimeError:
+            pass
         self.statusBar().showMessage("Image Display Window opened")
+
+    def _live_image_display(self):
+        window = getattr(self, "image_display_window", None)
+        if window is None:
+            return None
+        try:
+            window.isVisible()
+        except RuntimeError:
+            self.image_display_window = None
+            return None
+        return window
+
+    def _attach_wafer_map_camera(self, window):
+        page = getattr(self, "workspace_pages", {}).get("wafer_map")
+        if page is None or not hasattr(page, "attach_camera"):
+            return
+        page.attach_camera(window)
+        if not hasattr(window, "x_edit"):
+            return
+        try:
+            page.set_stage_position(float(window.x_edit.text()), float(window.y_edit.text()), source="camera")
+        except (TypeError, ValueError):
+            return
 
     def open_last_alignment_swath_image(self):
         alignment = self.current_recipe.get("alignment") or {}

@@ -2078,6 +2078,10 @@ class SelectAlignmentSitesDialog(QDialog):
         content.setSpacing(8)
         self.wafer_view = AlignmentSiteCanvas(self)
         content.addWidget(self.wafer_view, 1)
+        from ..stage_link import subscribe
+
+        self._stage_listener = self._on_linked_stage
+        subscribe(self._stage_listener)
         content.addWidget(self._right_panel())
 
         self.image_display = ImageDisplayWindow(
@@ -2425,6 +2429,13 @@ class SelectAlignmentSitesDialog(QDialog):
             return float(pad.step.currentText().split()[0])
         return 10.0
 
+    def _on_linked_stage(self, x_value, y_value):
+        current = self.wafer_view.stage_position
+        if abs(current[0] - float(x_value)) <= 0.0001 and abs(current[1] - float(y_value)) <= 0.0001:
+            self.wafer_view.update()
+            return
+        self._set_stage_position(x_value, y_value, sync_image_display=False, publish=False)
+
     def move_stage(self, dx: float, dy: float):
         x_value, y_value = self.wafer_view.stage_position
         self._set_stage_position(x_value + dx, y_value + dy)
@@ -2450,6 +2461,9 @@ class SelectAlignmentSitesDialog(QDialog):
                 self.die_corner_image = None
         if not publish:
             return
+        from ..stage_link import publish as publish_stage
+
+        publish_stage(float(x_value), float(y_value), origin=getattr(self, "_stage_listener", None))
         host = self._alignment_host()
         if host is None or getattr(host, "_syncing_stage", False):
             return
@@ -3265,15 +3279,11 @@ class AlignmentSiteCanvas(QWidget):
         return int(view_x), int(view_y)
 
     def _stage_from_screen(self, x_screen: float, y_screen: float) -> tuple[float, float]:
-        from ..image_display.wafer_field import UM_PER_PIXEL
+        from ..stage_link import stage_from_screen
 
         center_x, center_y, side = self._wafer_geometry()
-        field_w, field_h = self._field_size()
         radius = max(side / 2.0, 1.0)
-        return (
-            (float(x_screen) - center_x) / radius * (field_w / 2.0) * UM_PER_PIXEL,
-            (float(y_screen) - center_y) / radius * (field_h / 2.0) * UM_PER_PIXEL,
-        )
+        return stage_from_screen(x_screen, y_screen, center_x, center_y, radius)
 
     def alignment_box(self, center_x: float, center_y: float, side: float) -> tuple[int, int, int, int]:
         return alignment_box_for(center_x, center_y, side)
@@ -3290,14 +3300,9 @@ class AlignmentSiteCanvas(QWidget):
         return left <= view_x <= left + width and top <= view_y <= top + height
 
     def _stage_to_view(self, stage_x: float, stage_y: float, center_x: float, center_y: float, side: float):
-        from ..image_display.wafer_field import UM_PER_PIXEL
+        from ..stage_link import screen_from_stage
 
-        field_w, field_h = self._field_size()
-        radius = side / 2.0
-        return (
-            center_x + (float(stage_x) / UM_PER_PIXEL) / (field_w / 2.0) * radius,
-            center_y + (float(stage_y) / UM_PER_PIXEL) / (field_h / 2.0) * radius,
-        )
+        return screen_from_stage(stage_x, stage_y, center_x, center_y, side / 2.0)
 
     @staticmethod
     def _event_position(event):
@@ -4285,6 +4290,10 @@ class DieCornerSelectionView(QWidget):
         self.stage_x = 0.0
         self.stage_y = 0.0
         self.crosshair_offset = (0.0, 0.0)
+        from ..stage_link import subscribe
+
+        self._stage_listener = self._on_linked_stage
+        subscribe(self._stage_listener)
         self.show_move_stage = True
         self.move_pad = _DieCornerMovePad(self)
         self.move_pad.show()
@@ -4346,6 +4355,9 @@ class DieCornerSelectionView(QWidget):
         finally:
             painter.end()
 
+    def _on_linked_stage(self, x_value, y_value):
+        self.set_stage(x_value, y_value, notify=False)
+
     def set_stage(self, x_value: float, y_value: float, notify: bool = True):
         x_number = float(x_value)
         y_number = float(y_value)
@@ -4392,19 +4404,9 @@ class DieCornerSelectionView(QWidget):
         return left <= x_value <= left + width and top <= y_value <= top + height
 
     def _view_to_stage(self, view_x: float, view_y: float, center_x: float, center_y: float, side: float):
-        from ..image_display.wafer_field import UM_PER_PIXEL, wafer_field_pixmap
+        from ..stage_link import stage_from_screen
 
-        field = wafer_field_pixmap()
-        if field is not None and not field.isNull():
-            field_w = max(float(field.width()), 1.0)
-            field_h = max(float(field.height()), 1.0)
-        else:
-            field_w = field_h = 2400.0
-        radius = max(side / 2.0, 1.0)
-        return (
-            (float(view_x) - center_x) / radius * (field_w / 2.0) * UM_PER_PIXEL,
-            (float(view_y) - center_y) / radius * (field_h / 2.0) * UM_PER_PIXEL,
-        )
+        return stage_from_screen(view_x, view_y, center_x, center_y, side / 2.0)
 
     def die_frame_for(self, center_x: float, center_y: float, side: float):
         if len(self.marked_points) < 3:
@@ -4432,24 +4434,10 @@ class DieCornerSelectionView(QWidget):
         return center_x, center_y, side
 
     def _stage_to_view(self, stage_x: float, stage_y: float, center_x: float, center_y: float, side: float):
-        """Place a stage point on the wafer circle using Camera Image coordinates.
+        """Place a stage point on the wafer circle in the same microns as Camera Image."""
+        from ..stage_link import screen_from_stage
 
-        Camera Image looks at photo center + stage / UM_PER_PIXEL. The circle is that
-        same wafer, so the cross and the camera share one coordinate system.
-        """
-        from ..image_display.wafer_field import UM_PER_PIXEL, wafer_field_pixmap
-
-        field = wafer_field_pixmap()
-        if field is not None and not field.isNull():
-            field_w = max(float(field.width()), 1.0)
-            field_h = max(float(field.height()), 1.0)
-        else:
-            field_w = field_h = 2400.0
-        radius = side / 2.0
-        return (
-            center_x + (float(stage_x) / UM_PER_PIXEL) / (field_w / 2.0) * radius,
-            center_y + (float(stage_y) / UM_PER_PIXEL) / (field_h / 2.0) * radius,
-        )
+        return screen_from_stage(stage_x, stage_y, center_x, center_y, side / 2.0)
 
     @staticmethod
     def _draw_wafer_center_mark(painter: QPainter, center_x: float, center_y: float):

@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Optional
 
 from .simulated_images import pixmap_for_alignment_image
-from .wafer_field import field_crop, motion_arrow_icon, wafer_field_pixmap
+from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_field_pixmap
 from ...qt_compat import (
     QColor,
     QComboBox,
@@ -145,6 +145,13 @@ class ImageDisplayWindow(QDialog):
         self._build_ui()
         self.set_alignment_mode(self.alignment_mode)
         self.machine_optics = deepcopy(self.optics_snapshot())
+        from ..stage_link import subscribe
+
+        self._stage_listener = self._on_linked_stage
+        subscribe(self._stage_listener)
+
+    def _on_linked_stage(self, x_value, y_value):
+        self.apply_stage(x_value, y_value, from_link=True)
 
     def _build_ui(self):
         self.setStyleSheet(
@@ -584,13 +591,26 @@ class ImageDisplayWindow(QDialog):
         self.apply_stage(x, y)
         self.status_label.setText(f"Stage X = {x:.3f} um   Y = {y:.3f} um")
 
-    def apply_stage(self, x_value, y_value):
+    def set_scribe_view(self, active, anchor=(0.0, 0.0), pitch_x=5000.0, pitch_y=5000.0, marks=()):
+        """Show the four-die scribe image while scribe lines are being marked."""
+        view = self.viewport
+        view.scribe_view = bool(active)
+        view.scribe_anchor = (float(anchor[0]), float(anchor[1]))
+        view.scribe_pitch = (max(abs(float(pitch_x)), 1.0), max(abs(float(pitch_y)), 1.0))
+        view.scribe_marks = [tuple(point) for point in marks]
+        view.update()
+
+    def apply_stage(self, x_value, y_value, from_link=False):
         x_number = float(x_value)
         y_number = float(y_value)
         self.x_edit.setText(f"{x_number:.3f}")
         self.y_edit.setText(f"{y_number:.3f}")
         if hasattr(self, "viewport"):
             self.viewport.set_stage(x_number, y_number)
+        if not from_link:
+            from ..stage_link import publish
+
+            publish(x_number, y_number, origin=getattr(self, "_stage_listener", None))
         callback = getattr(self, "stage_position_changed", None)
         if callable(callback) and not getattr(self, "_reporting_stage", False):
             self._reporting_stage = True
@@ -1604,6 +1624,10 @@ class ImageViewport(QWidget):
         self.stage_x = 0.0
         self.stage_y = 0.0
         self.follow_stage = True
+        self.scribe_view = False
+        self.scribe_anchor = (0.0, 0.0)
+        self.scribe_pitch = (5000.0, 5000.0)
+        self.scribe_marks = []
         self.setMouseTracking(True)
 
     def set_stage(self, x_value: float, y_value: float):
@@ -1666,6 +1690,9 @@ class ImageViewport(QWidget):
 
             rect = self.image_rect()
             painter.fillRect(rect, self._background_for_image())
+            if self.scribe_view:
+                self._paint_scribe_field(painter, rect)
+                return
             if self._paint_wafer_field(painter, rect):
                 pass
             elif self.capture:
@@ -1687,6 +1714,62 @@ class ImageViewport(QWidget):
                 painter.drawEllipse(center_x - 5, center_y - 5, 10, 10)
         finally:
             painter.end()
+
+    def _paint_scribe_field(self, painter: QPainter, rect):
+        """Four dice and the street between them. The crosshair is the shared stage."""
+        painter.fillRect(rect, QColor("#ffffff"))
+        center_x = rect.center().x()
+        center_y = rect.center().y()
+        street_x = max(16, int(rect.width() * 0.08))
+        street_y = max(16, int(rect.height() * 0.08))
+        die_w = max(40, int(rect.width() * 0.34))
+        die_h = max(40, int(rect.height() * 0.34))
+        corners = (
+            (center_x, center_y),
+            (center_x, center_y - street_y - die_h),
+            (center_x - street_x - die_w, center_y),
+            (center_x - street_x - die_w, center_y - street_y - die_h),
+        )
+        for left, top in corners:
+            self._paint_scribe_die(painter, left, top, die_w, die_h)
+        pitch_x, pitch_y = self.scribe_pitch
+        anchor_x, anchor_y = self.scribe_anchor
+        labels = ("1st scribe site", "2nd scribe site")
+        for index, point in enumerate(self.scribe_marks):
+            px, py = self._scribe_cross_point(rect, point[0], point[1], anchor_x, anchor_y, pitch_x, pitch_y)
+            self._paint_scribe_cross(painter, px, py, 18)
+            painter.setPen(QPen(QColor("#111111"), 1))
+            painter.drawText(int(px) + 16, int(py) - 10, labels[index])
+        stage_x, stage_y = self._view_stage()
+        px, py = self._scribe_cross_point(rect, stage_x, stage_y, anchor_x, anchor_y, pitch_x, pitch_y)
+        self._paint_scribe_cross(painter, px, py, 28)
+
+    @staticmethod
+    def _paint_scribe_die(painter: QPainter, left: int, top: int, width: int, height: int):
+        painter.setBrush(QColor("#bfbfbf"))
+        painter.setPen(QPen(QColor("#000000"), 4))
+        painter.drawRect(left, top, width, height)
+        label_w, label_h = 48, 28
+        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#000000"), 2))
+        painter.drawRect(left + width // 2 - label_w // 2, top + height // 2 - label_h // 2, label_w, label_h)
+        painter.drawText(left + width // 2 - 12, top + height // 2 + 4, "Die")
+
+    @staticmethod
+    def _paint_scribe_cross(painter: QPainter, px: float, py: float, arm: int):
+        painter.setPen(QPen(QColor("#ff0000"), 4))
+        painter.drawLine(int(px) - arm, int(py), int(px) + arm, int(py))
+        painter.drawLine(int(px), int(py) - arm, int(px), int(py) + arm)
+
+    def _scribe_cross_point(self, rect, stage_x, stage_y, anchor_x, anchor_y, pitch_x, pitch_y):
+        span_x = max(rect.width() * 0.22, 1.0)
+        span_y = max(rect.height() * 0.22, 1.0)
+        px = rect.center().x() + (float(stage_x) - anchor_x) / pitch_x * span_x
+        py = rect.center().y() + (float(stage_y) - anchor_y) / pitch_y * span_y
+        return (
+            min(rect.right() - 8, max(rect.left() + 8, px)),
+            min(rect.bottom() - 8, max(rect.top() + 8, py)),
+        )
 
     def _draw_axes(self, painter: QPainter, rect):
         """Origin at the top-left. X increases right, Y increases down, ticks every 50."""
@@ -1731,6 +1814,35 @@ class ImageViewport(QWidget):
         painter.setPen(QPen(QColor("#21b14a"), 2))
         painter.drawLine(int(px), int(py) - 11, int(px), int(py) + 11)
         painter.restore()
+
+    def _stage_view_point(self, rect):
+        """Where the shared stage sits on the complete wafer in this view."""
+        field = wafer_field_pixmap()
+        if field is not None and not field.isNull():
+            field_width = field.width()
+            field_height = field.height()
+        else:
+            field_width, field_height = 2400, 2400
+        if rect.width() < 2 or rect.height() < 2:
+            return None
+        stage_x, stage_y = self._view_stage()
+        photo_x, photo_y = stage_on_photo(stage_x, stage_y, field_width, field_height)
+        left, top, source_width, source_height = field_crop(
+            stage_x,
+            stage_y,
+            field_width,
+            field_height,
+            rect.width(),
+            rect.height(),
+            self.zoom_percent,
+            high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
+        )
+        if source_width <= 0 or source_height <= 0:
+            return None
+        return (
+            rect.left() + (photo_x - left) / source_width * rect.width(),
+            rect.top() + (photo_y - top) / source_height * rect.height(),
+        )
 
     def _wafer_center_point(self, rect):
         field = wafer_field_pixmap()

@@ -27,10 +27,8 @@ from puma_ui.modules.wafer_handling.dialog import WaferHandlingDialog
 from puma_ui.modules.wafer_map.dialog import (
     EditMapDialog,
     ReticleSizeDialog,
-    ScribeLinesSetupDialog,
     SpecifyDieValuesDialog,
     WaferMapSetupDialog,
-    WaferMapSiteSelectionDialog,
 )
 from puma_ui.modules.wafer_post_processing import WaferPostProcessingDialog
 from puma_ui.modules.wafer_properties import WaferPropertiesDialog
@@ -559,16 +557,6 @@ class Walkthrough:
         return page
 
     def define_die_values(self, page: WaferMapSetupDialog) -> None:
-        def handle_sites(dialog: WaferMapSiteSelectionDialog) -> None:
-            self.capture(dialog, "05-die-site-selection-start.png")
-            self.check("Use Die Pitch requires four marks", dialog.low_mag_required == 1 and dialog.high_mag_required == 3, f"{dialog.low_mag_required}+{dialog.high_mag_required}")
-            for index in range(4):
-                self.click(dialog.mark_button)
-                self.check(f"Mark die site {index + 1}", dialog.mark_count == index + 1, str(dialog.mark_count))
-            self.check("Finish remains gated until all sites", dialog.finish_button.isEnabled(), "enabled after four marks")
-            self.capture(dialog, "06-die-site-selection-complete.png")
-            self.click(dialog.finish_button)
-
         def handle_values(dialog: SpecifyDieValuesDialog) -> None:
             self.capture(dialog, "05-specify-die-values.png")
             dialog.use_die_pitch.setFocus()
@@ -577,7 +565,6 @@ class Walkthrough:
             self.check("Use Die Pitch enables X/Y input", dialog.use_die_pitch.isChecked() and dialog.x_pitch.isEnabled(), "pitch fields enabled")
             self.replace_text(dialog.x_pitch, "5100.100")
             self.replace_text(dialog.y_pitch, "16600.200")
-            self.schedule_modal(WaferMapSiteSelectionDialog, handle_sites)
             self.click(self.button(dialog, "OK"))
 
         self.schedule_modal(SpecifyDieValuesDialog, handle_values)
@@ -587,17 +574,16 @@ class Walkthrough:
         self.capture(self.window, "07-wafer-map-die-grid.png")
 
     def define_scribe_lines(self, page: WaferMapSetupDialog) -> None:
-        def handle_scribe(dialog: ScribeLinesSetupDialog) -> None:
-            self.capture(dialog, "08-scribe-lines-start.png")
-            self.check("Scribe Finish starts disabled", not dialog.finish_button.isEnabled(), "disabled before two marks")
-            self.click(dialog.mark_button)
-            self.click(dialog.mark_button)
-            self.check("Scribe Finish enables after two marks", dialog.finish_button.isEnabled(), f"marks={dialog.mark_count}")
-            self.capture(dialog, "09-scribe-lines-complete.png")
-            self.click(dialog.finish_button)
-
-        self.schedule_modal(ScribeLinesSetupDialog, handle_scribe)
         self.click(page.menu_buttons["Scribe Lines"])
+        self.capture(page, "08-scribe-lines-start.png")
+        self.check("Scribe Finish starts disabled", page.scribe_selection_active and not page.site_finish_button.isEnabled(), "disabled before two marks")
+        self.click(page.site_mark_button)
+        x_value, y_value = page.stage_position
+        page.set_stage_position(x_value + 95.5, y_value + 110.25)
+        self.click(page.site_mark_button)
+        self.check("Scribe Finish enables after two marks", page.site_finish_button.isEnabled(), f"marks={len(page.scribe_marks)}")
+        self.capture(page, "09-scribe-lines-complete.png")
+        self.click(page.site_finish_button)
         self.check("Scribe line state is stored", page.scribe_lines_defined and page.scribe_x > 0 and page.scribe_y > 0, f"{page.scribe_x:.3f} x {page.scribe_y:.3f} um")
 
     def edit_map(self, page: WaferMapSetupDialog) -> None:

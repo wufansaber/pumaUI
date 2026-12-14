@@ -1,7 +1,9 @@
 """One complete wafer photograph for the Image Display camera.
 
 silicon_wafer.jpg is a public-domain photograph of a whole patterned wafer
-(Inductiveload, 2010). The stage moves inside this single picture.
+(Inductiveload, 2010). The disk is the real wafer: microns per pixel are the
+wafer diameter divided by the disk, and a stage step of N microns moves N
+microns on that same scale.
 """
 
 from __future__ import annotations
@@ -9,11 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from ...qt_compat import QIcon, QPainter, QPixmap, Qt
+from ..stage_link import wafer_diameter_um
 
 
 PHOTO_DIR = Path(__file__).resolve().parent / "assets" / "wafer_photos"
 WAFER_PHOTO = PHOTO_DIR / "silicon_wafer.jpg"
 ARROW_DIR = Path(__file__).resolve().parent / "assets" / "stage_arrows"
+# Magnified die-corner image only. The full-wafer camera uses wafer_microns_per_pixel.
 UM_PER_PIXEL = 6.0
 
 # Public-domain blue arrows (Wikimedia Commons, Arrow Blue * 001.svg).
@@ -45,6 +49,21 @@ def wafer_field_pixmap() -> QPixmap | None:
     return _field
 
 
+def wafer_microns_per_pixel(field_width: float, field_height: float) -> float:
+    """Photo disk equals the wafer diameter. One pixel is that many microns."""
+    disk = min(float(field_width), float(field_height))
+    return wafer_diameter_um() / max(disk, 1.0)
+
+
+def stage_on_photo(stage_x: float, stage_y: float, field_width: float, field_height: float):
+    """Stage microns on the complete-wafer photograph. Right is +X, down is +Y."""
+    um = wafer_microns_per_pixel(field_width, field_height)
+    return (
+        float(field_width) / 2.0 + float(stage_x) / um,
+        float(field_height) / 2.0 + float(stage_y) / um,
+    )
+
+
 def field_crop(
     stage_x: float,
     stage_y: float,
@@ -55,10 +74,12 @@ def field_crop(
     zoom_percent: int = 100,
     high_mag: bool = False,
 ) -> tuple[int, int, int, int]:
-    """Window inside the one wafer photo.
+    """Viewport-sized window inside the one complete wafer photo.
 
-    The view travels along the arrow. Right increases X and looks further right.
-    Up decreases Y and looks further up, so diagonal arrows stay on the same diagonal.
+    The picture keeps its original scale: at 100% one view pixel is one photo
+    pixel, so the window shows only the current field. The rest of the wafer
+    appears when the stage moves. Right increases X and looks further right.
+    Up decreases Y and looks further up.
     """
     zoom = max(50, int(zoom_percent)) / 100.0
     if high_mag:
@@ -67,8 +88,7 @@ def field_crop(
     source_height = max(48, int(max(1, view_height) / zoom))
     source_width = min(source_width, max(1, field_width))
     source_height = min(source_height, max(1, field_height))
-    center_x = field_width / 2.0 + float(stage_x) / UM_PER_PIXEL
-    center_y = field_height / 2.0 + float(stage_y) / UM_PER_PIXEL
+    center_x, center_y = stage_on_photo(stage_x, stage_y, field_width, field_height)
     left = int(center_x - source_width / 2.0)
     top = int(center_y - source_height / 2.0)
     left = max(0, min(left, field_width - source_width))
