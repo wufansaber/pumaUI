@@ -195,27 +195,27 @@ def _cursor(painter):
 def _draw_glyph(painter, key: str):
     painter.setRenderHint(QPainter.Antialiasing, True)
 
-    if key in {"optics_engaged", "optics_disengaged"}:
-        engaged = key == "optics_engaged"
-        color = GREEN if engaged else GREY
-        painter.setPen(QPen(QColor(color), 1.8))
-        painter.setBrush(QColor(LIGHT_GREEN if engaged else "#eeeeea"))
-        painter.drawEllipse(QRectF(3.0, 5.0, 14.0, 14.0))
-        painter.setPen(QPen(QColor(color), 1.3))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawEllipse(QRectF(7.0, 9.0, 6.0, 6.0))
-        if engaged:
-            painter.setPen(QPen(QColor(GREEN), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            _line(painter, 14.0, 17.0, 16.4, 19.4)
-            _line(painter, 16.4, 19.4, 21.0, 13.6)
-        else:
-            painter.setPen(QPen(QColor(RED), 2.0, Qt.SolidLine, Qt.RoundCap))
-            _line(painter, 5.0, 19.0, 19.0, 5.0)
-        return
-
-    if key == "optics_apply":
-        _document(painter)
-        _check(painter, GREEN, 2.3)
+    if key in {"optics_engaged", "optics_disengaged", "optics_apply"}:
+        painter.save()
+        painter.translate(8, 7)
+        painter.rotate(32)
+        painter.setPen(_pen("#43536b", 1.1))
+        painter.setBrush(QColor("#839dc3"))
+        painter.drawRoundedRect(QRectF(-6, -4, 12, 8), 2, 2)
+        painter.setBrush(QColor("#f8fcff"))
+        painter.drawEllipse(QRectF(2, -4, 6, 8))
+        painter.restore()
+        if key == "optics_disengaged":
+            painter.setPen(_pen(RED, 1.8))
+            painter.setBrush(QColor(PAPER))
+            painter.drawEllipse(QRectF(12, 12, 10, 10))
+            _line(painter, 13.5, 20.5, 20.5, 13.5)
+        elif key == "optics_apply":
+            painter.setPen(_pen(DARK, 2))
+            _line(painter, 21, 12, 21, 18)
+            _line(painter, 21, 18, 9, 18)
+            _line(painter, 9, 18, 12, 15)
+            _line(painter, 9, 18, 12, 21)
         return
 
     if key == "optics_pixel":

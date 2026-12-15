@@ -19,6 +19,7 @@ from ...recipe_store import (
     RecipeStore,
     default_recipes_root,
     ensure_recipe_folder,
+    history_log_lines,
     remove_recipe_folder,
 )
 from ...qt_compat import (
@@ -202,6 +203,8 @@ class DeleteRecipeConfirmationDialog(QDialog):
 
 
 class OpenInspectionRecipeDialog(QDialog):
+    save_mode = False
+    FILTER_CHOICES = ("All Recipes", "Valid Recipes", "Invalid Recipes")
     TABLE_COLUMNS = [
         ("inspection", "Name"),
         ("last_modified", "Last Modified"),
@@ -339,8 +342,10 @@ class OpenInspectionRecipeDialog(QDialog):
         recipes: Optional[list] = None,
         bind_folders: bool = True,
         show_wafer: bool = True,
+        selection_only: bool = False,
     ):
         super().__init__(parent)
+        self.selection_only = selection_only
         self.show_wafer = show_wafer
         self.recipe_store = recipe_store
         self.wafer_state = wafer_state
@@ -362,7 +367,7 @@ class OpenInspectionRecipeDialog(QDialog):
                 "path": r"D:\DATA\987KInspr0001\Usr\Recipes\300_180\Deep",
             }
         ]
-        if bind_folders:
+        if bind_folders and not selection_only:
             self._bind_recipe_folders()
         self.place_buttons = []
         self.selected_place = None
@@ -377,6 +382,15 @@ class OpenInspectionRecipeDialog(QDialog):
         self.setWindowTitle("Open Inspection Recipe")
         self._resize_for_screen(default_width=820, default_height=740, minimum_width=740, minimum_height=640)
         self._build_ui()
+        if selection_only:
+            self.setWindowTitle("Open Inspection")
+            self.delete_button.hide()
+            self.table.setContextMenuPolicy(Qt.NoContextMenu)
+            self.table.itemDoubleClicked.connect(lambda _item: self._open_selected())
+            for field in (self.inspection_edit, self.device_edit, self.step_edit):
+                field.setReadOnly(True)
+            self.recipe_type.setEnabled(False)
+            self.recipe_filter.setEditable(False)
         if self.show_wafer:
             self._set_wafer_visible(False, resize_window=False)
         self._set_source("local")
@@ -690,8 +704,8 @@ class OpenInspectionRecipeDialog(QDialog):
         layout.addWidget(self.inspection_edit, 0, 1)
         layout.addWidget(self._field_label("Recipe Filter"), 0, 2, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         self.recipe_filter = QComboBox()
-        self.recipe_filter.addItems(["All Recipes", "Valid Recipes", "Invalid Recipes"])
-        self.recipe_filter.setEditable(True)
+        self.recipe_filter.addItems(self.FILTER_CHOICES)
+        self.recipe_filter.setEditable(not self.save_mode)
         self.recipe_filter.currentTextChanged.connect(self._recipe_filter_changed)
         filter_row = QHBoxLayout()
         filter_row.setSpacing(5)
@@ -717,8 +731,10 @@ class OpenInspectionRecipeDialog(QDialog):
         self.production_only = QCheckBox("Show Production Recipes Only")
         self.production_only.toggled.connect(lambda checked: self._populate_recipes())
         layout.addWidget(self.production_only, 2, 2, 1, 2)
+        self.production_only.setVisible(not self.save_mode)
 
-        layout.addWidget(self._field_label("State"), 3, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
+        state_row_index = 4 if self.save_mode else 3
+        layout.addWidget(self._field_label("State"), state_row_index, 0, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         state_row = QHBoxLayout()
         state_row.setSpacing(4)
         state_bar = QFrame()
@@ -741,7 +757,7 @@ class OpenInspectionRecipeDialog(QDialog):
         self.more_status_button.setEnabled(False)
         self.more_status_button.clicked.connect(self._show_recipe_status_more)
         state_row.addWidget(self.more_status_button)
-        layout.addLayout(state_row, 3, 1, 1, 3)
+        layout.addLayout(state_row, state_row_index, 1, 1, 3)
 
         self.status_detail_panel = QFrame()
         self.status_detail_panel.setObjectName("recipeStatusDetail")
@@ -769,7 +785,7 @@ class OpenInspectionRecipeDialog(QDialog):
         self.status_detail.setMinimumHeight(120)
         self.status_detail.setMaximumHeight(180)
         detail_layout.addWidget(self.status_detail)
-        layout.addWidget(self.status_detail_panel, 4, 1, 1, 3)
+        layout.addWidget(self.status_detail_panel, state_row_index + 1, 1, 1, 3)
 
         path_label_row = QHBoxLayout()
         path_label_row.setSpacing(3)
@@ -783,14 +799,20 @@ class OpenInspectionRecipeDialog(QDialog):
             "QPushButton { background: transparent; border: none; min-height: 18px; padding: 0; }"
         )
         self.path_open_button.clicked.connect(self._show_current_recipe_path)
-        path_label_row.addWidget(self._field_label("Path"))
-        path_label_row.addWidget(self.path_open_button)
-        layout.addLayout(path_label_row, 5, 0)
+        if not self.save_mode:
+            path_label_row.addWidget(self._field_label("Path"))
+            path_label_row.addWidget(self.path_open_button)
+            layout.addLayout(path_label_row, 5, 0)
+        else:
+            self.path_open_button.setParent(panel)
+            self.path_edit.setParent(panel)
+            self.path_edit.hide()
         self.path_edit.setReadOnly(True)
         self.path_edit.setStyleSheet(
             f"QLineEdit {{ background: transparent; border: none; color: {PALETTE['ink_soft']}; }}"
         )
-        layout.addWidget(self.path_edit, 5, 1, 1, 3)
+        if not self.save_mode:
+            layout.addWidget(self.path_edit, 5, 1, 1, 3)
         button_row_index = self._install_mode_fields(layout, 6)
 
         button_row = QHBoxLayout()
@@ -852,13 +874,18 @@ class OpenInspectionRecipeDialog(QDialog):
             return "The recipe is valid."
         return str(recipe.get("state") or "The recipe is invalid.")
 
-    def _status_icon(self, invalid: bool) -> QPixmap:
+    def _status_icon(self, invalid: bool, *, warning=False) -> QPixmap:
         pixmap = QPixmap(16, 16)
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        if invalid:
+        if warning:
+            painter.setBrush(QColor("#d59212"))
+            painter.drawEllipse(1, 1, 14, 14)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(5, 5, 6, 6)
+        elif invalid:
             painter.setBrush(QColor("#d42323"))
             painter.drawRoundedRect(1, 1, 14, 14, 2, 2)
             painter.setPen(QPen(QColor("#ffffff"), 2))
@@ -965,8 +992,10 @@ class OpenInspectionRecipeDialog(QDialog):
             recipes = [recipe for recipe in recipes if recipe["status"] == "Valid"]
         elif recipe_filter == "Invalid Recipes":
             recipes = [recipe for recipe in recipes if recipe["status"] != "Valid"]
+        elif self.save_mode and recipe_filter != "All Recipes":
+            recipes = [recipe for recipe in recipes if recipe.get("recipe_type") == recipe_filter]
         if self.production_only.isChecked():
-            recipes = [recipe for recipe in recipes if recipe.get("production")]
+            recipes = [recipe for recipe in recipes if recipe.get("approval") == "Production" or recipe.get("production")]
         self.visible_recipes = recipes
         sorting_enabled = self.table.isSortingEnabled()
         self.table.setSortingEnabled(False)
@@ -1057,7 +1086,7 @@ class OpenInspectionRecipeDialog(QDialog):
         self._hide_recipe_status_more()
         self.delete_button.setEnabled(True)
         self.path_open_button.setEnabled(True)
-        self.path_open_button.setVisible(True)
+        self.path_open_button.setVisible(not self.save_mode and not self.selection_only)
         if self.show_wafer:
             self.wafer_panel.update_recipe(recipe)
 
@@ -1105,6 +1134,12 @@ class OpenInspectionRecipeDialog(QDialog):
             self.status_detail_panel.setVisible(False)
 
     def _open_selected(self):
+        if self.selection_only:
+            recipe = self._current_recipe()
+            if recipe:
+                self.selected_recipe = recipe
+                self.accept()
+            return
         recipe = self._recipe_from_inputs(base=self._current_recipe())
         recipe["recent"] = True
         if self.recipe_store is not None and recipe.get("id"):
@@ -1120,12 +1155,11 @@ class OpenInspectionRecipeDialog(QDialog):
     def _bind_recipe_folders(self):
         root = self._recipes_root()
         for recipe in self.recipes:
-            history = []
+            history = None
             if self.recipe_store is not None:
-                history = [
-                    f"{item.get('timestamp', '')}\t{item.get('event', '')}\t{item.get('detail', '')}"
-                    for item in self.recipe_store.history(recipe.get("inspection", ""))
-                ]
+                entries = self.recipe_store.recipe_history(recipe)
+                if entries:
+                    history = history_log_lines(recipe, entries)
             ensure_recipe_folder(recipe, root, history)
         for place in getattr(self, "places", []):
             match = next(
@@ -1167,7 +1201,8 @@ class OpenInspectionRecipeDialog(QDialog):
     def _refresh_recipes(self):
         if self.recipe_store is not None:
             self.recipes = self.recipe_store.list_recipes()
-        self._bind_recipe_folders()
+        if not self.selection_only:
+            self._bind_recipe_folders()
         self._populate_device_list()
 
     def _recipe_needs_save(self, recipe) -> bool:
@@ -1175,8 +1210,8 @@ class OpenInspectionRecipeDialog(QDialog):
             return False
         if recipe.get("dirty"):
             return True
-        folder = Path(str(recipe.get("path") or ""))
-        return not folder.is_dir()
+        path = recipe.get("path")
+        return not path or not Path(path).exists()
 
     def _show_recipe_operations_menu(self, position):
         index = self.table.indexAt(position)
@@ -1185,27 +1220,27 @@ class OpenInspectionRecipeDialog(QDialog):
         recipe = self._current_recipe()
 
         menu = QMenu(self)
-        open_label = "Save\tEnter" if getattr(self, "save_mode", False) else "Open Recipe\tEnter"
-        open_recipe = menu.addAction(open_label)
+        open_recipe = None if self.save_mode else menu.addAction("Open Recipe\tEnter")
         save_recipe = None
         if self._recipe_needs_save(recipe):
             save_recipe = menu.addAction("Save Recipe")
         open_explorer = menu.addAction("Open in Explorer")
         refresh = menu.addAction("Refresh\tF5")
         clear_recent = None
-        if self.current_source == "recent" and recipe:
+        if not self.save_mode and self.current_source == "recent" and recipe:
             clear_recent = menu.addAction("Clear Recent Items")
         menu.addSeparator()
         delete_recipe = menu.addAction("Delete\tDel")
 
         has_recipe = recipe is not None
-        open_recipe.setEnabled(has_recipe)
-        open_explorer.setEnabled(has_recipe)
-        delete_recipe.setEnabled(has_recipe)
+        if open_recipe is not None:
+            open_recipe.setEnabled(has_recipe)
+        open_explorer.setEnabled(has_recipe and self.path_open_button.isEnabled())
+        delete_recipe.setEnabled(has_recipe and self.delete_button.isEnabled())
 
         global_position = self.table.viewport().mapToGlobal(position)
         action = menu.exec(global_position) if hasattr(menu, "exec") else menu.exec_(global_position)
-        if action == open_recipe:
+        if open_recipe is not None and action == open_recipe:
             self._open_selected()
         elif save_recipe is not None and action == save_recipe:
             self._save_current_recipe()
@@ -1302,11 +1337,15 @@ class OpenInspectionRecipeDialog(QDialog):
         recipe = self._current_recipe()
         if not recipe:
             return
-        ensure_recipe_folder(recipe, self._recipes_root())
+        if not self.save_mode:
+            ensure_recipe_folder(recipe, self._recipes_root())
+        elif not recipe.get("path") or not Path(recipe["path"]).exists():
+            return
         folder = Path(str(recipe.get("path") or ""))
         if folder.is_file():
             folder = folder.parent
-        folder.mkdir(parents=True, exist_ok=True)
+        if not self.save_mode:
+            folder.mkdir(parents=True, exist_ok=True)
         self.path_edit.setText(recipe["path"])
         self.path_edit.setCursorPosition(0)
         self.path_edit.setToolTip(recipe["path"])
@@ -1320,6 +1359,8 @@ class OpenInspectionRecipeDialog(QDialog):
         self._populate_device_list()
 
     def _delete_current_recipe(self):
+        if self.selection_only:
+            return
         recipe = self._current_recipe()
         if not recipe:
             return

@@ -23,6 +23,7 @@ from ...qt_compat import (
     QPainter,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     Qt,
@@ -358,6 +359,7 @@ class TestsSetupDialog(QDialog):
         self.die_size_um = [float(value) for value in die_size_um[:2]]
         self.defect_data = deepcopy(defect_data or {})
         self.wafer_context_provider = wafer_context_provider
+        self.wafer_map = {}
         self.tests = [
             normalize_test(item, index + 1, wafer_type, wafer_orientation)
             for index, item in enumerate(tests or [])
@@ -367,6 +369,7 @@ class TestsSetupDialog(QDialog):
         self.current_test = max(0, min(int(initial_test_index), len(self.tests) - 1)) if self.tests else 0
         self.test_clipboard = None
         self.sample_plan_clipboard = None
+        self.sample_plan_page = None
         self.stage_orientation = wafer_orientation
         self.stage_rotation_performed = False
         self._loading = False
@@ -440,6 +443,8 @@ class TestsSetupDialog(QDialog):
         if self.wafer_context_provider is None:
             return
         context = self.wafer_context_provider() or {}
+        self.wafer_map = context.get("wafer_map") or {}
+        self.inner_die_defined = bool(self.wafer_map.get("inner_die_defined", self.inner_die_defined))
         self.update_wafer_context(
             wafer_loaded=context.get("wafer_loaded", self.wafer_loaded),
             wafer_aligned=context.get("wafer_aligned", self.wafer_aligned),
@@ -456,7 +461,13 @@ class TestsSetupDialog(QDialog):
             QFrame#rightPanel { background: #e7e4dc; border-left: 1px solid #a8a49a; }
             """
         )
-        root = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages)
+        self.summary_page = QWidget()
+        self.pages.addWidget(self.summary_page)
+        root = QHBoxLayout(self.summary_page)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
         root.addWidget(self._left_menu())
@@ -1406,6 +1417,10 @@ class TestsSetupDialog(QDialog):
         self.tests[index]["care_areas"] = state
 
     def _sample_plan(self):
+        if self.sample_plan_page is not None:
+            self.sample_plan_page.setFocus()
+            return
+        self._refresh_external_wafer_context()
         test = self.tests[self.current_test]
         if test.get("mode") == "No Test":
             QMessageBox.warning(self, "Sample Plan", "Define the current test before editing its sample plan.")
@@ -1414,11 +1429,23 @@ class TestsSetupDialog(QDialog):
         plan["master_plans"] = self._shared_master_plans()
         dialog = SamplePlanDialog(
             plan,
+            wafer_map=self.wafer_map,
             inner_die_defined=self.inner_die_defined,
-            parent=self,
+            parent=self.pages,
+            embedded=True,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self.sample_plan_page = dialog
+        dialog.finished.connect(self._leave_sample_plan)
+        self.pages.addWidget(dialog)
+        self.pages.setCurrentWidget(dialog)
+        dialog.inspection_type_buttons[dialog.state["inspection_type"]].setFocus()
+
+    def _leave_sample_plan(self, result):
+        dialog = self.sample_plan_page
+        if dialog is None:
+            return
         if result == QDialog.Accepted and dialog.result_state is not None:
+            test = self.tests[self.current_test]
             test["sample_plan"] = deepcopy(dialog.result_state)
             masters = deepcopy(dialog.result_state.get("master_plans", {}))
             for other in self.tests:
@@ -1429,6 +1456,11 @@ class TestsSetupDialog(QDialog):
             test["status"] = "Incomplete"
             self.changed = True
             self._rebuild_matrix()
+        self.sample_plan_page = None
+        self.pages.setCurrentWidget(self.summary_page)
+        self.pages.removeWidget(dialog)
+        dialog.deleteLater()
+        self.module_buttons["Sample Plan"].setFocus()
 
     def _shared_master_plans(self):
         for test in self.tests:
@@ -1513,6 +1545,10 @@ class TestsSetupDialog(QDialog):
                 "Fourier Filter is enabled for this test. Complete Fourier Filter Training before Light Training.",
             )
             return
+        pixel = (test.get("inspection_optics") or {}).get("pixel_size")
+        host = self.window()
+        if pixel and hasattr(host, "set_test_optics_pixel"):
+            host.set_test_optics_pixel(pixel)
         dialog = LightTrainingDialog(
             test.get("light_training"),
             test_name=test.get("name", f"Test {self.current_test + 1}"),

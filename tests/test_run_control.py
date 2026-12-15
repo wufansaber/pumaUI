@@ -612,6 +612,26 @@ class RunControlTests(unittest.TestCase):
         self.assertTrue(report["clustering"]["auto"])
         self.assertGreaterEqual(report["clustering"]["distance_threshold_um"], 100.0)
 
+    def test_repeater_analysis_uses_wafer_map_reticle_and_lower_left_reference(self):
+        from puma_ui.modules.reticle import reticle_indices
+
+        layout = {"reticle_qualification": True, "reticle_width": 3, "reticle_height": 2,
+                  "die_pitch_width": 5000, "die_pitch_height": 6000,
+                  "origin_die": [20, 10], "reference_die": [21, 9]}
+        self.assertEqual(reticle_indices(layout, 1, 1), ((0, 0), (0, 0)))
+        self.assertEqual(reticle_indices(layout, 3, 2), ((0, 0), (2, 1)))
+        self.assertEqual(reticle_indices(layout, 0, 0), ((-1, -1), (2, 1)))
+        defects = [
+            {"id": i, "die_x": x, "die_y": y, "die_local_x_um": 15, "die_local_y_um": 20}
+            for i, (x, y) in enumerate([(1, 1), (4, 1), (1, 3), (2, 1), (1, 2)], 1)
+        ]
+        recipe = {"wafer_map": layout, "wafer_post_processing": {"operations": [{
+            "name": "Repeater Analysis", "enabled": True,
+            "parameters": {"algorithm": "Reticle Wafer", "repeater_threshold": 3},
+        }]}}
+        processed, _ = apply_wafer_post_processing(defects, recipe)
+        self.assertEqual([d["repeater"] for d in processed], [True, True, True, False, False])
+
     def test_repeater_analysis_marks_coincident_die_locations(self):
         defects = [
             {"id": 1, "die_x": 1, "die_y": 0, "die_local_x_um": 25.0, "die_local_y_um": 30.0},

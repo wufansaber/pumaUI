@@ -22,7 +22,6 @@ from puma_ui.modules.show_wafer import ShowWaferPanel
 from puma_ui.modules.wafer_alignment.dialogs import AlignmentMenuDialog, AutoSiteSelectionDialog
 from puma_ui.modules.wafer_handling.dialog import WaferHandlingDialog
 from puma_ui.modules.wafer_map.dialog import (
-    EditMapDialog,
     WaferMapSetupDialog,
     WaferMapSiteSelectionDialog,
 )
@@ -91,11 +90,12 @@ def main() -> None:
         site_selection._mark_site()
     capture(site_selection, "wafer-map-site-selection-1120x880.png", (1120, 880))
 
-    edit_map = EditMapDialog(valid_die_count=2714)
+    wafer_map._open_edit_map()
+    edit_map = wafer_map.edit_map_page
     edit_map.edge_enabled.setChecked(True)
     edit_map._apply_edge_boundary()
     edit_map._apply_die_action((18, 16))
-    capture(edit_map, "edit-map-1120x870.png", (1120, 870))
+    capture(wafer_map, "edit-map-1120x870.png", (1120, 870))
 
     alignment = AlignmentMenuDialog(alignment_state={
         "sites_defined": True,

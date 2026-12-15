@@ -6,7 +6,10 @@ import unittest
 from unittest.mock import patch
 
 from puma_ui.main_window import PumaMainWindow
+from puma_ui.modules.image_display import AdvancedOpticsDialog
+from puma_ui.modules.wafer_map.dialog import WaferMapSetupDialog
 from puma_ui.modules.results_review import ReviewWorkspace
+from puma_ui.modules.results_review.dialogs import AdvancedReviewOpticsSettingsDialog
 from puma_ui.qt_compat import QApplication, QDialog, QMessageBox, Qt
 from puma_ui.recipe_store import RecipeStore
 
@@ -347,6 +350,264 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
             process_events()
         dialog.assert_called_once()
 
+    def test_setup_optics_batch_updates_camera_once_and_restores_brightfield(self):
+        window = self.make_window()
+        window._navigate_to("setup")
+        window.aperture_spin.setValue(37)
+        window.open_image_display()
+        camera = window.image_display_window
+        view = camera.viewport
+        self.assertEqual(view.toolbar_optics["aperture"], 37)
+        self.assertFalse(window.apply_optics_button.isEnabled())
+        before = view.grab().toImage()
+        window.disengage_optics_button.click()
+        with patch.object(camera, "set_toolbar_optics", wraps=camera.set_toolbar_optics) as sync:
+            window.imaging_mode_combo.setCurrentText("DarkField")
+            self.assertFalse(window.aperture_spin.isEnabled())
+            self.assertEqual(window.aperture_spin.value(), 100)
+            window.auto_light_button.click()
+            window.illumination_spin.setValue(71)
+            window.pixel_size_combo.setCurrentIndex(2)
+            window.focus_offset_spin.setValue(0.125)
+            sync.assert_not_called()
+            self.assertEqual(before, view.grab().toImage())
+            window.apply_optics_button.click()
+            sync.assert_called_once()
+        self.assertNotEqual(before, view.grab().toImage())
+        self.assertEqual(view.toolbar_optics["focus_offset"], 0.125)
+        self.assertEqual(view.toolbar_optics["light_level"], 71)
+        self.assertEqual(view._optical_zoom(), 4 * view.zoom_percent)
+        camera._acquire_image()
+        captured = view.capture["optics"]["toolbar_optics"]
+        window.imaging_mode_combo.setCurrentText("BrightField")
+        self.assertEqual(window.aperture_spin.value(), 37)
+        window.aperture_spin.setValue(52)
+        window.engage_optics_button.click()
+        self.assertEqual(window.imaging_mode_combo.currentText(), "DarkField")
+        window.imaging_mode_combo.setCurrentText("BrightField")
+        self.assertEqual(view.toolbar_optics["aperture"], 37)
+        self.assertEqual(captured["aperture"], 100)
+        self.assertTrue(window.aperture_spin.isEnabled())
+        window.ruler_button.click()
+        self.assertTrue(view.show_ruler)
+
+    def test_advanced_optics_cancel_and_apply_respect_disengaged_setup(self):
+        window = self.make_window()
+        window._navigate_to("setup")
+        window.aperture_spin.setValue(41)
+        window.imaging_mode_combo.setCurrentText("DarkField")
+        window.disengage_optics_button.click()
+        original = window.current_recipe.get("review_optics")
+
+        def edit(dialog):
+            dialog.imaging_mode.setCurrentText("BrightField")
+            self.assertEqual(dialog.aperture.value(), 41)
+            dialog.focus_step.setValue(0.025)
+            dialog.focus_offset.setValue(-0.125)
+
+        with patch.object(AdvancedReviewOpticsSettingsDialog, "exec", edit):
+            window.open_review_optics()
+        self.assertEqual(window.focus_offset_spin.value(), 0)
+        self.assertEqual(window.current_recipe.get("review_optics"), original)
+        with patch.object(AdvancedReviewOpticsSettingsDialog, "exec", lambda d: (edit(d), d._accept())):
+            window.open_review_optics()
+        self.assertEqual(window.focus_offset_spin.value(), -0.125)
+        self.assertEqual(window.focus_offset_spin.singleStep(), 0.025)
+        self.assertFalse(window.optics_engaged)
+        self.assertEqual(window.optics_applied_settings["focus_offset"], -0.125)
+        self.assertEqual(window.current_recipe["review_optics"]["aperture"], 41)
+        saved = window.current_recipe.copy()
+        window.ruler_button.click()
+        window._reset_toolbar_optics({})
+        self.assertEqual(window.optics_applied_settings, window._default_toolbar_optics)
+        self.assertFalse(window.ruler_visible)
+        window._reset_toolbar_optics(saved)
+        self.assertEqual(window.focus_offset_spin.value(), -0.125)
+        self.assertEqual(window.aperture_spin.value(), 41)
+        review = ReviewWorkspace(review_result(), current_recipe=saved)
+        self.assertEqual(review.review_optics_state["aperture"], window.review_optics_files["DefaultReview"]["aperture"])
+
+    def test_manual_alignment_keeps_darkfield_and_automatic_controls_disabled(self):
+        window = self.make_window()
+        window.imaging_mode_combo.setCurrentText("DarkField")
+        window.enable_optics_for_manual_alignment()
+        self.assertFalse(window.aperture_spin.isEnabled())
+        self.assertFalse(window.illumination_spin.isEnabled())
+        self.assertFalse(window.apply_optics_button.isEnabled())
+
+    def test_named_optics_xml_is_shared_persistent_and_separate_from_inspection(self):
+        window = self.make_window()
+        dialog = AdvancedReviewOpticsSettingsDialog(
+            window.optics_applied_settings, window.review_optics_files, window,
+        )
+        dialog.focus_step.setValue(0.003)
+        dialog.focus_step.stepUp()
+        dialog.focus_offset.stepUp()
+        self.assertEqual(dialog.focus_offset.value(), 0.004)
+        dialog.named_settings.setCurrentText("A" * 22)
+        with patch.object(QMessageBox, "warning") as warning:
+            dialog._save_file()
+            warning.assert_called_once()
+        self.assertNotIn("A" * 22, dialog.files)
+        custom = "A" * 21
+        dialog.named_settings.setCurrentText(custom)
+        dialog._save_file()
+        dialog.named_settings.setCurrentText("DefaultReview")
+        dialog._save_file()
+        self.assertEqual(window.focus_offset_spin.value(), 0)
+        dialog.reject()
+        review = ReviewWorkspace(review_result(), parent=window)
+        self.assertIs(review.review_optics_files, dialog.files)
+        self.assertEqual(review.review_focus.value(), 0.004)
+        self.assertEqual(review.review_focus.singleStep(), 0.004)
+        inspection = AdvancedOpticsDialog(window)
+        self.assertNotIn("DefaultReview", inspection.profiles)
+        self.assertNotIn("DefaultInspection", dialog.files)
+        self.assertIn("DefaultAlignmentLowMag", inspection.profiles)
+        self.assertIn("DefaultInspection", inspection.profiles)
+        folder = self.store.path.parent / "Optics" / "Review"
+        self.assertTrue((folder / (custom + ".xml")).is_file())
+        reopened = self.make_window()
+        self.assertEqual(reopened.focus_offset_spin.value(), 0.004)
+        editor = AdvancedReviewOpticsSettingsDialog(
+            reopened.optics_applied_settings, reopened.review_optics_files, reopened,
+        )
+        editor.focus_offset.setValue(1.25)
+        editor.named_settings.setCurrentText(custom)
+        editor._load_file()
+        self.assertEqual(editor.focus_offset.value(), 0.004)
+        long_default = "DefaultScribeLinesDefinitionHighMag"
+        editor.named_settings.setCurrentText(long_default)
+        editor._save_file()
+        self.assertEqual(reopened.review_optics_files[long_default]["focus_step"], 0.004)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            editor._delete_file()
+        self.assertFalse((folder / (long_default + ".xml")).exists())
+        self.assertNotIn(long_default, self.make_window().review_optics_files)
+
+    def test_advanced_review_optics_apply_then_cancel_retains_only_applied_values(self):
+        review = ReviewWorkspace(review_result())
+        review.show()
+        review.optics_engage_button.click()
+        review.review_focus.setValue(2)
+        dialog = AdvancedReviewOpticsSettingsDialog(
+            review._optics_form_values(), review.review_optics_files, review, review._install_optics_values,
+        )
+        dialog.show()
+        dialog.focus_offset.setValue(1.25)
+        self.assertEqual(review.review_optics_state["focus_offset"], 0)
+        dialog._apply()
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(review.review_optics_state["focus_offset"], 1.25)
+        self.assertFalse(review.optics_engaged)
+        dialog.focus_offset.setValue(2.5)
+        dialog.reject()
+        self.assertEqual(review.review_focus.value(), 1.25)
+        self.assertEqual(review.image_widgets[0].optics["focus_offset"], 1.25)
+        self.assertIsNone(review._pending_optics)
+
+    def test_inspection_optics_alignment_and_light_training_use_inspection_pixels(self):
+        from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test
+
+        window = self.make_window()
+        window._navigate_to("setup")
+        window.wafer_runtime_state["wafer_loaded"] = True
+        inspection = AdvancedOpticsDialog(window)
+        inspection.named_settings.setCurrentText("DefaultAlignmentLowMag")
+        inspection.pixel_size.setCurrentText("SL8687")
+        inspection.focus_offset.setValue(1.234)
+        inspection._save_named_setting()
+        window.open_alignment_menu()
+        camera = window.workspace_pages["alignment"].image_display
+        self.assertEqual(camera.machine_optics["pixel_size"], "SL8687")
+        self.assertEqual(camera.machine_optics["focus"], "1.234 um")
+        before = window.optics_applied_settings.copy()
+        test = default_test(1)
+        test["inspection_optics"]["pixel_size"] = "SL890"
+        test["care_areas"]["groups"].append({
+            "name": "CA 1", "kind": "Care Area", "enabled": True, "areas": [[0, 0, 1, 1]],
+        })
+        test["fourier_trained"] = True
+        setup = TestsSetupDialog([test], parent=window)
+        setup.setWindowFlags(Qt.Widget)
+        with patch("puma_ui.modules.inspection_tests.dialog.LightTrainingDialog") as light:
+            light.return_value.exec.return_value = QDialog.Rejected
+            setup._light_training()
+            light.assert_called_once()
+        self.assertEqual(camera.machine_optics["pixel_size"], "SL890")
+        self.assertEqual(window.optics_applied_settings, before)
+
+    def test_wafer_map_optics_change_only_on_definition_mode_transitions(self):
+        window = self.make_window()
+        page = WaferMapSetupDialog(parent=window)
+        for name, focus in (("DefaultSetupLowMag", 1), ("DefaultSetupHighMag", 2),
+                            ("DefaultScribeLinesDefinitionHighMag", 3)):
+            window.review_optics_files[name]["focus_offset"] = focus
+        page._begin_wafer_map_sites()
+        self.assertEqual(window.focus_offset_spin.value(), 1)
+        for point in ((1000, 2000), (5000, 8000), (12000, 18000)):
+            page.set_stage_position(*point)
+            page._mark_current_site()
+        self.assertEqual(window.focus_offset_spin.value(), 2)
+        page._site_back()
+        self.assertEqual(window.focus_offset_spin.value(), 1)
+        page._leave_site_selection()
+        page._apply_die_values("wafer_map", 4000, 6000)
+        page.die_value_sites = [(1000, 2000), (5000, 8000)]
+        page._open_scribe_lines()
+        self.assertEqual(window.focus_offset_spin.value(), 3)
+        self.assertEqual(window.image_display_window.viewport._view_stage(), (5000, 8000))
+        page._cancel_scribe_lines()
+        window._set_automatic_light(False)
+        window.illumination_spin.setValue(43)
+        before = window.optics_applied_settings.copy()
+        page._open_reticle_size()
+        self.assertEqual(window.optics_applied_settings, before)
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.Yes):
+            page.reticle_page.reject()
+        page._open_edit_map()
+        self.assertEqual(window.focus_offset_spin.value(), 1)
+        self.assertTrue(window.automatic_light)
+
+    def test_review_optics_shortcuts_ruler_and_setup_camera_restoration(self):
+        window = self.make_window()
+        window._navigate_to("setup")
+        window.open_image_display()
+        view = window.image_display_window.viewport
+        setup = view.toolbar_optics.copy()
+        dialog = ReviewWorkspace(review_result(), parent=window)
+        dialog.show()
+        process_events()
+        self.assertEqual(dialog.review_optics_state["light_level"], 100)
+        self.assertEqual(dialog.review_optics_state["aperture"], 20)
+        dialog.review_aperture.setValue(47)
+        dialog.optics_engage_button.click()
+        before = dict(dialog.review_optics_state)
+        dialog.review_imaging_mode.setCurrentText("DarkField")
+        QTest.keyClick(dialog, Qt.Key_F3)
+        QTest.keyClick(dialog, Qt.Key_F7)
+        QTest.keyClick(dialog, Qt.Key_P, Qt.ControlModifier)
+        self.assertEqual(dialog.review_aperture.value(), 100)
+        self.assertFalse(dialog.review_aperture.isEnabled())
+        self.assertEqual(dialog.review_optics_state, before)
+        self.assertEqual(view.toolbar_optics, before)
+        dialog.apply_optics_button.click()
+        self.assertEqual(view.toolbar_optics["pixel_size"], dialog.review_pixel_size.currentText())
+        self.assertGreater(view.toolbar_optics["focus_offset"], 0)
+        dialog.review_imaging_mode.setCurrentText("BrightField")
+        self.assertEqual(dialog.review_aperture.value(), 47)
+        dialog.optics_engage_button.click()
+        self.assertEqual(dialog.review_imaging_mode.currentText(), "DarkField")
+        dialog.sizing_ruler_button.click()
+        dialog._select_id(2)
+        self.assertTrue(view.show_ruler)
+        self.assertEqual(view.review_defect["id"], 2)
+        self.assertTrue(all(image.show_ruler for image in dialog.image_widgets))
+        dialog.close()
+        self.assertEqual(view.toolbar_optics, setup)
+        self.assertFalse(view.show_ruler)
+        self.assertIsNone(view.review_defect)
+
     def test_review_navigation_selection_filter_and_optics_shortcuts(self):
         result = review_result()
         dialog = ReviewWorkspace(
@@ -394,6 +655,9 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
         process_events()
         self.assertEqual(len(dialog.visible_defects), 4)
 
+        QTest.keyClick(dialog, Qt.Key_F5)
+        self.assertEqual(dialog.review_optics_state["light_level"], 100)
+        dialog.light_mode_button.click()
         before = dict(dialog.review_optics_state)
         for key in (Qt.Key_F3, Qt.Key_F5, Qt.Key_F7):
             QTest.keyClick(dialog, key)

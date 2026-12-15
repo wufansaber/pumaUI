@@ -6,6 +6,8 @@ import math
 import re
 from uuid import NAMESPACE_OID, uuid4, uuid5
 
+from ..die_grid import inspection_layout
+from ..klarf_output import KlarfOutput
 from ..run_control.models import apply_wafer_post_processing
 
 
@@ -558,6 +560,13 @@ def export_klarf_text(result: dict, defects: list[dict] | None = None) -> str:
         if defects is not None
         else [item for item in result.get("defects", []) if item.get("klarf_included", True)]
     )
+    layout = (result.get("inspection_geometry") or {}).get("layout") or inspection_layout(result)
+    output = None
+    if (layout.get("die_pitch_width") and layout.get("die_pitch_height")
+            or layout.get("klarf_die_basis") in ("Inner Die", "Reticle")):
+        source = result.get("wafer_orientation", layout.get("notch_orientation"))
+        output = KlarfOutput(layout, source)
+    headers = output.headers() if output else []
     specification = list(result.get("defect_record_spec") or _KLARF_DEFECT_SPEC)
     lines = [
         "FileVersion 1 1;",
@@ -566,10 +575,13 @@ def export_klarf_text(result: dict, defects: list[dict] | None = None) -> str:
         f"WaferID {result.get('wafer_id', '')};",
         f"DeviceID {result.get('device', '')};",
         f"StepID {result.get('step', '')};",
+        *headers,
         f"DefectRecordSpec {len(specification)} {' '.join(specification)};",
         f"DefectList {len(selected)}",
     ]
     for defect in selected:
+        if output is not None:
+            defect = output.defect(defect)
         values = [_klarf_export_field(defect, name) for name in specification]
         lines.append(" ".join(_klarf_export_token(value) for value in values))
     lines.extend([";", "EndOfFile;"])

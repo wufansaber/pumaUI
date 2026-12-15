@@ -6,7 +6,11 @@ from math import hypot
 from pathlib import Path
 import re
 
+from .. import stage_link
+from ..die_grid import InspectionGrid, edge_boundary_fraction
 from ...qt_compat import (
+    QPainterPath,
+    QRectF,
     QCheckBox,
     QColor,
     QComboBox,
@@ -27,6 +31,7 @@ from ...qt_compat import (
     QPushButton,
     QRadioButton,
     QRegion,
+    QScrollArea,
     QSize,
     QSpinBox,
     QTableWidget,
@@ -184,7 +189,7 @@ def parse_display_color_scheme(text):
 def default_sample_plan() -> dict:
     return {
         "inspection_type": "Full Die",
-        "partial_die_edge_exclusion_um": 2000.0,
+        "partial_die_edge_exclusion_um": 3000.0,
         "selection_mode": "Primary Threshold",
         "coverage": 100.0,
         "coverage_basis": "Die Based",
@@ -234,24 +239,8 @@ def normalized_sample_plan(state: dict | None) -> dict:
     result["row_percentage"] = max(
         1.0, min(100.0, float(result.get("row_percentage", 50.0)))
     )
-    result["partial_die_edge_exclusion_um"] = max(
-        0.0, min(50000.0, float(result.get("partial_die_edge_exclusion_um", 2000.0)))
-    )
+    result["partial_die_edge_exclusion_um"] = float(result["partial_die_edge_exclusion_um"])
     return result
-
-
-def edge_boundary_fraction(state: dict, wafer_radius_um=150000.0) -> float:
-    """Return the radius fraction of the configured inner edge boundary."""
-    method = state.get("edge_exclusion_method", "In microns")
-    value = max(0.0, float(state.get("edge_exclusion_value", 0.0)))
-    if method == "As % of radius":
-        fraction = 1.0 - value / 100.0
-    elif method == "To current stage position":
-        fraction = float(state.get("stage_radius_fraction", 0.78))
-    else:
-        radius = max(1.0, float(wafer_radius_um))
-        fraction = 1.0 - value / radius
-    return max(0.05, min(0.98, fraction))
 
 
 def sample_plan_rows(state: dict, grid=31) -> list[int]:
@@ -310,16 +299,27 @@ def klarf_overrides(sites, grid=31):
 
 
 class SamplePlanDialog(QDialog):
-    def __init__(self, state=None, inner_die_defined=False, parent=None):
+    def __init__(self, state=None, inner_die_defined=False, parent=None, *, wafer_map=None, embedded=False):
         super().__init__(parent)
         self.state = normalized_sample_plan(state)
-        self.inner_die_defined = bool(inner_die_defined)
+        layout = dict(wafer_map or {})
+        layout.setdefault("inner_die_defined", inner_die_defined)
+        self.grid = InspectionGrid(self.state, layout)
+        self.state = self.grid.plan
+        self.inner_die_defined = self.grid.inner_defined
+        self.inner_shape = [self.grid.inner_rows, self.grid.inner_columns] if self.inner_die_defined else None
+        # Default once for a new subdivision. Respect a subsequent explicit Full/Partial choice.
+        if self.inner_die_defined and self.state.get("inner_die_shape") != self.inner_shape:
+            self.state["inspection_type"] = "Inner Die"
         self.result_state = None
         self.changed = False
         self.last_action_message = ""
         self.setWindowTitle("Sample Plan")
-        self.resize(1360, 760)
-        self.setMinimumSize(1280, 680)
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(1360, 760)
+            self.setMinimumSize(1280, 680)
         self.setStyleSheet(
             "QDialog { background: #cfcbc2; font-family: Arial; font-size: 10px; }"
             "QPushButton { background: #e7e5dc; border: 1px solid #77736b; min-height: 27px; padding: 2px 8px; }"
@@ -331,7 +331,7 @@ class SamplePlanDialog(QDialog):
         self.command_buttons = {}
 
         center = QVBoxLayout()
-        self.canvas = SamplePlanCanvas(self.state, self._canvas_changed)
+        self.canvas = SamplePlanCanvas(self.state, self._canvas_changed, grid=self.grid)
         center.addWidget(self.canvas, 1)
         self.status = QLabel()
         self.status.setAlignment(Qt.AlignCenter)
@@ -354,8 +354,18 @@ class SamplePlanDialog(QDialog):
         center.addLayout(footer)
         root.addLayout(center, 1)
         self.settings_panel = self._settings_panel()
-        root.addWidget(self.settings_panel)
+        if embedded:
+            self.canvas.setMinimumSize(240, 240)
+            controls = QScrollArea()
+            controls.setFrameShape(QFrame.NoFrame)
+            controls.setWidgetResizable(True)
+            controls.setWidget(self.settings_panel)
+            controls.setFixedWidth(self.settings_panel.width() + controls.verticalScrollBar().sizeHint().width())
+            root.addWidget(controls)
+        else:
+            root.addWidget(self.settings_panel)
         self._sync_controls()
+        self.changed = False
         self._refresh_status()
 
     @staticmethod
@@ -415,7 +425,11 @@ class SamplePlanDialog(QDialog):
         self.inspection_type_buttons = {}
         for name in ("Full Die", "Partial Die", "Inner Die"):
             button = QRadioButton(name)
-            button.setEnabled(name != "Inner Die" or self.inner_die_defined)
+            if name == "Partial Die" and not self.grid.allowed:
+                button.setEnabled(False)
+                button.setToolTip("Enable Allow Partial Die in Wafer Map > Edit Map first.")
+            elif name == "Inner Die":
+                button.setEnabled(self.inner_die_defined)
             button.toggled.connect(
                 lambda checked, value=name: self.inspection_type.setCurrentText(value)
                 if checked
@@ -429,16 +443,21 @@ class SamplePlanDialog(QDialog):
         partial_row.addStretch(1)
         partial_row.addWidget(QLabel("Die edge exclusion boundary"))
         self.partial_boundary = QDoubleSpinBox()
-        self.partial_boundary.setRange(0.0, 50000.0)
+        self.partial_boundary.setRange(-999999999, 999999999)
+        self.partial_boundary.setKeyboardTracking(False)
+        self.partial_boundary.setToolTip(f"Enter 0 to below {self.grid.limit:g} \u00b5m.")
         self.partial_boundary.setDecimals(0)
-        self.partial_boundary.setSuffix(" um")
-        self.partial_boundary.setFixedWidth(96)
+        self.partial_boundary.setSuffix(" \u00b5m")
+        self.partial_boundary.setFixedWidth(114)
         self.partial_boundary.valueChanged.connect(self._partial_boundary_changed)
         partial_row.addWidget(self.partial_boundary)
         layout.addLayout(partial_row)
 
         layout.addWidget(self._section_label("Choose Mode"))
-        mode_row = QHBoxLayout()
+        # Keep threshold buttons and inspection type in separate Qt exclusive groups.
+        mode_panel = QWidget()
+        mode_row = QHBoxLayout(mode_panel)
+        mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(3)
         self.mode_buttons = []
         mode_icons = {
@@ -458,7 +477,7 @@ class SamplePlanDialog(QDialog):
             )
             self.mode_buttons.append(button)
             mode_row.addWidget(button)
-        layout.addLayout(mode_row)
+        layout.addWidget(mode_panel)
 
         layout.addWidget(self._section_label("Apply Mode to Annular"))
         annular_row = QHBoxLayout()
@@ -478,43 +497,44 @@ class SamplePlanDialog(QDialog):
         self.command_buttons["Select Inside"] = self.command_buttons["Inside Die"]
         layout.addLayout(annular_row)
 
-        self.edge_method = QComboBox(panel)
-        self.edge_method.addItems(["In microns", "As % of radius", "To current stage position"])
-        self.edge_method.currentTextChanged.connect(self._edge_method_changed)
-        self.edge_method.hide()
         edge_row = QHBoxLayout()
         self.edge_enabled = QCheckBox("Distance from wafer edge")
         self.edge_enabled.toggled.connect(self._edge_enabled_changed)
         edge_row.addWidget(self.edge_enabled)
-        self.edge_percent = QDoubleSpinBox()
-        self.edge_percent.setRange(0.0, 99.0)
-        self.edge_percent.setDecimals(1)
-        self.edge_percent.setReadOnly(True)
-        self.edge_percent.setSuffix(" %")
-        self.edge_percent.setFixedWidth(72)
-        edge_row.addWidget(self.edge_percent)
-        edge_row.addWidget(QLabel("of radius ="))
-        self.edge_value = QDoubleSpinBox()
-        self.edge_value.setRange(0.0, 150000.0)
-        self.edge_value.setDecimals(0)
-        self.edge_value.setSuffix(" um")
-        self.edge_value.setFixedWidth(96)
-        self.edge_value.valueChanged.connect(self._edge_value_changed)
-        edge_row.addWidget(self.edge_value)
-        layout.addLayout(edge_row)
         self.apply_edge_button = QPushButton("Apply")
         self.apply_edge_button.clicked.connect(self._apply_edge)
-        self.apply_edge_button.hide()
-        self.allow_partial = QCheckBox("Allow Partial Die")
-        self.allow_partial.toggled.connect(self._allow_partial_changed)
-        self.allow_partial.hide()
+        self.edge_enabled.setToolTip(
+            "Partial and Inner Die use the larger of this distance and the die edge exclusion boundary."
+        )
+        edge_row.addStretch(1)
+        edge_row.addWidget(self.apply_edge_button)
+        layout.addLayout(edge_row)
+        self.edge_method = QComboBox()
+        self.edge_method.addItems(["In microns", "As % of radius", "To current stage position"])
+        self.edge_method.currentTextChanged.connect(self._edge_method_changed)
+        layout.addWidget(self.edge_method)
+        values = QHBoxLayout()
+        self.edge_percent = QDoubleSpinBox()
+        self.edge_percent.setRange(0, 100)
+        self.edge_percent.setDecimals(3)
+        self.edge_percent.setSuffix(" %")
+        self.edge_percent.valueChanged.connect(self._edge_percent_changed)
+        values.addWidget(self.edge_percent)
+        values.addWidget(QLabel("of radius ="))
+        self.edge_value = QDoubleSpinBox()
+        self.edge_value.setDecimals(0)
+        self.edge_value.setRange(0, self.grid.radius)
+        self.edge_value.setSuffix(" \u00b5m")
+        self.edge_value.valueChanged.connect(self._edge_value_changed)
+        values.addWidget(self.edge_value)
+        layout.addLayout(values)
 
         layout.addWidget(self._section_label("Apply Mode to Die Rows"))
         rows_grid = QGridLayout()
         rows_grid.setHorizontalSpacing(5)
         rows_grid.addWidget(QLabel("Starting at row"), 0, 0)
         self.row_start = QSpinBox()
-        self.row_start.setRange(1, SamplePlanCanvas.GRID)
+        self.row_start.setRange(1, self.grid.rows)
         self.row_start.valueChanged.connect(self._row_controls_changed)
         rows_grid.addWidget(self.row_start, 0, 1)
         self.row_pattern = QComboBox()
@@ -523,12 +543,12 @@ class SamplePlanDialog(QDialog):
         rows_grid.addWidget(self.row_pattern, 0, 2, 1, 2)
         rows_grid.addWidget(QLabel("Inspect every"), 1, 0)
         self.row_count_control = QSpinBox()
-        self.row_count_control.setRange(1, 31)
+        self.row_count_control.setRange(1, self.grid.rows)
         self.row_count_control.valueChanged.connect(self._row_controls_changed)
         rows_grid.addWidget(self.row_count_control, 1, 1)
         rows_grid.addWidget(QLabel("out of"), 1, 2)
         self.row_interval_control = QSpinBox()
-        self.row_interval_control.setRange(1, 31)
+        self.row_interval_control.setRange(1, self.grid.rows)
         self.row_interval_control.valueChanged.connect(self._row_controls_changed)
         rows_grid.addWidget(self.row_interval_control, 1, 3)
         rows_apply = self._icon_button("Apply", "rows", self._rows, width=64)
@@ -580,17 +600,20 @@ class SamplePlanDialog(QDialog):
         return panel
 
     def _sync_controls(self):
+        self.state["allow_partial_die"] = self.grid.allowed
+        if not self.grid.allowed and self.state["inspection_type"] == "Partial Die":
+            self.state["inspection_type"] = "Full Die"
+        if not self.inner_die_defined and self.state["inspection_type"] == "Inner Die":
+            self.state["inspection_type"] = "Full Die"
         self.inspection_type.setCurrentText(self.state["inspection_type"])
         for name, button in self.inspection_type_buttons.items():
             button.setChecked(name == self.state["inspection_type"])
-        self.partial_boundary.setValue(float(self.state["partial_die_edge_exclusion_um"]))
-        self.partial_boundary.setEnabled(self.state["inspection_type"] == "Partial Die")
+        self._sync_boundary()
         for button in self.mode_buttons:
             button.setChecked(button.text() == self.state["selection_mode"])
+        self.edge_enabled.blockSignals(True)
         self.edge_enabled.setChecked(bool(self.state["edge_exclusion_enabled"]))
-        self.edge_method.setCurrentText(self.state["edge_exclusion_method"])
-        self.edge_value.setValue(float(self.state["edge_exclusion_value"]))
-        self.allow_partial.setChecked(bool(self.state["allow_partial_die"]))
+        self.edge_enabled.blockSignals(False)
         coverage = float(self.state["coverage"])
         self.coverage.setCurrentText(f"{coverage:g}%")
         self.coverage_basis.setCurrentText(self.state.get("coverage_basis", "Die Based"))
@@ -604,14 +627,32 @@ class SamplePlanDialog(QDialog):
             self.row_pattern.setCurrentText("Number of rows")
         self._update_edge_controls()
 
+    def _sync_boundary(self):
+        self.partial_boundary.setEnabled(self.grid.partial or self.grid.inner)
+        self.partial_boundary.setValue(self.grid.boundary_um)
+
     def _set_inspection_type(self, value):
         self.state["inspection_type"] = value
         if hasattr(self, "partial_boundary"):
-            self.partial_boundary.setEnabled(value == "Partial Die")
+            self._sync_boundary()
+            self._update_edge_controls()
         self._changed()
 
+    def _valid_boundary(self, value):
+        if 0 <= value < self.grid.limit:
+            return True
+        QMessageBox.critical(
+            self, "Puma 9xxx -- Msg C00200B3H (-1073610573)",
+            f"Value {value:g} out of range: 0 to below {self.grid.limit:g}.",
+        )
+        return False
+
     def _partial_boundary_changed(self, value):
-        self.state["partial_die_edge_exclusion_um"] = float(value)
+        if not self._valid_boundary(value):
+            previous = self.grid.boundary_um
+            self.partial_boundary.setValue(previous if 0 <= previous < self.grid.limit else 0)
+            return
+        self.state[self.grid.boundary_key] = float(value)
         self._changed()
 
     def _set_mode(self, value):
@@ -620,28 +661,27 @@ class SamplePlanDialog(QDialog):
 
     def _edge_enabled_changed(self, checked):
         self.state["edge_exclusion_enabled"] = bool(checked)
+        self.state["edge_exclusion_configured"] = True
         self._update_edge_controls()
         self._changed()
 
-    def _edge_method_changed(self, value):
-        self.state["edge_exclusion_method"] = value
+    def _edge_method_changed(self, method):
+        distance = 1 - edge_boundary_fraction(self.state, self.grid.radius)
+        if method == "To current stage position":
+            self.state["stage_radius_fraction"] = min(1, hypot(*stage_link.current_stage()) / self.grid.radius)
+        self.state.update(edge_exclusion_method=method,
+                          edge_exclusion_value=distance * (100 if method == "As % of radius" else self.grid.radius))
+        self._update_edge_controls()
+        self._changed()
+
+    def _edge_percent_changed(self, value):
+        self.state.update(edge_exclusion_method="As % of radius", edge_exclusion_value=float(value))
         self._update_edge_controls()
         self._changed()
 
     def _edge_value_changed(self, value):
-        self.state["edge_exclusion_value"] = float(value)
-        if hasattr(self, "edge_percent"):
-            if self.edge_method.currentText() == "As % of radius":
-                percentage = float(value)
-            else:
-                percentage = float(value) / 150000.0 * 100.0
-            self.edge_percent.blockSignals(True)
-            self.edge_percent.setValue(percentage)
-            self.edge_percent.blockSignals(False)
-        self._changed()
-
-    def _allow_partial_changed(self, checked):
-        self.state["allow_partial_die"] = bool(checked)
+        self.state.update(edge_exclusion_method="In microns", edge_exclusion_value=float(value))
+        self._update_edge_controls()
         self._changed()
 
     def _coverage_changed(self, text):
@@ -673,17 +713,28 @@ class SamplePlanDialog(QDialog):
 
     def _update_edge_controls(self):
         enabled = self.edge_enabled.isChecked()
+        method = self.state["edge_exclusion_method"]
+        self.edge_method.setVisible(not (self.grid.partial or self.grid.inner))
         self.edge_method.setEnabled(enabled)
-        self.edge_value.setEnabled(enabled and self.edge_method.currentText() != "To current stage position")
-        self.edge_percent.setEnabled(enabled)
-        value = float(self.state.get("edge_exclusion_value", 0.0))
-        percentage = value if self.edge_method.currentText() == "As % of radius" else value / 150000.0 * 100.0
-        self.edge_percent.setValue(percentage)
+        self.edge_method.blockSignals(True)
+        self.edge_method.setCurrentText(method)
+        self.edge_method.blockSignals(False)
+        enabled = enabled and (self.grid.partial or self.grid.inner or method != "To current stage position")
+        distance = 1 - edge_boundary_fraction(self.state, self.grid.radius)
+        for control, scale in ((self.edge_percent, 100), (self.edge_value, self.grid.radius)):
+            control.setEnabled(enabled)
+            control.blockSignals(True)
+            control.setValue(distance * scale)
+            control.blockSignals(False)
 
     def _apply_edge(self):
-        if not self.edge_enabled.isChecked():
+        if self.grid.partial or self.grid.inner:
+            self._edge()
+        else:
             self.edge_enabled.setChecked(True)
-        self.canvas.apply_edge_exclusion()
+            if self.edge_method.currentText() == "To current stage position":
+                self._edge_method_changed(self.edge_method.currentText())
+            self.canvas.apply_edge_exclusion()
 
     def _entire_wafer(self):
         self.canvas.apply_region("entire")
@@ -772,13 +823,22 @@ class SamplePlanDialog(QDialog):
 
     def _refresh_status(self):
         counts = {mode: 0 for mode in SELECTION_MODES}
-        for mode in self.state["overrides"].values():
-            counts[mode] = counts.get(mode, 0) + 1
+        children = 0
+        for cell in self.grid.cells():
+            mode = self.grid.mode(*cell)
+            counts[mode] += 1
+            if self.grid.inner and mode != "Do Not Inspect":
+                children += self.grid.inner_count(*cell)
+        total = sum(counts.values())
+        inspected = total - counts["Do Not Inspect"]
+        self.undo_button.setEnabled(bool(self.canvas.history))
+        self.redo_button.setEnabled(bool(self.canvas.redo_stack))
         self.status.setText(
-            f"Coverage {float(self.state['coverage']):g}%   |   "
-            f"Total Inspectable Dies {inspectable_die_count(self.state)}\n"
-            f"Modified die {len(self.state['overrides'])}   |   "
+            f"Total Valid Dies {total}   |   Total Inspectable Dies {inspected}   |   "
+            f"Inspected {100 * inspected / max(total, 1):.1f}%   |   Coverage {float(self.state['coverage']):g}%\n"
+            f"Primary {counts['Primary Threshold']}   |   Secondary {counts['Secondary Threshold']}   |   "
             f"Excluded {counts['Do Not Inspect']}   |   Do Not Report {counts['Do Not Report']}"
+            + (f"   |   Complete Inner Dies {children}" if self.grid.inner else "")
             + (f"\n{self.last_action_message}" if self.last_action_message else "")
         )
 
@@ -790,34 +850,27 @@ class SamplePlanDialog(QDialog):
                 "Define Inner Die during Wafer Map Setup before using Inner Die inspection.",
             )
             return
+        if (self.grid.partial or self.grid.inner) and not self._valid_boundary(self.partial_boundary.value()):
+            return
+        self.state["inner_die_shape"] = self.inner_shape
+        self.state["selected_count"] = inspectable_die_count(self.state, grid=self.grid)
         self.result_state = deepcopy(self.state)
         self.accept()
 
 
-def inspectable_die_count(state) -> int:
-    """Dies the sample-plan wafer draws that are not marked Do Not Inspect."""
-    state = state or {}
-    overrides = state.get("overrides") or {}
-    grid = SamplePlanCanvas.GRID
-    center = (grid - 1) / 2
-    count = 0
-    for row in range(grid):
-        for col in range(grid):
-            if hypot(col - center, row - center) > center - 0.35:
-                continue
-            key = f"{col - grid // 2},{row - grid // 2}"
-            if overrides.get(key, "Primary Threshold") != "Do Not Inspect":
-                count += 1
-    return count
+def inspectable_die_count(state, wafer_map=None, *, grid=None) -> int:
+    grid = grid or InspectionGrid(state or {}, wafer_map)
+    return sum(1 for _ in grid.cells(inspected=True))
 
 
 class SamplePlanCanvas(QWidget):
     GRID = 31
 
-    def __init__(self, state, on_change, parent=None):
+    def __init__(self, state, on_change, parent=None, *, grid=None):
         super().__init__(parent)
         self.state = state
         self.on_change = on_change
+        self.grid = grid or InspectionGrid(state)
         self.history = []
         self.redo_stack = []
         self.last_action_message = ""
@@ -826,13 +879,6 @@ class SamplePlanCanvas(QWidget):
     def _geometry(self):
         side = min(self.width(), self.height()) - 26
         return (self.width() - side) / 2, (self.height() - side) / 2, side, side / self.GRID
-
-    def _inside_wafer(self, col, row):
-        center = (self.GRID - 1) / 2
-        return hypot(col - center, row - center) <= center - 0.35
-
-    def _key(self, col, row):
-        return f"{col - self.GRID // 2},{row - self.GRID // 2}"
 
     def _snapshot(self):
         self.history.append(deepcopy(self.state["overrides"]))
@@ -847,16 +893,18 @@ class SamplePlanCanvas(QWidget):
         cells = [
             (col, row)
             for col, row in dict.fromkeys(cells)
-            if self._inside_wafer(col, row)
+            if self.grid.eligible(col, row)
         ]
-        self._snapshot()
         mode = self.state["selection_mode"]
         changed = 0
         for col, row in cells:
-            key = self._key(col, row)
+            key = self.grid.key(col, row)
             previous = self.state["overrides"].get(key, "Primary Threshold")
-            if previous != mode:
-                changed += 1
+            if previous == mode:
+                continue
+            if not changed:
+                self._snapshot()
+            changed += 1
             if mode == "Primary Threshold":
                 self.state["overrides"].pop(key, None)
             else:
@@ -868,22 +916,18 @@ class SamplePlanCanvas(QWidget):
         self.on_change()
 
     def apply_region(self, region):
-        center = (self.GRID - 1) / 2
-        boundary = edge_boundary_fraction(self.state)
-        half_cell_radius = 2 ** 0.5 * 0.5 / center
+        grid = self.grid
+        boundary = grid.radius * edge_boundary_fraction(self.state, grid.radius)
+        if grid.partial or grid.inner:
+            boundary = grid.inspection_radius
         cells = []
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                if not self._inside_wafer(col, row):
-                    continue
-                distance = hypot(col - center, row - center) / center
-                if (
-                    region == "entire"
-                    or region == "inside" and distance + half_cell_radius < boundary
-                    or region == "outside" and distance + half_cell_radius >= boundary
-                    or region == "edge" and distance >= 0.82
-                ):
-                    cells.append((col, row))
+        for col, row in grid.cells():
+            near, far = grid.distances(col, row)
+            if (region == "entire"
+                    or region == "inside" and far <= boundary
+                    or region == "outside" and far > boundary
+                    or region == "edge" and near < boundary < far):
+                cells.append((col, row))
         labels = {
             "entire": "Entire Wafer",
             "inside": "Inside Die",
@@ -893,24 +937,17 @@ class SamplePlanCanvas(QWidget):
         self._apply_cells(cells, labels.get(region, "Region"))
 
     def apply_rows(self):
-        selected_rows = sample_plan_rows(self.state, self.GRID)
+        selected_rows = sample_plan_rows(self.state, self.grid.rows)
         cells = [
             (col, row)
             for row in selected_rows
-            for col in range(self.GRID)
+            for col in range(self.grid.columns)
         ]
         self._apply_cells(cells, "Row Pattern")
 
     def apply_edge_exclusion(self):
-        boundary = edge_boundary_fraction(self.state)
-        center = (self.GRID - 1) / 2
-        half_cell_radius = 2 ** 0.5 * 0.5 / center
-        cells = []
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                distance = hypot(col - center, row - center) / center
-                if self._inside_wafer(col, row) and distance + half_cell_radius >= boundary:
-                    cells.append((col, row))
+        boundary = self.grid.radius * edge_boundary_fraction(self.state, self.grid.radius)
+        cells = [cell for cell in self.grid.cells() if self.grid.distances(*cell)[1] > boundary]
         previous = self.state["selection_mode"]
         self.state["selection_mode"] = "Do Not Inspect"
         self._apply_cells(cells, "Edge Exclusion")
@@ -940,44 +977,92 @@ class SamplePlanCanvas(QWidget):
 
     def mousePressEvent(self, event):
         pos = event.position() if hasattr(event, "position") else event.pos()
-        x0, y0, side, cell = self._geometry()
-        col = int((pos.x() - x0) / cell)
-        row = int((pos.y() - y0) / cell)
-        if 0 <= col < self.GRID and 0 <= row < self.GRID and self._inside_wafer(col, row):
-            self._apply_cells([(col, row)], "Die Selection")
+        x0, y0, side, _ = self._geometry()
+        point = self.grid.locate(2 * (pos.x() - x0) / side - 1, 1 - 2 * (pos.y() - y0) / side)
+        if point:
+            self._apply_cells([point[:2]], "Die Selection")
 
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
             painter.fillRect(self.rect(), QColor("#7d7d7d"))
-            x0, y0, side, cell = self._geometry()
-            center = (self.GRID - 1) / 2
-            for row in range(self.GRID):
-                for col in range(self.GRID):
-                    if not self._inside_wafer(col, row):
-                        continue
-                    key = self._key(col, row)
-                    mode = self.state["overrides"].get(key, "Primary Threshold")
-                    painter.setBrush(QColor(self.state.get("colors", MODE_COLORS).get(mode, MODE_COLORS[mode])))
-                    painter.setPen(QPen(QColor("#f5f5f5"), 1))
-                    painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), max(1, int(cell - 1)), max(1, int(cell - 1)))
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#ffffff"), 2))
-            painter.drawEllipse(int(x0), int(y0), int(side), int(side))
-            if self.state.get("edge_exclusion_enabled"):
-                fraction = edge_boundary_fraction(self.state)
-                inset = side * (1.0 - fraction) / 2
-                painter.setPen(QPen(QColor("#ff3030"), 2, Qt.DotLine))
-                painter.drawEllipse(int(x0 + inset), int(y0 + inset), int(side * fraction), int(side * fraction))
-            pitch = max(1, int(self.state.get("grid_pitch", 1)))
-            offset = int(self.state.get("grid_offset", 0)) % pitch
-            if pitch > 1:
-                painter.setPen(QPen(QColor("#202020"), 2, Qt.DashLine))
-                for index in range(offset, self.GRID, pitch):
-                    coordinate = int(x0 + index * cell)
-                    painter.drawLine(coordinate, int(y0), coordinate, int(y0 + side))
+            x0, y0, side, _ = self._geometry()
+            painter.setPen(QPen(QColor("#222222"), 1))
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(QRectF(x0, y0, side, side))
+            paint_sample_grid(painter, self.grid, x0, y0, side)
         finally:
             painter.end()
+
+
+def _paint_inner_die(painter, grid, col, row, rect):
+    """White parent outlines, blue subdivisions. Fill only complete children."""
+    w, h = rect.width() / grid.inner_columns, rect.height() / grid.inner_rows
+    full = grid.distances(col, row)[1] <= grid.inspection_radius
+    if full:
+        painter.drawRect(rect)
+        if min(w, h) < 2:
+            return
+    painter.save()
+    painter.setPen(QPen(QColor("#243cc5"), 0))
+    if full:
+        lines = QPainterPath()
+        for i in range(1, grid.inner_columns):
+            x = rect.left() + i * w
+            lines.moveTo(x, rect.top())
+            lines.lineTo(x, rect.bottom())
+        for j in range(1, grid.inner_rows):
+            y = rect.top() + j * h
+            lines.moveTo(rect.left(), y)
+            lines.lineTo(rect.right(), y)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(lines)
+    else:
+        for j in range(grid.inner_rows):
+            span = grid.inner_span(col, row, j)
+            if not span:
+                continue
+            y = rect.top() + j * h
+            if min(w, h) < 2:
+                painter.fillRect(QRectF(rect.left() + span.start*w, y, len(span)*w, h), painter.brush())
+            else:
+                for i in span:
+                    painter.drawRect(QRectF(rect.left() + i*w, y, w, h))
+    painter.restore()
+
+
+def paint_sample_grid(painter, grid, x0, y0, side, *, run=False):
+    scale = side / grid.diameter
+    cx, cy = x0 + side / 2, y0 + side / 2
+    radius = grid.inspection_radius * scale
+    clip = QPainterPath()
+    clip.addEllipse(cx - radius, cy - radius, radius * 2, radius * 2)
+    painter.save()
+    painter.setClipPath(clip)
+    colors = grid.plan.get("colors") or MODE_COLORS
+    painter.setPen(QPen(QColor("#ffffff"), 1))
+    for col, row in grid.cells(inspected=run):
+        left, top = grid.corner(col, row)
+        mode = grid.mode(col, row)
+        painter.setBrush(QColor("#bfbfbf" if run else colors.get(mode, MODE_COLORS[mode])))
+        rect = QRectF(cx + left * scale, cy + top * scale, grid.width * scale, grid.height * scale)
+        if grid.inner:
+            _paint_inner_die(painter, grid, col, row, rect)
+        else:
+            painter.drawRect(rect)
+    pitch = max(1, int(grid.plan.get("grid_pitch", 1)))
+    if pitch > 1:
+        painter.setPen(QPen(QColor("#202020"), 2, Qt.DashLine))
+        for index in range(int(grid.plan.get("grid_offset", 0)) % pitch, grid.columns, pitch):
+            x = int(cx + (grid.left + index * grid.width) * scale)
+            painter.drawLine(x, int(y0), x, int(y0 + side))
+    painter.restore()
+    if grid.plan.get("edge_exclusion_enabled") or grid.partial or grid.inner:
+        if not (grid.partial or grid.inner):
+            radius = side / 2 * edge_boundary_fraction(grid.plan, grid.radius)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#222222"), 1, Qt.DotLine))
+        painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
 
 
 class RowPatternDialog(QDialog):

@@ -10,7 +10,7 @@ from puma_ui.modules.inspection_tests import TestsSetupDialog, default_test
 from puma_ui.modules.lot_plan import LotPlanDialog
 from puma_ui.modules.run_control import RunOneWaferDialog
 from puma_ui.modules.wafer_post_processing import WaferPostProcessingDialog
-from puma_ui.qt_compat import QApplication, QLabel, QTimer, Qt
+from puma_ui.qt_compat import QApplication, QLabel, QMessageBox, QTimer, Qt
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import click, close_workspace_page, process_events, visible_button
@@ -104,9 +104,11 @@ class ManualEntryGateTests(unittest.TestCase):
         self.recipe["wafer_map"]["die_corner_adjustment_required"] = True
         self.window._set_current_recipe(self.recipe)
         self.assertTrue(self.window.tests_button.isEnabled())
-        with patch("puma_ui.main_window.QMessageBox.warning") as warning:
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as question:
             click(self.window.tests_button)
-        warning.assert_called_once()
+        question.assert_called_once()
+        self.assertIsInstance(self.window.workspace_stack.currentWidget(), TestsSetupDialog)
+        self.assertIn("Adjust Die Corner", self.window._setup_run_blocked_reason())
 
     def test_loaded_incomplete_recipe_opens_tests_without_redefining_wafer(self):
         loaded = self.store.save_recipe({

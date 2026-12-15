@@ -27,7 +27,8 @@ from ...qt_compat import (
     QWidget,
 )
 from ...widgets import ClassicButton, SubmenuButtonRow
-from ..inspection_tests.sample_plan import edge_boundary_fraction, normalized_sample_plan
+from ..die_grid import InspectionGrid
+from ..inspection_tests.sample_plan import edge_boundary_fraction, normalized_sample_plan, paint_sample_grid
 from .models import default_slot_wafer_id
 
 
@@ -47,6 +48,7 @@ class SetupRunWaferCanvas(QWidget):
         self._cache = QPixmap()
         self.sample_plan = normalized_sample_plan(None)
         self._plan_signature = None
+        self.inspection_grid = None
         self._fiducial = (180, "notch")
         self._scan_swath = 0
         self._scan_defects = []
@@ -58,6 +60,8 @@ class SetupRunWaferCanvas(QWidget):
             return
         plan = normalized_sample_plan(state if isinstance(state, dict) else None)
         signature = (
+            plan.get("inspection_type"), plan.get("partial_die_edge_exclusion_um"),
+            plan.get("inner_die_edge_exclusion_um"), plan.get("_wafer_map"), plan.get("edge_exclusion_configured"),
             tuple(sorted((plan.get("overrides") or {}).items())),
             bool(plan.get("edge_exclusion_enabled")),
             str(plan.get("edge_exclusion_method") or ""),
@@ -70,6 +74,8 @@ class SetupRunWaferCanvas(QWidget):
         if signature == self._plan_signature:
             return
         self.sample_plan = plan
+        self.inspection_grid = (InspectionGrid(plan, plan.get("_wafer_map"))
+                                if plan.get("inspection_type") in ("Partial Die", "Inner Die") else None)
         self._plan_signature = signature
         self._cached_size = (0, 0)
         self.update()
@@ -146,6 +152,10 @@ class SetupRunWaferCanvas(QWidget):
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(int(x0), int(y0), int(side), int(side))
         painter.setRenderHint(QPainter.Antialiasing, False)
+        if self.inspection_grid is not None:
+            paint_sample_grid(painter, self.inspection_grid, x0, y0, side, run=True)
+            self._paint_fiducial(painter, x0, y0, side, background)
+            return
         die_side = side * self.DIE_SCALE
         die_x0 = x0 + (side - die_side) / 2
         die_y0 = y0 + (side - die_side) / 2
@@ -253,6 +263,14 @@ class SetupRunWaferCanvas(QWidget):
         """Place each mock defect on a die the sample plan will inspect."""
         signature = (self._plan_signature, tuple(self._scan_defects))
         if signature == self._snapped_key:
+            return self._snapped_points
+        if self.inspection_grid is not None:
+            grid = self.inspection_grid
+            self._snapped_key = signature
+            self._snapped_points = [
+                (x, y) for x, y in self._scan_defects
+                if (point := grid.locate(x, y)) and grid.mode(*point[:2]) != "Do Not Inspect"
+            ]
             return self._snapped_points
         if not self._die_index() or not self._scan_defects:
             self._snapped_key = signature

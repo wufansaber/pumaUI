@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import shutil
@@ -9,8 +11,40 @@ from pathlib import Path
 from typing import Iterable, Optional
 from uuid import uuid4
 
+from .config import DEFAULT_OPERATOR
+
 
 SCHEMA_VERSION = 4
+HISTORY_NOTICE = "## Inspector generated recipe history file. DO NOT EDIT"
+HISTORY_COLUMNS = (
+    "VER", "DATE", "TOOLID", "SOFTWARE VERSION", "OPTICS TYPE",
+    "OPTICS SUBTYPE", "USER", "EVENT", "COMMENT",
+)
+
+
+def history_rows(entries):
+    """Render legacy records without attributing today's machine or operator to them."""
+    for version, entry in enumerate(entries, 1):
+        metadata = (
+            entry.get("timestamp"), entry.get("tool_id"), entry.get("software_version"),
+            entry.get("optics_type"), entry.get("optics_subtype"), entry.get("user"),
+            entry.get("change") or entry.get("event"),
+        )
+        yield (
+            str(version), *("—" if field in (None, "") else str(field) for field in metadata),
+            str(entry.get("detail") or "None"),
+        )
+
+
+def history_log_lines(recipe, entries):
+    yield HISTORY_NOTICE
+    yield recipe.get("inspection", "")
+    yield str(len(entries))
+    stream = io.StringIO()
+    writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+    writer.writerow(HISTORY_COLUMNS)
+    writer.writerows(history_rows(entries))
+    yield stream.getvalue().rstrip("\n")
 
 
 def _now() -> str:
@@ -31,6 +65,11 @@ def safe_recipe_part(value, fallback: str) -> str:
     cleaned = "".join("_" if character in '<>:"/\\|?*' else character for character in text)
     cleaned = cleaned.rstrip(" .")
     return cleaned or fallback
+
+
+def recipe_key(recipe: dict) -> tuple[str, str, str]:
+    """Identify one Windows library destination regardless of letter case."""
+    return tuple(safe_recipe_part(recipe.get(key), "").casefold() for key in ("device", "step", "inspection"))
 
 
 def recipe_folder_for(recipe: dict, root: Path) -> Path:
@@ -69,9 +108,11 @@ def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iter
     )
     lines = [str(line) for line in (history_lines or []) if str(line).strip()]
     if not lines:
-        lines.append(f"{recipe.get('last_modified', _now())}\tSave Recipe")
-    (folder / "History.Log").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (folder / "History.old").write_text("", encoding="utf-8")
+        lines = list(history_log_lines(recipe, []))
+    log = folder / "History.Log"
+    if history_lines is not None or not log.exists():
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (folder / "History.old").touch(exist_ok=True)
     (folder / "n.FLAG").write_text("", encoding="utf-8")
     (folder / "LotPlan.xml").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -610,22 +651,23 @@ class RecipeStore:
         if not managed_file:
             saved["path"] = str(recipe_folder_for(saved, self.recipes_root))
         existing = self._find(saved["id"])
+        change = ""
+        if event in ("Save Inspection", "Save Inspection As", "Save Recipe", "Create Recipe"):
+            change = "Created" if existing is None else "Modified"
+            if existing and recipe_key(existing) != recipe_key(saved):
+                change = "Moved"
         if existing is None:
             self._data["recipes"].append(saved)
         else:
             existing.clear()
             existing.update(saved)
-        self.record_history(event, saved, detail or saved.get("comments", ""), persist=False)
+        self.record_history(event, saved, detail or saved.get("comments", ""), change=change, persist=False)
         self.publish_recipe_folder(saved)
         self.flush()
         return deepcopy(saved)
 
     def publish_recipe_folder(self, recipe: dict) -> Path:
-        lines = [
-            f"{item.get('timestamp', '')}\t{item.get('event', '')}\t{item.get('detail', '')}"
-            for item in self._data["history"]
-            if item.get("inspection") == recipe.get("inspection")
-        ]
+        lines = history_log_lines(recipe, self.recipe_history(recipe))
         current = Path(str(recipe.get("path") or ""))
         if str(recipe.get("path") or "").lower().endswith(".json"):
             return write_recipe_folder(recipe_folder_for(recipe, self.recipes_root), recipe, lines)
@@ -744,11 +786,20 @@ class RecipeStore:
     def list_component_bundles(self) -> list[dict]:
         return deepcopy(self._data["components"])
 
-    def record_history(self, event: str, recipe: dict, detail: str = "", *, persist: bool = True):
+    def record_history(self, event: str, recipe: dict, detail: str = "", *, change="", persist: bool = True):
+        preferences = self._data["preferences"]
+        security = (preferences.get("system_admin") or {}).get("security") or {}
         self._data["history"].append(
             {
                 "timestamp": _now(),
                 "event": event,
+                "change": change,
+                "recipe_id": recipe.get("id"),
+                "user": security.get("current_user", DEFAULT_OPERATOR),
+                "tool_id": recipe.get("tool_id", preferences.get("tool_id")),
+                "software_version": recipe.get("software_version"),
+                "optics_type": recipe.get("optics_type", preferences.get("optics_type")),
+                "optics_subtype": recipe.get("optics_subtype", preferences.get("optics_subtype")),
                 "inspection": recipe.get("inspection", ""),
                 "device": recipe.get("device", ""),
                 "step": recipe.get("step", ""),
@@ -763,6 +814,17 @@ class RecipeStore:
         if inspection:
             entries = [item for item in entries if item.get("inspection") == inspection]
         return deepcopy(entries)
+
+    def recipe_history(self, recipe: dict) -> list[dict]:
+        target = recipe_key(recipe)
+        recipe_id = recipe.get("id")
+
+        def belongs_to_recipe(item):
+            if recipe_id and item.get("recipe_id"):
+                return item["recipe_id"] == recipe_id
+            return recipe_key(item) == target
+
+        return deepcopy([item for item in self._data["history"] if belongs_to_recipe(item)])
 
     def list_results(self) -> list[dict]:
         self._ensure_results()

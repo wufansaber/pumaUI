@@ -4,7 +4,9 @@ from copy import deepcopy
 from typing import Optional
 
 from .simulated_images import pixmap_for_alignment_image
-from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_field_pixmap
+from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_field_pixmap, wafer_microns_per_pixel
+from ..optics import draw_sizing_ruler, magnification, shade_preview
+from ..optics_files import default_inspection_optics_files, validate_name
 from ...qt_compat import (
     QColor,
     QComboBox,
@@ -149,6 +151,22 @@ class ImageDisplayWindow(QDialog):
 
         self._stage_listener = self._on_linked_stage
         subscribe(self._stage_listener)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        owner = self.parentWidget()
+        while owner is not None:
+            if hasattr(owner, "_sync_camera_optics"):
+                owner._sync_camera_optics()
+                break
+            owner = owner.parentWidget()
+
+    def set_toolbar_optics(self, settings, ruler, defect):
+        # Review optics are independent of the alignment channel configuration.
+        self.viewport.toolbar_optics = dict(settings)
+        self.viewport.show_ruler = ruler
+        self.viewport.review_defect = defect
+        self.viewport.update()
 
     def _on_linked_stage(self, x_value, y_value):
         self.apply_stage(x_value, y_value, from_link=True)
@@ -591,12 +609,12 @@ class ImageDisplayWindow(QDialog):
         self.apply_stage(x, y)
         self.status_label.setText(f"Stage X = {x:.3f} um   Y = {y:.3f} um")
 
-    def set_scribe_view(self, active, anchor=(0.0, 0.0), pitch_x=5000.0, pitch_y=5000.0, marks=()):
-        """Show the four-die scribe image while scribe lines are being marked."""
+    def set_scribe_view(self, active, *, marks=()):
+        """Keep the live wafer photo and overlay only confirmed scribe marks."""
         view = self.viewport
         view.scribe_view = bool(active)
-        view.scribe_anchor = (float(anchor[0]), float(anchor[1]))
-        view.scribe_pitch = (max(abs(float(pitch_x)), 1.0), max(abs(float(pitch_y)), 1.0))
+        if active:
+            view.follow_stage = True
         view.scribe_marks = [tuple(point) for point in marks]
         view.update()
 
@@ -672,6 +690,7 @@ class ImageDisplayWindow(QDialog):
         x = self._field_value(self.x_edit)
         y = self._field_value(self.y_edit)
         snapshot = deepcopy(self.optics_snapshot())
+        snapshot["toolbar_optics"] = self.viewport.toolbar_optics.copy()
         for name in enabled:
             channel_snapshot = deepcopy(snapshot)
             channel_snapshot["channel"] = name
@@ -800,6 +819,31 @@ class ImageDisplayWindow(QDialog):
             if dialog.play_requested:
                 self._start_cycling()
 
+    def set_inspection_pixel(self, pixel):
+        control = self.optics_controls["Pixel Size"]
+        if control.findText(pixel) < 0:
+            control.addItem(pixel)
+        control.setCurrentText(pixel)
+
+    def apply_inspection_profile(self, name, values):
+        snapshot = self.optics_snapshot()
+        snapshot.update(
+            pixel_size=values["pixel_size"],
+            sample_rate=values["sample_rate"],
+            incidence=values["beam_incidence"],
+            polarization=values["polarization"],
+            focus=f"{values['focus_offset']:.3f} um",
+            advanced={"named_setting": name, "current": deepcopy(values), "configured": True},
+            source="Current Machine",
+        )
+        for channel, row in zip(snapshot["channels"], values.get("channels", [])):
+            if len(row) == 7:
+                channel.update(
+                    on=row[1]["checked"], polarization=row[2]["text"], light=row[3]["text"],
+                    iris=row[4]["text"], mode=row[5]["text"], use_ff=row[6]["checked"],
+                )
+        self.apply_machine_optics(snapshot)
+
     def _open_advanced_optics(self):
         dialog = AdvancedOpticsDialog(self, state=self.advanced_optics_state)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
@@ -909,7 +953,7 @@ class ImageDisplayWindow(QDialog):
         notify = self._optics_notify
         self._optics_notify = False
         try:
-            self.optics_controls["Pixel Size"].setCurrentText(snapshot["pixel_size"])
+            self.set_inspection_pixel(snapshot["pixel_size"])
             self.optics_controls["Sample Rate"].setCurrentText(snapshot["sample_rate"])
             self.optics_controls["Incidence"].setCurrentText(snapshot["incidence"])
             self.optics_controls["Polarization"].setCurrentText(snapshot["polarization"])
@@ -1248,7 +1292,15 @@ class AdvancedOpticsDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None, state: Optional[dict] = None):
         super().__init__(parent)
         self.initial_state = deepcopy(state or {})
-        self.profiles = deepcopy(self.initial_state.get("profiles", {}))
+        owner = parent
+        while owner is not None and not hasattr(owner, "inspection_optics_files"):
+            owner = owner.parentWidget()
+        self.catalog = getattr(owner, "inspection_optics_files", None)
+        defaults = default_inspection_optics_files()
+        self.profiles = deepcopy(dict(self.catalog) if self.catalog is not None else defaults)
+        for name, values in self.initial_state.get("profiles", {}).items():
+            if name not in defaults:
+                self.profiles.setdefault(name, deepcopy(values))
         self.applied_settings = deepcopy(self.initial_state.get("current", {}))
         self.result_settings = None
         self.setWindowTitle("Advanced Inspection Optics Settings")
@@ -1387,12 +1439,12 @@ class AdvancedOpticsDialog(QDialog):
         for name in sorted(self.profiles):
             if self.named_settings.findText(name) < 0:
                 self.named_settings.addItem(name)
-        self.named_settings.lineEdit().setMaxLength(21)
-        self.named_settings.setFixedWidth(150)
+        self.named_settings.setInsertPolicy(QComboBox.NoInsert)
+        self.named_settings.setFixedWidth(184)
         panel_layout.addWidget(self.named_settings)
         more = QPushButton("...")
         more.setFixedWidth(26)
-        more.setToolTip("Browse Review Optics named settings")
+        more.setToolTip("Browse Inspection Optics named settings")
         more.clicked.connect(self.named_settings.showPopup)
         panel_layout.addWidget(more)
         panel_layout.addStretch(1)
@@ -1448,27 +1500,38 @@ class AdvancedOpticsDialog(QDialog):
     def _save_named_setting(self):
         value = self.named_settings.currentText().strip()
         if not value:
-            QMessageBox.warning(self, "Review Optics Named Settings", "Enter a name before saving.")
+            QMessageBox.warning(self, "Inspection Optics Named Settings", "Enter a name before saving.")
             return
-        if len(value) > 21:
-            QMessageBox.warning(self, "Review Optics Named Settings", "The name is limited to 21 characters.")
+        settings = self._snapshot()
+        try:
+            validate_name(value, default_inspection_optics_files())
+            if self.catalog is not None:
+                self.catalog.save(value, settings)
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Inspection Optics Named Settings", str(error))
             return
-        self.profiles[value] = self._snapshot()
+        self.profiles[value] = settings
         self._set_named_setting(value)
 
     def _delete_named_setting(self):
-        index = self.named_settings.currentIndex()
         name = self.named_settings.currentText().strip()
-        if index <= 0 or not name:
+        index = self.named_settings.findText(name)
+        if index <= 0 or name not in self.profiles:
             return
         answer = QMessageBox.question(
             self,
-            "Delete Review Optics",
-            f"Delete the Review Optics setting '{name}'?",
+            "Delete Inspection Optics",
+            f"Delete the Inspection Optics setting '{name}'?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer == QMessageBox.Yes:
+            try:
+                if self.catalog is not None:
+                    self.catalog.delete(name)
+            except OSError as error:
+                QMessageBox.warning(self, "Inspection Optics Named Settings", str(error))
+                return
             self.profiles.pop(name, None)
             self.named_settings.removeItem(index)
 
@@ -1533,7 +1596,7 @@ class AdvancedOpticsDialog(QDialog):
 
     def _apply(self):
         self.applied_settings = self._snapshot()
-        self.setWindowTitle("Advanced Review Optics Settings - Applied")
+        self.setWindowTitle("Advanced Inspection Optics Settings - Applied")
 
     def _accept(self):
         self._apply()
@@ -1614,6 +1677,9 @@ class ImageViewport(QWidget):
             self.setMinimumSize(320, 400)
         else:
             self.setMinimumSize(520, 560)
+        self.toolbar_optics = {}
+        self.show_ruler = False
+        self.review_defect = None
         self.highlight = False
         self.current_image_name = ""
         self.simulated_pixmap = None
@@ -1625,8 +1691,6 @@ class ImageViewport(QWidget):
         self.stage_y = 0.0
         self.follow_stage = True
         self.scribe_view = False
-        self.scribe_anchor = (0.0, 0.0)
-        self.scribe_pitch = (5000.0, 5000.0)
         self.scribe_marks = []
         self.setMouseTracking(True)
 
@@ -1690,11 +1754,9 @@ class ImageViewport(QWidget):
 
             rect = self.image_rect()
             painter.fillRect(rect, self._background_for_image())
-            if self.scribe_view:
-                self._paint_scribe_field(painter, rect)
-                return
-            if self._paint_wafer_field(painter, rect):
-                pass
+            reference_um = self._paint_wafer_field(painter, rect)
+            if reference_um is not None:
+                shade_preview(painter, rect, self.toolbar_optics)
             elif self.capture:
                 self._paint_simulated_alignment_image(painter, rect)
             elif self.simulated_pixmap is not None and not self.simulated_pixmap.isNull():
@@ -1709,67 +1771,30 @@ class ImageViewport(QWidget):
             painter.drawLine(center_x - 28, center_y, center_x + 28, center_y)
             painter.drawLine(center_x, center_y - 28, center_x, center_y + 28)
             self._draw_wafer_center_mark(painter, rect)
+            if self.show_ruler:
+                draw_sizing_ruler(
+                    painter, rect, center_x, center_y, self.review_defect, reference_um=reference_um,
+                )
             if self.highlight:
                 painter.setPen(QPen(QColor("#8a8a8a"), 1))
                 painter.drawEllipse(center_x - 5, center_y - 5, 10, 10)
         finally:
             painter.end()
 
-    def _paint_scribe_field(self, painter: QPainter, rect):
-        """Four dice and the street between them. The crosshair is the shared stage."""
-        painter.fillRect(rect, QColor("#ffffff"))
-        center_x = rect.center().x()
-        center_y = rect.center().y()
-        street_x = max(16, int(rect.width() * 0.08))
-        street_y = max(16, int(rect.height() * 0.08))
-        die_w = max(40, int(rect.width() * 0.34))
-        die_h = max(40, int(rect.height() * 0.34))
-        corners = (
-            (center_x, center_y),
-            (center_x, center_y - street_y - die_h),
-            (center_x - street_x - die_w, center_y),
-            (center_x - street_x - die_w, center_y - street_y - die_h),
-        )
-        for left, top in corners:
-            self._paint_scribe_die(painter, left, top, die_w, die_h)
-        pitch_x, pitch_y = self.scribe_pitch
-        anchor_x, anchor_y = self.scribe_anchor
-        labels = ("1st scribe site", "2nd scribe site")
-        for index, point in enumerate(self.scribe_marks):
-            px, py = self._scribe_cross_point(rect, point[0], point[1], anchor_x, anchor_y, pitch_x, pitch_y)
-            self._paint_scribe_cross(painter, px, py, 18)
-            painter.setPen(QPen(QColor("#111111"), 1))
-            painter.drawText(int(px) + 16, int(py) - 10, labels[index])
-        stage_x, stage_y = self._view_stage()
-        px, py = self._scribe_cross_point(rect, stage_x, stage_y, anchor_x, anchor_y, pitch_x, pitch_y)
-        self._paint_scribe_cross(painter, px, py, 28)
-
-    @staticmethod
-    def _paint_scribe_die(painter: QPainter, left: int, top: int, width: int, height: int):
-        painter.setBrush(QColor("#bfbfbf"))
-        painter.setPen(QPen(QColor("#000000"), 4))
-        painter.drawRect(left, top, width, height)
-        label_w, label_h = 48, 28
-        painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(QColor("#000000"), 2))
-        painter.drawRect(left + width // 2 - label_w // 2, top + height // 2 - label_h // 2, label_w, label_h)
-        painter.drawText(left + width // 2 - 12, top + height // 2 + 4, "Die")
-
-    @staticmethod
-    def _paint_scribe_cross(painter: QPainter, px: float, py: float, arm: int):
-        painter.setPen(QPen(QColor("#ff0000"), 4))
-        painter.drawLine(int(px) - arm, int(py), int(px) + arm, int(py))
-        painter.drawLine(int(px), int(py) - arm, int(px), int(py) + arm)
-
-    def _scribe_cross_point(self, rect, stage_x, stage_y, anchor_x, anchor_y, pitch_x, pitch_y):
-        span_x = max(rect.width() * 0.22, 1.0)
-        span_y = max(rect.height() * 0.22, 1.0)
-        px = rect.center().x() + (float(stage_x) - anchor_x) / pitch_x * span_x
-        py = rect.center().y() + (float(stage_y) - anchor_y) / pitch_y * span_y
-        return (
-            min(rect.right() - 8, max(rect.left() + 8, px)),
-            min(rect.bottom() - 8, max(rect.top() + 8, py)),
-        )
+    def _draw_scribe_marks(self, painter, rect, field, left, top, width, height):
+        painter.save()
+        painter.setClipRect(rect)
+        for label, point in zip(("1st scribe site", "2nd scribe site"), self.scribe_marks):
+            photo_x, photo_y = stage_on_photo(*point, field.width(), field.height())
+            x = round(rect.left() + (photo_x - left) * rect.width() / width)
+            y = round(rect.top() + (photo_y - top) * rect.height() / height)
+            if not rect.contains(x, y):
+                continue
+            painter.setPen(QPen(QColor("#ff3030"), 2))
+            painter.drawLine(x - 10, y, x + 10, y)
+            painter.drawLine(x, y - 10, x, y + 10)
+            painter.drawText(x + 14, y - 12, label)
+        painter.restore()
 
     def _draw_axes(self, painter: QPainter, rect):
         """Origin at the top-left. X increases right, Y increases down, ticks every 50."""
@@ -1834,7 +1859,7 @@ class ImageViewport(QWidget):
             field_height,
             rect.width(),
             rect.height(),
-            self.zoom_percent,
+            self._optical_zoom(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
         if source_width <= 0 or source_height <= 0:
@@ -1861,7 +1886,7 @@ class ImageViewport(QWidget):
             field_height,
             rect.width(),
             rect.height(),
-            self.zoom_percent,
+            self._optical_zoom(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
         if source_width <= 0 or source_height <= 0:
@@ -1876,10 +1901,13 @@ class ImageViewport(QWidget):
             return float(self.capture.get("x", 0.0)), float(self.capture.get("y", 0.0))
         return self.stage_x, self.stage_y
 
-    def _paint_wafer_field(self, painter: QPainter, rect) -> bool:
+    def _optical_zoom(self):
+        return round(self.zoom_percent * magnification(self.toolbar_optics) / 5)
+
+    def _paint_wafer_field(self, painter: QPainter, rect) -> float | None:
         field = wafer_field_pixmap()
         if field is None or field.isNull() or rect.width() < 2 or rect.height() < 2:
-            return False
+            return None
         stage_x, stage_y = self._view_stage()
         left, top, source_width, source_height = field_crop(
             stage_x,
@@ -1888,21 +1916,30 @@ class ImageViewport(QWidget):
             field.height(),
             rect.width(),
             rect.height(),
-            self.zoom_percent,
+            self._optical_zoom(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
-        painter.drawPixmap(
-            rect.left(),
-            rect.top(),
-            rect.width(),
-            rect.height(),
-            field,
-            left,
-            top,
-            source_width,
-            source_height,
-        )
-        return True
+        offset = abs(self.toolbar_optics.get("focus_offset", 0))
+        if offset:
+            # Approximate defocus on the crop only. Keep marks and axes sharp.
+            factor = 1 + min(15, offset)
+            crop = field.copy(left, top, source_width, source_height)
+            blurred = crop.scaled(
+                max(1, round(source_width / factor)), max(1, round(source_height / factor)),
+                Qt.IgnoreAspectRatio, Qt.SmoothTransformation,
+            )
+            painter.save()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawPixmap(rect, blurred)
+            painter.restore()
+        else:
+            painter.drawPixmap(
+                rect.left(), rect.top(), rect.width(), rect.height(),
+                field, left, top, source_width, source_height,
+            )
+        if self.scribe_view and self.scribe_marks:
+            self._draw_scribe_marks(painter, rect, field, left, top, source_width, source_height)
+        return wafer_microns_per_pixel(field.width(), field.height()) * source_width / rect.width()
 
     def _paint_simulated_photo(self, painter: QPainter, rect):
         scaled = self.simulated_pixmap.scaled(

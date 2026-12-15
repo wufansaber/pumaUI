@@ -13,8 +13,11 @@ from puma_ui.modules.inspection_tests.care_areas import (
 )
 from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test
 from puma_ui.modules.inspection_tests.segmentation import SegmentationImageGrabDialog
-from puma_ui.modules.recipe_lifecycle import SaveInspectionDialog
-from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMessageBox, Qt
+from puma_ui.main_window import PumaMainWindow
+from puma_ui.modules.recipe_lifecycle import OverwriteConfirmationDialog, SaveInspectionDialog
+from puma_ui.modules.run_control.models import lot_result_name_limit
+from puma_ui.modules.select_inspection.dialog import DeleteRecipeConfirmationDialog
+from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMenu, QMessageBox, Qt
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import QTest, click, process_events, select_combo, visible_button
@@ -67,6 +70,120 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertFalse(hasattr(dialog, "wafer_panel"))
         click(visible_button(dialog, "Cancel"))
         self.assertEqual(dialog.result(), QDialog.Rejected)
+
+    def test_save_browser_draft_refresh_cancel_and_context_menu(self):
+        draft = self.store.new_recipe()
+        draft.update(device="Device-A", step="Layer-1", inspection="Draft")
+        folder = self.store.recipes_root / "Device-A" / "Layer-1"
+        untouched = folder / "Recipe-A" / "History.old"
+        untouched.write_text("keep existing history", encoding="utf-8")
+        dialog = self.show_dialog(SaveInspectionDialog(draft, recipe_store=self.store))
+        self.assertEqual(dialog._current_recipe()["inspection"], "Draft")
+        self.assertFalse(dialog.delete_button.isEnabled())
+        menus = []
+
+        class MenuProbe(QMenu):
+            def exec(self, position):
+                menus.append([item.text().split("\t")[0] for item in self.actions() if not item.isSeparator()])
+
+        with patch("puma_ui.modules.select_inspection.dialog.QMenu", MenuProbe):
+            dialog._show_recipe_operations_menu(dialog.table.visualItemRect(dialog.table.currentItem()).center())
+            dialog._select_recipe(self.recipe_a)
+            dialog._show_recipe_operations_menu(dialog.table.visualItemRect(dialog.table.currentItem()).center())
+        self.assertEqual(menus[0], ["Save Recipe", "Open in Explorer", "Refresh", "Delete"])
+        self.assertEqual(menus[1], menus[0][1:])
+        self.assertEqual(dialog.state_edit.text(), "Recipe is Valid")
+        self.assertFalse(dialog.more_button.isEnabled())
+        self.store.save_recipe(dict(draft, inspection="Added", status="Nonoptimal",
+                                    state="Review light levels", state_details=["Recheck sample rate"]))
+        dialog.name_edit.setText("New name")
+        dialog._refresh_recipes()
+        self.assertEqual(dialog.name_edit.text(), "New name")
+        self.assertEqual(dialog.table.rowCount(), 3)
+        dialog._select_recipe(dict(draft, inspection="Added"))
+        dialog.more_button.click()
+        self.assertIn("Recheck sample rate", dialog.status_detail.toPlainText())
+        dialog.reject()
+        self.assertFalse((folder / "Draft").exists())
+        self.assertEqual(untouched.read_text(encoding="utf-8"), "keep existing history")
+
+    def test_save_browser_type_new_folders_history_and_overwrite(self):
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        window._set_current_recipe(dict(self.recipe_a, dirty=True))
+        original_count = len(self.store.list_recipes())
+
+        def save_to_new_step(dialog):
+            dialog.name_edit.setText("Recipe-C")
+            dialog.device_edit.setText("Device-C")
+            dialog.step_edit.setText("Layer-3")
+            dialog.filter_combo.setCurrentText("PWQ")
+            self.assertEqual(dialog.table.rowCount(), 0)
+            self.assertEqual(dialog.type_combo.currentText(), "PWQ")
+            dialog.engineering_radio.click()
+            dialog.comments_edit.setPlainText("Changed focus for lot 12")
+            dialog._accept()
+            return dialog.result()
+
+        with patch.object(SaveInspectionDialog, "exec", save_to_new_step):
+            self.assertTrue(window.save_inspection())
+        saved = window.current_recipe
+        self.assertNotEqual(self.recipe_a["id"], saved["id"])
+        self.assertEqual(self.store.get_recipe(self.recipe_a["id"]), self.recipe_a)
+        self.assertEqual(saved["recipe_type"], "PWQ")
+        self.assertEqual(saved["approval"], "Engineering")
+        folder = self.store.recipes_root / "Device-C" / "Layer-3" / "Recipe-C"
+        self.assertIn("Changed focus for lot 12", (folder / "History.Log").read_text(encoding="utf-8"))
+        before = (folder / "recipe.json").read_bytes()
+
+        def overwrite(dialog):
+            dialog.comments_edit.setPlainText("Approved for production")
+            dialog.production_radio.click()
+            dialog._accept()
+            return dialog.result()
+
+        with patch.object(SaveInspectionDialog, "exec", overwrite):
+            with patch.object(OverwriteConfirmationDialog, "exec", return_value=QDialog.Rejected):
+                self.assertFalse(window.save_inspection())
+            self.assertEqual((folder / "recipe.json").read_bytes(), before)
+            with patch.object(OverwriteConfirmationDialog, "exec", return_value=QDialog.Accepted):
+                self.assertTrue(window.save_inspection())
+        reloaded = RecipeStore(self.store.path)
+        self.assertEqual(len(reloaded.list_recipes()), original_count + 1)
+        self.assertEqual(reloaded.get_recipe(saved["id"])["approval"], "Production")
+        self.assertEqual(reloaded.history("Recipe-C")[-1]["detail"], "Approved for production")
+        sibling = dict(saved, device="Other device", comments="Do not merge")
+        sibling.pop("id")
+        sibling = reloaded.save_recipe(sibling)
+        self.assertNotIn("Changed focus", (Path(sibling["path"]) / "History.Log").read_text(encoding="utf-8"))
+        self.assertNotIn("Do not merge", [entry["detail"] for entry in reloaded.recipe_history(saved)])
+
+    def test_save_browser_config_xml_and_delete_confirmation(self):
+        config = self.store.path.with_name("config.xml")
+        for enabled, recipe_limit, lot_limit in ((1, 32, 16), (0, 80, 64)):
+            config.write_text(f"<ENABLE_EXTENDED_NAMES>{enabled}</ENABLE_EXTENDED_NAMES>", encoding="utf-8")
+            dialog = SaveInspectionDialog(self.recipe_b, recipe_store=self.store)
+            self.assertEqual(dialog.recipe_name_limit, recipe_limit)
+            self.assertEqual(lot_result_name_limit(config_path=config), lot_limit)
+            for invalid in ("_default", "X" * (recipe_limit + 1), "../unsafe"):
+                dialog.name_edit.setText(invalid)
+                with patch.object(QMessageBox, "warning") as warning:
+                    dialog._accept()
+                warning.assert_called_once()
+                self.assertIsNone(dialog.recipe_values)
+            dialog.name_edit.setText("X" * recipe_limit)
+            dialog._accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+        dialog = SaveInspectionDialog(self.recipe_a, recipe_store=self.store)
+        with patch.object(DeleteRecipeConfirmationDialog, "exec", return_value=QDialog.Rejected):
+            dialog._delete_current_recipe()
+        self.assertTrue(self.store.get_recipe(self.recipe_a["id"]))
+        with patch.object(DeleteRecipeConfirmationDialog, "exec", return_value=QDialog.Accepted):
+            dialog._delete_current_recipe()
+        dialog._refresh_recipes()
+        self.assertIsNone(self.store.get_recipe(self.recipe_a["id"]))
+        self.assertTrue(self.store.get_recipe(self.recipe_b["id"]))
+        self.assertNotIn(self.recipe_a["id"], [item["id"] for item in dialog.recipes])
 
     def test_4_3_parameter_sections_expand_and_test_info_is_computed(self):
         test = default_test(1)

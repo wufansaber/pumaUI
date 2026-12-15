@@ -188,12 +188,13 @@ class ManualRecipeOrientationWorkflowTests(unittest.TestCase):
                 RecipeHistoryDialog(store, "Layer2Derivative")
             )
             events = [
-                history.table.item(row, 1).text()
+                history.table.item(row, 7).text()
                 for row in range(history.table.rowCount())
             ]
             self.assertIn("Create Derivative", events)
-            self.assertIn("Save Inspection", events)
-            click(visible_button(history, "Close"))
+            self.assertIn("Modified", events)
+            self.assertEqual(history.table.item(len(events) - 1, 8).text(), "Reference reselected")
+            click(visible_button(history, "OK"))
             window.close()
 
     def test_four_orientation_profiles_gate_run_and_are_restored(self):

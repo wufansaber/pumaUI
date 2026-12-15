@@ -1,7 +1,13 @@
 from __future__ import annotations
 
-from math import ceil
+from math import floor, hypot
 from typing import Optional
+
+from .. import stage_link
+from ..klarf_output import ORIENTATIONS, basis_pitch, orientation_degrees
+from ..die_grid import InspectionGrid, WAFER_DIAMETER_UM, _die_grid_geometry, centered_die_origin, die_grid_dimensions
+from ..reticle import reticle_boundaries
+from .geometry import adjusted_tests
 
 from ...theme import CONTROL_HEIGHT, FONT_STACK, PALETTE, TYPE
 from ...widgets import paint_wafer_notch
@@ -13,24 +19,26 @@ from ...qt_compat import (
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
+    QTextEdit,
     QPushButton,
     QRadioButton,
     QRegion,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     Qt,
     QVBoxLayout,
     QWidget,
 )
-
-
-WAFER_DIAMETER_UM = 300000.0
 
 
 def wafer_map_chrome() -> str:
@@ -110,20 +118,6 @@ def wafer_map_chrome() -> str:
     """
 
 
-def die_grid_dimensions(pitch_width: float, pitch_height: float) -> tuple[int, int]:
-    """Return a centered die grid large enough to cover a 300 mm wafer."""
-    if pitch_width <= 0 or pitch_height <= 0:
-        return 58, 58
-    return (
-        max(1, min(250, int(ceil(WAFER_DIAMETER_UM / pitch_width)))),
-        max(1, min(250, int(ceil(WAFER_DIAMETER_UM / pitch_height)))),
-    )
-
-
-def centered_die_origin(columns: int, rows: int) -> tuple[int, int]:
-    return max(0, columns // 2), max(0, rows // 2)
-
-
 class WaferMapSetupDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None, state: Optional[dict] = None):
         super().__init__(parent)
@@ -141,9 +135,13 @@ class WaferMapSetupDialog(QDialog):
         self.invalid_die = set()
         self.origin_die = (28, 28)
         self.allow_partial_die = True
+        self.edge_distance_um = None
         self.die_corner_adjustment_required = False
         self.adjusted_die_corner = (28, 28)
         self.adjust_die_corner_mode = ""
+        self.corner_page = None
+        self.die_corner_offset_um = (0.0, 0.0)
+        self.on_corner_committed = None
         self.reticle_qualification = False
         self.reticle_width = 1
         self.reticle_height = 1
@@ -153,11 +151,14 @@ class WaferMapSetupDialog(QDialog):
         self.inner_die_defined = False
         self.klarf_die_basis = "Recipe Die"
         self.klarf_orientation = "As Inspected"
+        self.klarf_custom = {}
         self.wafer_diameter_mm = 300.0
         self.changed = False
         self._initial_state = dict(state or {})
         self._build_ui()
+        self.die_value_sites = []
         self._restore_state(self._initial_state)
+        self.die_values_redefined = False
         self._refresh_menu_states()
         self.changed = False
 
@@ -187,10 +188,11 @@ class WaferMapSetupDialog(QDialog):
         root.addWidget(self.site_panel, 0, 3, 3, 1)
         root.setColumnStretch(1, 1)
         root.setRowStretch(0, 1)
+        self.edit_map_page = None
+        self.reticle_page = None
         self.site_selection_active = False
         self.stage_position = (0.0, 0.0)
         self.marked_points = []
-        self.die_value_sites = []
         self.scribe_selection_active = False
         self.scribe_marks = []
         self._syncing_stage = False
@@ -265,20 +267,10 @@ class WaferMapSetupDialog(QDialog):
         )
 
     def _finish_setup(self):
-        if self.die_corner_adjustment_required:
-            adjust = QMessageBox.question(
-                self,
-                "Adjust Die Corner Required",
-                "The inserted recipe components require die-corner reselection.\n"
-                "Adjust the die corner now? Selecting No leaves the recipe unable to run.",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if adjust == QMessageBox.Yes:
-                self._open_adjust_die_corner()
-                if self.die_corner_adjustment_required:
-                    return
-        if self.die_pattern_defined and not self.scribe_lines_defined:
+        if self.die_corner_adjustment_required and self.ask_adjustment(self):
+            self._begin_corner_adjustment()
+            return
+        if self.die_pattern_defined and not self.scribe_lines_defined and not self.die_corner_adjustment_required:
             proceed = QMessageBox.warning(
                 self,
                 "Scribe Lines",
@@ -336,36 +328,78 @@ class WaferMapSetupDialog(QDialog):
             self._leave_site_selection()
         self._begin_scribe_lines()
 
+    def _can_edit_grid(self, action):
+        if (self.edit_map_page is not None or self.reticle_page is not None or self.corner_page is not None
+                or self.site_selection_active or self.scribe_selection_active):
+            return False
+        if not self.die_pattern_defined:
+            self.site_instruction.setText(f"Define Die Values first to {action}.")
+            self.site_instruction.show()
+            self.menu_buttons["Die Values"].setFocus()
+            return False
+        return True
+
+    def _show_grid_editor(self, editor, on_finish):
+        self.left_rail.hide()
+        self.wafer_canvas.hide()
+        self.right_panel.hide()
+        self.layout().addWidget(editor, 0, 0, 3, 4)
+        editor.finished.connect(on_finish)
+        editor.show()
+        self.setWindowTitle("Wafermap View - " + editor.windowTitle())
+
+    def _restore_grid_view(self, editor, button):
+        self.layout().removeWidget(editor)
+        editor.deleteLater()
+        self.left_rail.show()
+        self.wafer_canvas.show()
+        self.right_panel.show()
+        self.menu_buttons[button].setFocus()
+        self.setWindowTitle("Wafermap View")
+
     def _open_edit_map(self):
-        if not self._require_die_pattern("Edit Map"):
+        if not self._can_edit_grid("edit the wafer map"):
             return
-        dialog = EditMapDialog(
+        self._apply_camera_preset("DefaultSetupLowMag")
+        editor = EditMapDialog(
             self,
-            valid_die_count=self.die_count or 2714,
             invalid_die=self.invalid_die,
             origin_die=self.origin_die,
             allow_partial_die=self.allow_partial_die,
             pitch_width=self.die_pitch_width,
             pitch_height=self.die_pitch_height,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if self.edge_distance_um is not None:
+            editor.edge_enabled.setChecked(True)
+            editor.edge_micron_value.setValue(round(self.edge_distance_um))
+            editor._apply_edge_boundary()
+        self.edit_map_page = editor
+        self._show_grid_editor(editor, self._leave_edit_map)
+        editor.toggle_mode.setFocus()
+
+    def _leave_edit_map(self, result):
+        editor = self.edit_map_page
+        if editor is None:
+            return
         if result == QDialog.Accepted:
-            self._apply_edit_map(
-                dialog.valid_die_count,
-                dialog.canvas.invalid_die,
-                dialog.canvas.origin_die,
-                dialog.allow_partial.isChecked(),
+            self.edge_distance_um = (
+                editor.canvas.diameter / 2 - editor.canvas.edge_radius
+                if editor.canvas.show_edge_boundary else None
             )
-            self.setWindowTitle("Wafermap View - Edit Map completed")
+            self.wafer_canvas.die_corner_stage = editor.canvas.origin_corner()
+            self._apply_edit_map(
+                editor.valid_die_count,
+                editor.canvas.invalid_die,
+                editor.canvas.origin_die,
+                editor.allow_partial.isChecked(),
+            )
+        self.edit_map_page = None
+        self._restore_grid_view(editor, "Edit Map")
 
     def _open_reticle_size(self):
-        if not self._require_die_pattern("Reticle Size"):
+        if not self._can_edit_grid("define the reticle size"):
             return
-        max_reticle_width, max_reticle_height = die_grid_dimensions(
-            self.die_pitch_width,
-            self.die_pitch_height,
-        )
-        dialog = ReticleSizeDialog(
+        self.reticle_page = ReticleSizeDialog(
             self,
             reticle_qualification=self.reticle_qualification,
             reticle_width=self.reticle_width,
@@ -373,20 +407,25 @@ class WaferMapSetupDialog(QDialog):
             reference_die=self.reference_die,
             invalid_die=self.invalid_die,
             origin_die=self.origin_die,
-            max_width=max_reticle_width,
-            max_height=max_reticle_height,
             pitch_width=self.die_pitch_width,
             pitch_height=self.die_pitch_height,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self._show_grid_editor(self.reticle_page, self._leave_reticle_size)
+        self.reticle_page.reticle_qualification.setFocus()
+
+    def _leave_reticle_size(self, result):
+        editor = self.reticle_page
+        if editor is None:
+            return
         if result == QDialog.Accepted:
             self._apply_reticle_size(
-                dialog.reticle_qualification.isChecked(),
-                dialog.reticle_width.value(),
-                dialog.reticle_height.value(),
-                dialog.canvas.reference_die,
+                editor.reticle_qualification.isChecked(),
+                editor.reticle_width.value(),
+                editor.reticle_height.value(),
+                editor.canvas.reference_die,
             )
-            self.setWindowTitle("Wafermap View - Reticle Size completed")
+        self.reticle_page = None
+        self._restore_grid_view(editor, "Reticle Size")
 
     def _open_inner_die(self):
         if not self._require_die_pattern("Define Inner Die"):
@@ -398,36 +437,46 @@ class WaferMapSetupDialog(QDialog):
         self.inner_die_rows = dialog.rows.value()
         self.inner_die_columns = dialog.columns.value()
         self.inner_die_defined = True
-        self.inner_die_label.setText(f"Inner Die: {self.inner_die_columns} columns x {self.inner_die_rows} rows")
+        self._refresh_inner_die_label()
         self.changed = True
         self.setWindowTitle("Wafermap View - Inner Die values specified")
+
+    def _refresh_inner_die_label(self):
+        self.inner_die_label.setText(f"Inner Die: {self.inner_die_rows} rows x {self.inner_die_columns} columns")
+        self.inner_die_label.setVisible(self.inner_die_defined)
 
     def _open_advanced(self):
         dialog = AdvancedDataOutputParametersDialog(
             self.klarf_die_basis,
             self.klarf_orientation,
             self,
+            wafer_map=self.result_state(),
+            source_orientation=self.wafer_canvas.fiducial_orientation,
         )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
             self.klarf_die_basis = dialog.die_basis.currentText()
             self.klarf_orientation = dialog.orientation.currentText()
+            self.klarf_custom = dialog.custom_settings()
             self.changed = True
             self.setWindowTitle("Wafermap View - Advanced data output updated")
+
+    @staticmethod
+    def ask_adjustment(parent):
+        return QMessageBox.question(
+            parent, "Puma 9xxx -- Msg 80160101H (-2146041599)",
+            "You need to adjust the die corner because the recipe components\n"
+            "inserted may be incompatible. This can cause care areas to shift.\n"
+            "Would you like to adjust die corner now?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        ) == QMessageBox.Yes
 
     def _open_adjust_die_corner(self):
         if not self._require_die_pattern("Adjust Die Corner"):
             return
         if self.die_corner_adjustment_required:
-            result = QMessageBox.question(
-                self,
-                "Puma 9xxx -- Msg 80160101H (-2146041599)",
-                "You need to adjust the die corner because the recipe components\n"
-                "inserted may be incompatible. This can cause care areas to shift.\n"
-                "Would you like to adjust die corner now?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
+            if not self.ask_adjustment(self):
+                return
         else:
             result = QMessageBox.warning(
                 self,
@@ -438,10 +487,17 @@ class WaferMapSetupDialog(QDialog):
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
-        if result != QMessageBox.Yes:
-            self.setWindowTitle("Wafermap View - Die corner adjustment skipped")
-            return
+            if result != QMessageBox.Yes:
+                return
+        self._begin_corner_adjustment()
 
+    def _begin_corner_adjustment(self):
+        if not self._can_edit_grid("adjust the die corner"):
+            return
+        if self.die_pitch_width <= 0 or self.die_pitch_height <= 0:
+            self.site_instruction.setText("Define X and Y die pitch before adjusting the corner.")
+            self.site_instruction.show()
+            return
         options = AdjustDieCornerOptionsDialog(self)
         option_result = options.exec() if hasattr(options, "exec") else options.exec_()
         if option_result != QDialog.Accepted:
@@ -455,11 +511,34 @@ class WaferMapSetupDialog(QDialog):
             )
             return
 
-        dialog = AdjustDieCornerViewDialog(mode, self.adjusted_die_corner, self.invalid_die, self.origin_die, self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self._apply_adjust_die_corner(mode, dialog.canvas.marked_die)
-            self.setWindowTitle("Wafermap View - Die Corner adjusted")
+        host = self._ancestor_with("open_image_display")
+        if host is not None:
+            host.open_image_display()
+            self.attach_camera(self._camera_window())
+        previous = self.wafer_canvas.die_corner_stage
+        if previous is None:
+            previous = self._known_die_corner()
+        self.set_stage_position(*previous)
+        self.corner_page = AdjustDieCornerViewDialog(mode, previous, self.invalid_die, self.origin_die, self)
+        self._show_grid_editor(self.corner_page, self._leave_corner_adjustment)
+        self.corner_page.mark_button.setFocus()
+
+    def _leave_corner_adjustment(self, result):
+        editor = self.corner_page
+        self.corner_page = None
+        self._restore_grid_view(editor, "Adjust Die Corner")
+        if result != QDialog.Accepted:
+            return
+        dx, dy = editor.offset_um
+        self.die_corner_offset_um = (dx, dy)
+        self.wafer_canvas.die_corner_stage = editor.marked_position
+        self.die_value_sites = [(x + dx, y + dy) for x, y in self.die_value_sites]
+        self._apply_adjust_die_corner(editor.mode, self.origin_die)
+        self.die_count = self.wafer_canvas.count_valid_die()
+        self.wafer_canvas.die_count = self.die_count
+        self.number_die_label.setText(f"Number of Die on Wafer:  {self.die_count}")
+        if self.on_corner_committed:
+            self.on_corner_committed(editor.updated_tests)
 
     def _right_panel(self) -> QFrame:
         panel = QFrame()
@@ -484,6 +563,7 @@ class WaferMapSetupDialog(QDialog):
         layout.addWidget(self.advanced_button, alignment=Qt.AlignRight)
         self.inner_die_label = QLabel("Inner Die: 1 column x 1 row", panel)
         self.inner_die_label.hide()
+        layout.insertWidget(2, self.inner_die_label)
         self.scribe_x_label = QLabel("", panel)
         self.scribe_y_label = QLabel("", panel)
         self.scribe_x_label.hide()
@@ -501,6 +581,7 @@ class WaferMapSetupDialog(QDialog):
         from ..stage_link import set_wafer_diameter_um
 
         set_wafer_diameter_um(self.wafer_diameter_mm * 1000.0)
+        self.wafer_canvas.diameter = stage_link.wafer_diameter_um()
         self._refresh_diameter_label()
         self.wafer_canvas.set_wafer_fiducial(orientation, mark)
         self.wafer_canvas.update()
@@ -654,7 +735,16 @@ class WaferMapSetupDialog(QDialog):
         except (TypeError, ValueError):
             return None
 
+    def _apply_camera_preset(self, name):
+        host = self._ancestor_with("_apply_review_preset")
+        if host is not None:
+            host._apply_review_preset(name)
+        elif self.site_selection_active and name in ("DefaultSetupLowMag", "DefaultSetupHighMag"):
+            # Standalone die selection only supports the original digital zoom.
+            self._set_camera_zoom(200 if name.endswith("HighMag") else 100)
+
     def _begin_wafer_map_sites(self):
+        self._apply_camera_preset("DefaultSetupLowMag")
         self.site_selection_active = True
         self.marked_points = []
         self.die_corner_marked = False
@@ -676,6 +766,9 @@ class WaferMapSetupDialog(QDialog):
         self.setWindowTitle("Wafermap View")
 
     def _leave_site_selection(self):
+        if self._camera_high_mag:
+            self._apply_camera_preset("DefaultSetupLowMag")
+            self._camera_high_mag = False
         self.site_selection_active = False
         self.wafer_canvas.set_site_selection(False)
         self.site_panel.hide()
@@ -683,9 +776,6 @@ class WaferMapSetupDialog(QDialog):
         self.site_footer.hide()
         self.left_rail.show()
         self.right_panel.show()
-        if self._camera_high_mag:
-            self._set_camera_zoom(100)
-            self._camera_high_mag = False
 
     def set_stage_position(self, x_value, y_value, source="map"):
         """Shared stage position in microns. Map and camera stay on the same point."""
@@ -696,6 +786,8 @@ class WaferMapSetupDialog(QDialog):
             return
         self.stage_position = (x_number, y_number)
         self.wafer_canvas.set_stage(x_number, y_number)
+        if self.corner_page is not None:
+            self.corner_page.canvas.set_stage(x_number, y_number)
         if source in ("camera", "link") or self._syncing_stage:
             return
         from ..stage_link import publish
@@ -787,9 +879,9 @@ class WaferMapSetupDialog(QDialog):
             return
         x1, y1 = self.marked_points[0]
         x2, y2 = self.marked_points[1]
-        self.die_value_sites = [(x1, y1), (x2, y2)]
         self.wafer_canvas.die_corner_stage = (x1, y1)
         self._apply_die_values("wafer_map", abs(x2 - x1), abs(y2 - y1))
+        self.die_value_sites = [(x1, y1), (x2, y2)]
         self._leave_site_selection()
         self.setWindowTitle("Wafermap View")
 
@@ -831,10 +923,8 @@ class WaferMapSetupDialog(QDialog):
         self.wafer_canvas.high_magnification = high_mag
         self.wafer_canvas.site_marks = list(self.marked_points)
         self.wafer_canvas.update()
-        if high_mag and not self._camera_high_mag:
-            self._set_camera_zoom(200)
-        elif not high_mag and self._camera_high_mag:
-            self._set_camera_zoom(100)
+        if high_mag != self._camera_high_mag:
+            self._apply_camera_preset("DefaultSetupHighMag" if high_mag else "DefaultSetupLowMag")
         self._camera_high_mag = high_mag
         self.site_back_button.setEnabled(count > 0)
         self.site_next_button.setEnabled(count >= 3)
@@ -906,19 +996,31 @@ class WaferMapSetupDialog(QDialog):
 
     def _apply_die_values(self, mode: str, pitch_width: float, pitch_height: float):
         self.changed = True
+        self.die_values_redefined = self.die_pattern_defined
         self.die_pattern_defined = True
+        self.invalid_die.clear()
+        self.site_instruction.hide()
+        self.die_value_sites = []
+        # A newly confirmed die grid has no measured scribe widths yet.
+        self.scribe_lines_defined = False
+        self.scribe_x = self.scribe_y = 0.0
+        self.scribe_x_label.clear()
+        self.scribe_y_label.clear()
         self.die_value_mode = mode
         self.die_pitch_width = pitch_width
         self.die_pitch_height = pitch_height
-        columns, rows = die_grid_dimensions(pitch_width, pitch_height)
+        columns, rows = die_grid_dimensions(pitch_width, pitch_height, self.wafer_canvas.diameter)
         self.origin_die = centered_die_origin(columns, rows)
         self.reference_die = self.origin_die
         self.adjusted_die_corner = self.origin_die
-        self.die_count = self._estimate_die_count(pitch_width, pitch_height)
+        self.adjust_die_corner_mode = self.wafer_canvas.adjust_die_corner_mode = ""
+        self.die_corner_offset_um = (0.0, 0.0)
+        self.die_count = self._estimate_die_count(pitch_width, pitch_height, self.wafer_canvas.diameter)
         self.die_pitch_value.setText(f"{pitch_width:.3f}  x  {pitch_height:.3f}")
         self.number_die_label.setText(f"Number of Die on Wafer:  {self.die_count}")
         self._refresh_diameter_label()
         self.wafer_canvas.set_die_values(pitch_width, pitch_height, self.die_count, mode)
+        self._apply_reticle_size(False, 1, 1, self.origin_die)
         self._refresh_menu_states()
 
     def _apply_scribe_lines(self, scribe_x: float, scribe_y: float):
@@ -941,6 +1043,7 @@ class WaferMapSetupDialog(QDialog):
         return self._known_die_corner()
 
     def _begin_scribe_lines(self):
+        self._apply_camera_preset("DefaultScribeLinesDefinitionHighMag")
         self.scribe_selection_active = True
         self.scribe_marks = []
         self.left_rail.hide()
@@ -952,7 +1055,7 @@ class WaferMapSetupDialog(QDialog):
         anchor = self._scribe_anchor()
         self.wafer_canvas.set_scribe_mode(True)
         host = self._ancestor_with("open_image_display")
-        if self._camera_window() is None and host is not None:
+        if host is not None:
             host.open_image_display()
         self.attach_camera(self._camera_window())
         self.set_stage_position(*anchor)
@@ -1025,14 +1128,7 @@ class WaferMapSetupDialog(QDialog):
         window = self._camera_window()
         if window is None or not hasattr(window, "set_scribe_view"):
             return
-        anchor = self._scribe_anchor()
-        window.set_scribe_view(
-            active,
-            anchor,
-            self.die_pitch_width or 5000.0,
-            self.die_pitch_height or 5000.0,
-            self.scribe_marks if active else (),
-        )
+        window.set_scribe_view(active, marks=self.scribe_marks if active else ())
 
     def _apply_edit_map(self, die_count: int, invalid_die, origin_die, allow_partial_die: bool):
         self.changed = True
@@ -1047,6 +1143,8 @@ class WaferMapSetupDialog(QDialog):
     def _apply_reticle_size(self, enabled: bool, width: int, height: int, reference_die):
         self.changed = True
         self.reticle_qualification = enabled
+        if not enabled:
+            width = height = 1
         self.reticle_width = width
         self.reticle_height = height
         self.reference_die = reference_die
@@ -1058,11 +1156,10 @@ class WaferMapSetupDialog(QDialog):
         self.adjust_die_corner_mode = mode
         self.adjusted_die_corner = die_corner
         self.die_corner_adjustment_required = False
-        if mode == "shift":
-            self.origin_die = die_corner
         self.wafer_canvas.set_adjust_die_corner_state(mode, die_corner)
 
     def _restore_state(self, state: dict):
+        self.edge_distance_um = state.get("edge_distance_um")
         if not state:
             return
         self.die_pattern_defined = state.get("die_pattern_defined", self.die_pattern_defined)
@@ -1070,6 +1167,11 @@ class WaferMapSetupDialog(QDialog):
         height = float(state.get("die_pitch_height", 0.0))
         if width > 0 and height > 0:
             self._apply_die_values(state.get("die_value_mode", "wafer_map"), width, height)
+        sites = state.get("die_value_sites")
+        if isinstance(sites, (list, tuple)) and len(sites) >= 2:
+            pair = [self._stage_pair(point) for point in sites[:2]]
+            if None not in pair:
+                self.die_value_sites = pair
         corner = self._stage_pair(state.get("die_corner_stage"))
         if corner is not None:
             self.wafer_canvas.die_corner_stage = corner
@@ -1095,9 +1197,12 @@ class WaferMapSetupDialog(QDialog):
         self.inner_die_defined = bool(state.get("inner_die_defined", False))
         self.klarf_die_basis = state.get("klarf_die_basis", "Recipe Die")
         self.klarf_orientation = state.get("klarf_orientation", "As Inspected")
+        self.klarf_custom = {key: state[key] for key in AdvancedDataOutputParametersDialog.CUSTOM_FIELDS
+                             if key in state}
         self.die_corner_adjustment_required = bool(
             state.get("die_corner_adjustment_required", self.die_corner_adjustment_required)
         )
+        self.die_corner_offset_um = self._stage_pair(state.get("die_corner_offset_um")) or (0.0, 0.0)
         self.adjust_die_corner_mode = state.get("adjust_die_corner_mode", "")
         self.adjusted_die_corner = tuple(
             state.get("adjusted_die_corner", self.adjusted_die_corner)
@@ -1107,9 +1212,7 @@ class WaferMapSetupDialog(QDialog):
                 self.adjust_die_corner_mode,
                 self.adjusted_die_corner,
             )
-        self.inner_die_label.setText(
-            f"Inner Die: {self.inner_die_columns} columns x {self.inner_die_rows} rows"
-        )
+        self._refresh_inner_die_label()
 
     def result_state(self) -> dict:
         return {
@@ -1117,6 +1220,7 @@ class WaferMapSetupDialog(QDialog):
             "die_value_mode": self.die_value_mode,
             "die_pitch_width": self.die_pitch_width,
             "die_pitch_height": self.die_pitch_height,
+            "die_value_sites": [list(point) for point in self.die_value_sites],
             "die_corner_stage": (
                 list(self.wafer_canvas.die_corner_stage) if self.wafer_canvas.die_corner_stage else None
             ),
@@ -1127,6 +1231,7 @@ class WaferMapSetupDialog(QDialog):
             "invalid_die": [list(item) for item in sorted(self.invalid_die)],
             "origin_die": list(self.origin_die),
             "allow_partial_die": self.allow_partial_die,
+            "edge_distance_um": self.edge_distance_um,
             "reticle_qualification": self.reticle_qualification,
             "reticle_width": self.reticle_width,
             "reticle_height": self.reticle_height,
@@ -1136,16 +1241,18 @@ class WaferMapSetupDialog(QDialog):
             "inner_die_defined": self.inner_die_defined,
             "klarf_die_basis": self.klarf_die_basis,
             "klarf_orientation": self.klarf_orientation,
+            **self.klarf_custom,
             "die_corner_adjustment_required": self.die_corner_adjustment_required,
             "adjust_die_corner_mode": self.adjust_die_corner_mode,
+            "die_corner_offset_um": list(self.die_corner_offset_um),
             "adjusted_die_corner": list(self.adjusted_die_corner),
         }
 
     @staticmethod
-    def _estimate_die_count(pitch_width: float, pitch_height: float) -> int:
-        radius = 150000.0
+    def _estimate_die_count(pitch_width: float, pitch_height: float, diameter=WAFER_DIAMETER_UM) -> int:
+        radius = diameter / 2
         count = 0
-        columns, rows = die_grid_dimensions(pitch_width, pitch_height)
+        columns, rows = die_grid_dimensions(pitch_width, pitch_height, diameter)
         for col in range(columns):
             for row in range(rows):
                 left = (col - columns / 2) * pitch_width
@@ -1211,7 +1318,9 @@ class SpecifyInnerDieValuesDialog(QDialog):
         self.setStyleSheet(wafer_map_chrome())
         layout = QVBoxLayout(self)
         layout.setContentsMargins(30, 26, 30, 20)
-        layout.addWidget(QLabel("Specify the number of equal inner die within each recipe die."))
+        description = QLabel("Specify the number of equal inner die within each recipe die.")
+        description.setWordWrap(True)
+        layout.addWidget(description)
         form = QGridLayout()
         self.rows = QSpinBox()
         self.rows.setRange(1, 100)
@@ -1238,41 +1347,111 @@ class SpecifyInnerDieValuesDialog(QDialog):
 
 
 class AdvancedDataOutputParametersDialog(QDialog):
-    def __init__(self, die_basis: str, orientation: str, parent=None):
+    CUSTOM_FIELDS = (
+        "klarf_use_pitch", "klarf_pitch_width", "klarf_pitch_height", "klarf_scale_defect_coordinates",
+        "klarf_use_sample_center", "klarf_center_x", "klarf_center_y",
+    )
+
+    def __init__(self, die_basis, orientation, parent=None, *, wafer_map=None, source_orientation=180):
         super().__init__(parent)
         self.setWindowTitle("Advanced Data Output Parameters")
-        self.setFixedSize(470, 280)
-        self.setStyleSheet(wafer_map_chrome())
+        self.setStyleSheet(wafer_map_chrome() + """
+            QGroupBox QLabel:disabled, QGroupBox QCheckBox:disabled { color: #64625d; }
+            QGroupBox QDoubleSpinBox:disabled { color: #64625d; }
+        """)
+        self.setMinimumWidth(364)
+        self.wafer_map = wafer_map or {}
+        self.grid = InspectionGrid({}, self.wafer_map)
+        self.source = orientation_degrees(source_orientation)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 20)
-        title = QLabel("KLARF Data Output")
-        title.setProperty("role", "section")
-        layout.addWidget(title)
-        form = QGridLayout()
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(9)
         self.die_basis = QComboBox()
-        self.die_basis.addItems(["Recipe Die", "Inner Die"])
-        self.die_basis.setCurrentText(die_basis)
+        self.die_basis.addItems(["Die", "Reticle", "Inner Die"])
+        if wafer_map is not None and not self.grid.inner_defined:
+            self.die_basis.model().item(2).setEnabled(False)
+            if die_basis == "Inner Die":
+                die_basis = "Die"
+        self.die_basis.setCurrentText("Die" if die_basis == "Recipe Die" else die_basis)
         self.orientation = QComboBox()
-        self.orientation.addItems(["As Inspected", "Up (0 deg.)", "Right (90 deg.)", "Down (180 deg.)", "Left (270 deg.)"])
-        self.orientation.setCurrentText(orientation)
-        form.addWidget(QLabel("Report defects using:"), 0, 0, alignment=Qt.AlignRight)
-        form.addWidget(self.die_basis, 0, 1)
-        form.addWidget(QLabel("Transfer KLARF data with orientation:"), 1, 0, alignment=Qt.AlignRight)
-        form.addWidget(self.orientation, 1, 1)
-        layout.addLayout(form)
-        note = QLabel("Select Inner Die to report KLARF die coordinates using the defined inner-die grid.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        layout.addStretch(1)
+        self.orientation.addItems(ORIENTATIONS)
+        self.orientation.setCurrentIndex(orientation_degrees(orientation, self.source) // 90)
+        for label, control in (("Generate KLARF based on:", self.die_basis),
+                               ("Transfer KLARF data with orientation:", self.orientation)):
+            layout.addWidget(QLabel(label))
+            control.setAccessibleName(label)
+            layout.addWidget(control)
+
+        self.use_pitch = QGroupBox("Apply user defined pitch")
+        self.use_pitch.setCheckable(True)
+        pitch = QGridLayout(self.use_pitch)
+        self.pitch_width = self._field(pitch, 0, "Width", 0.001)
+        self.pitch_height = self._field(pitch, 1, "Height", 0.001)
+        self.scale_defects = QCheckBox("Scale defect coordinates")
+        self.scale_defects.setChecked(bool(self.wafer_map.get("klarf_scale_defect_coordinates")))
+        pitch.addWidget(self.scale_defects, 2, 0, 1, 2)
+        self.use_pitch.setChecked(bool(self.wafer_map.get("klarf_use_pitch")))
+        layout.addWidget(self.use_pitch)
+
+        self.use_center = QGroupBox("Apply user defined sample center")
+        self.use_center.setCheckable(True)
+        center = QGridLayout(self.use_center)
+        self.center_x = self._field(center, 0, "X")
+        self.center_y = self._field(center, 1, "Y")
+        self.center_x.setValue(float(self.wafer_map.get("klarf_center_x", 0)))
+        self.center_y.setValue(float(self.wafer_map.get("klarf_center_y", 0)))
+        self.use_center.setChecked(bool(self.wafer_map.get("klarf_use_sample_center")))
+        layout.addWidget(self.use_center)
+
+        self._update_pitch()
+        if self.use_pitch.isChecked():
+            self.pitch_width.setValue(float(self.wafer_map.get("klarf_pitch_width", self.pitch_width.value())))
+            self.pitch_height.setValue(float(self.wafer_map.get("klarf_pitch_height", self.pitch_height.value())))
+        self.die_basis.currentIndexChanged.connect(self._update_pitch)
+        self.orientation.currentIndexChanged.connect(self._update_pitch)
+        self.use_pitch.toggled.connect(self._update_pitch)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self.accept)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        buttons.addWidget(ok)
         buttons.addWidget(cancel)
+        ok = QPushButton("OK")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        buttons.addWidget(ok)
         layout.addLayout(buttons)
+
+    @staticmethod
+    def _field(form, row, name, minimum=-1000000.0):
+        field = QDoubleSpinBox()
+        field.setDecimals(3)
+        field.setRange(minimum, 1000000.0)
+        field.setSuffix(" \u00b5m")
+        field.setAccessibleName(name)
+        form.addWidget(QLabel(name + ":"), row, 0)
+        form.addWidget(field, row, 1)
+        form.setColumnStretch(1, 1)
+        return field
+
+    def _update_pitch(self):
+        if self.use_pitch.isChecked() or not self.grid.defined:
+            return
+        w, h = basis_pitch(self.grid, self.wafer_map, self.die_basis.currentText())
+        if (self.orientation.currentIndex() - self.source // 90) % 2:
+            w, h = h, w
+        self.pitch_width.setValue(w)
+        self.pitch_height.setValue(h)
+
+    def custom_settings(self):
+        return {
+            "klarf_use_pitch": self.use_pitch.isChecked(),
+            "klarf_pitch_width": self.pitch_width.value(),
+            "klarf_pitch_height": self.pitch_height.value(),
+            "klarf_scale_defect_coordinates": self.scale_defects.isChecked(),
+            "klarf_use_sample_center": self.use_center.isChecked(),
+            "klarf_center_x": self.center_x.value(),
+            "klarf_center_y": self.center_y.value(),
+        }
 
 
 class SpecifyDieValuesDialog(QDialog):
@@ -2112,7 +2291,7 @@ class EditMapDialog(QDialog):
     def __init__(
         self,
         parent: Optional[QWidget] = None,
-        valid_die_count: int = 2714,
+        valid_die_count: Optional[int] = None,
         invalid_die=None,
         origin_die=(28, 28),
         allow_partial_die: bool = True,
@@ -2121,8 +2300,10 @@ class EditMapDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Edit Map")
-        self.resize(1120, 870)
-        self.setMinimumSize(1000, 760)
+        if isinstance(parent, WaferMapSetupDialog):
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(1200, 940)
         self.valid_die_count = valid_die_count
         self.initial_invalid_die = set(invalid_die or set())
         self.initial_origin_die = origin_die
@@ -2149,16 +2330,28 @@ class EditMapDialog(QDialog):
             pitch_width=self.pitch_width,
             pitch_height=self.pitch_height,
         )
-        body.addWidget(self.canvas, 1)
-        body.addWidget(self._right_panel(), 0)
+        if self.valid_die_count is None:
+            self.valid_die_count = self.canvas.valid_die_count()
+        left = QVBoxLayout()
+        left.addWidget(self.canvas, 1)
+        left.addLayout(self._footer())
+        left.addWidget(self._instructions())
+        body.addLayout(left, 1)
+        panel = self._right_panel()
+        controls = QScrollArea()
+        controls.setFrameShape(QFrame.NoFrame)
+        controls.setWidgetResizable(True)
+        controls.setWidget(panel)
+        panel_width = max(panel.minimumWidth(), panel.sizeHint().width())
+        controls.setFixedWidth(panel_width + controls.verticalScrollBar().sizeHint().width())
+        body.addWidget(controls)
         root.addLayout(body, 1)
-        root.addLayout(self._footer())
-        root.addWidget(self._instructions())
 
     def _right_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("rightPanel")
-        panel.setFixedWidth(215)
+        panel.setMinimumWidth(235)
+        panel.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(8)
@@ -2176,6 +2369,16 @@ class EditMapDialog(QDialog):
         self.allow_partial.toggled.connect(self._set_allow_partial_die)
         layout.addWidget(self.allow_partial)
         layout.addStretch(1)
+        self.zoom = QSpinBox()
+        self.zoom.setRange(100, 800)
+        self.zoom.setSingleStep(25)
+        self.zoom.setSuffix(" %")
+        self.zoom.valueChanged.connect(self.canvas.set_zoom)
+        layout.addWidget(QLabel("Wafermap Zoom"))
+        layout.addWidget(self.zoom)
+        reset = QPushButton("Reset Wafermap Zoom")
+        reset.clicked.connect(lambda: self.zoom.setValue(100))
+        layout.addWidget(reset)
         layout.addWidget(self._legend_panel())
         return panel
 
@@ -2184,10 +2387,9 @@ class EditMapDialog(QDialog):
         panel.setObjectName("groupPanel")
         title = QLabel("Selection Mode")
         title.setProperty("blueTitle", True)
-        title.setParent(panel)
-        title.move(8, -1)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 14, 8, 8)
+        layout.setContentsMargins(8, 3, 8, 8)
+        layout.addWidget(title)
         self.toggle_mode = QRadioButton("Toggle")
         self.toggle_mode.setChecked(True)
         self.add_mode = QRadioButton("Add (Set to Valid)")
@@ -2205,27 +2407,31 @@ class EditMapDialog(QDialog):
         panel.setObjectName("groupPanel")
         title = QLabel("Distance from wafer edge")
         title.setProperty("blueTitle", True)
-        title.setParent(panel)
-        title.move(8, -1)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 14, 8, 8)
-        self.edge_enabled = QCheckBox("")
+        layout.setContentsMargins(8, 3, 8, 8)
+        header = QHBoxLayout()
+        header.addWidget(title)
+        self.edge_enabled = QCheckBox()
         self.edge_enabled.toggled.connect(self._update_edge_controls)
-        layout.addWidget(self.edge_enabled)
+        self.edge_enabled.setAccessibleName(title.text())
+        header.addWidget(self.edge_enabled)
+        layout.addLayout(header)
         self.edge_microns = QRadioButton("In microns")
         self.edge_microns.setChecked(True)
-        layout.addWidget(self.edge_microns)
+        values = QGridLayout()
+        values.addWidget(self.edge_microns, 0, 0)
+        layout.addLayout(values)
         self.edge_micron_value = QSpinBox()
-        self.edge_micron_value.setRange(0, 100000)
+        self.edge_micron_value.setRange(0, int(self.canvas.diameter / 2))
         self.edge_micron_value.setValue(3000)
-        layout.addWidget(self.edge_micron_value)
+        values.addWidget(self.edge_micron_value, 0, 1)
         self.edge_percent = QRadioButton("As % of radius")
-        layout.addWidget(self.edge_percent)
+        values.addWidget(self.edge_percent, 1, 0)
         self.edge_percent_value = QSpinBox()
         self.edge_percent_value.setRange(0, 100)
         self.edge_percent_value.setValue(2)
         self.edge_percent_value.setSuffix(" %")
-        layout.addWidget(self.edge_percent_value)
+        values.addWidget(self.edge_percent_value, 1, 1)
         self.edge_stage = QRadioButton("To current stage position")
         layout.addWidget(self.edge_stage)
         self.apply_edge = QPushButton("Apply")
@@ -2240,10 +2446,9 @@ class EditMapDialog(QDialog):
         grid = QGridLayout()
         items = [
             ("#ff6b6b", "Stage Mark"),
-            ("#ffffff", "Valid Die"),
+            ("#c0c0c0", "Valid Die"),
             ("#808080", "Origin Die"),
-            ("#3e8d9c", "Reticle"),
-            ("#c8c8c8", "Invalid Die"),
+            ("#ffffff", "Invalid Die"),
         ]
         for index, (color, label) in enumerate(items):
             marker = QLabel("")
@@ -2264,10 +2469,10 @@ class EditMapDialog(QDialog):
         self.redo_button.clicked.connect(self._redo)
         footer.addWidget(self.undo_button)
         footer.addWidget(self.redo_button)
-        footer.addStretch(1)
         self.valid_die_label = QLabel(f"Total valid die on wafer       {self.valid_die_count}")
-        footer.addWidget(self.valid_die_label)
-        footer.addStretch(1)
+        self.valid_die_label.setWordWrap(True)
+        self.valid_die_label.setAlignment(Qt.AlignCenter)
+        footer.addWidget(self.valid_die_label, 1)
         finish = QPushButton("Finish")
         finish.clicked.connect(self._finish)
         cancel = QPushButton("Cancel")
@@ -2278,12 +2483,10 @@ class EditMapDialog(QDialog):
 
     def _instructions(self) -> QLabel:
         label = QLabel(
-            "Left-click a die to apply the selected mode. Click the same die again in Toggle mode to add it back.\n"
-            "Click and drag to draw a rectangle; the selected mode is applied to die inside the rectangle.\n"
-            "To zoom, hold down the SHIFT key and click and drag.\n"
-            "To drive the stage to a point, hold down the SHIFT key and click the left mouse button on a point on the wafer.\n"
-            "Press Ctrl + Left Mouse click to snap to the nearest point/corner."
+            "Click a die or drag a rectangle to apply the selection mode.\n"
+            "Shift + drag to zoom. Shift + click to move the stage. Ctrl + click to snap to a die corner."
         )
+        label.setWordWrap(True)
         label.setAlignment(Qt.AlignCenter)
         return label
 
@@ -2300,51 +2503,33 @@ class EditMapDialog(QDialog):
             if hasattr(self, widget_name):
                 getattr(self, widget_name).setEnabled(enabled)
 
+        if not enabled:
+            self.canvas.set_edge_boundary(False)
+
     def _apply_edge_boundary(self):
         if not self.edge_enabled.isChecked():
-            self.canvas.set_edge_boundary(False)
             return
+        radius = self.canvas.diameter / 2
         if self.edge_percent.isChecked():
-            margin_cells = max(
-                0,
-                round(min(self.canvas.columns, self.canvas.rows) * self.edge_percent_value.value() / 100),
-            )
+            radius *= 1 - self.edge_percent_value.value() / 100
         elif self.edge_stage.isChecked():
-            col, row = self.canvas.stage_die
-            margin_cells = min(
-                col,
-                row,
-                self.canvas.columns - 1 - col,
-                self.canvas.rows - 1 - row,
-            )
+            radius = min(radius, hypot(*stage_link.current_stage()))
         else:
-            margin_cells = max(0, round(self.edge_micron_value.value() / 3000))
-        self.canvas.set_edge_boundary(True, margin_cells)
+            radius -= self.edge_micron_value.value()
+        self.canvas.set_edge_boundary(True, radius_um=radius)
 
     def _apply_die_action(self, die=None):
         die = die or self.canvas.stage_die
-        self._record_history()
-        if self.origin_mode.isChecked():
-            self.canvas.set_origin_die(die)
-            self._update_history_buttons()
-            return
-        if self.add_mode.isChecked():
-            delta = self.canvas.set_die_valid(die, True)
-        elif self.remove_mode.isChecked():
-            delta = self.canvas.set_die_valid(die, False)
-        else:
-            delta = self.canvas.toggle_die(die)
-        self.valid_die_count += delta
-        self._update_valid_die_count()
-        self._update_history_buttons()
+        if die is not None:
+            self._apply_die_rect_action([die])
 
     def _apply_die_rect_action(self, dies):
         if not dies:
             return
-        self._record_history()
+        before = self._snapshot()
         if self.origin_mode.isChecked():
             self.canvas.set_origin_die(dies[0])
-            self._update_history_buttons()
+            self._commit_edit(before)
             return
         delta = 0
         for die in dies:
@@ -2356,34 +2541,30 @@ class EditMapDialog(QDialog):
                 delta += self.canvas.toggle_die(die, refresh=False)
         self.valid_die_count += delta
         self.canvas.update()
-        self._update_valid_die_count()
-        self._update_history_buttons()
+        self._commit_edit(before)
 
     def _select_die_at_stage_position(self):
         self._apply_die_action()
 
     def _remove_outside_die(self):
-        self._record_history()
+        before = self._snapshot()
         removed = self.canvas.remove_outside_die()
         self.valid_die_count = max(0, self.valid_die_count - removed)
-        self._update_valid_die_count()
-        self._update_history_buttons()
+        self._commit_edit(before)
 
     def _add_inside_die(self):
-        self._record_history()
+        before = self._snapshot()
         added = self.canvas.add_inside_die()
         self.valid_die_count += added
-        self._update_valid_die_count()
-        self._update_history_buttons()
+        self._commit_edit(before)
 
     def _set_allow_partial_die(self, enabled: bool):
         if not hasattr(self, "canvas") or self.canvas.allow_partial_die == enabled:
             return
-        self._record_history()
+        before = self._snapshot()
         self.canvas.set_allow_partial_die(enabled)
         self.valid_die_count = self.canvas.valid_die_count()
-        self._update_valid_die_count()
-        self._update_history_buttons()
+        self._commit_edit(before)
 
     def _snapshot(self):
         return {
@@ -2393,9 +2574,12 @@ class EditMapDialog(QDialog):
             "allow_partial_die": self.canvas.allow_partial_die,
         }
 
-    def _record_history(self):
-        self._history.append(self._snapshot())
-        self._redo_history.clear()
+    def _commit_edit(self, before):
+        if before != self._snapshot():
+            self._history.append(before)
+            self._redo_history.clear()
+            self._update_valid_die_count()
+            self._update_history_buttons()
 
     def _restore_snapshot(self, state):
         self.canvas.invalid_die = set(state["invalid_die"])
@@ -2446,19 +2630,23 @@ class EditMapCanvas(QWidget):
     ):
         super().__init__(dialog)
         self.dialog = dialog
-        from ..stage_link import follow_shared_stage
-
-        follow_shared_stage(self)
-        self.setMinimumSize(760, 700)
+        stage_link.follow_shared_stage(self)
+        self.setMinimumSize(320, 280)
+        page = dialog.parentWidget()
+        self.diameter = getattr(getattr(page, "wafer_canvas", None), "diameter", WAFER_DIAMETER_UM)
+        self.corner = getattr(getattr(page, "wafer_canvas", None), "die_corner_stage", None)
+        self.zoom_factor = 1.0
+        self.zoom_focus = (0.0, 0.0)
+        self._build_stage_panel()
         self.pitch_width = float(pitch_width)
         self.pitch_height = float(pitch_height)
-        self.columns, self.rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
-        self.stage_die = centered_die_origin(self.columns, self.rows)
+        self.columns, self.rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        self.anchor_die = self._bounded_die(origin_die)
         self.origin_die = self._bounded_die(origin_die)
         self.invalid_die = set(invalid_die or set())
         self.allow_partial_die = bool(allow_partial_die)
         self.show_edge_boundary = False
-        self.edge_margin_cells = 4
+        self.edge_radius = self.diameter / 2
         self.drag_start = None
         self.drag_current = None
 
@@ -2469,16 +2657,16 @@ class EditMapCanvas(QWidget):
             max(0, min(self.rows - 1, int(row))),
         )
 
-    def _grid_geometry(self, x: int, y: int, side: int):
-        if self.pitch_width > 0 and self.pitch_height > 0:
-            cell_w = side * self.pitch_width / WAFER_DIAMETER_UM
-            cell_h = side * self.pitch_height / WAFER_DIAMETER_UM
-        else:
-            cell_w = side / self.columns
-            cell_h = side / self.rows
-        grid_x = x + side / 2 - self.columns * cell_w / 2
-        grid_y = y + side / 2 - self.rows * cell_h / 2
-        return grid_x, grid_y, cell_w, cell_h
+    def origin_corner(self):
+        if self.corner is None:
+            return None
+        return tuple(value + (new - old) * pitch for value, new, old, pitch in zip(
+            self.corner, self.origin_die, self.anchor_die, (self.pitch_width, self.pitch_height)
+        ))
+
+    def _grid_geometry(self, x, y, side):
+        return _die_grid_geometry(x, y, side, self.diameter, self.columns, self.rows,
+                                  self.pitch_width, self.pitch_height, self.corner, self.anchor_die)
 
     def _die_center_inside_wafer(self, col: int, row: int, x: int, y: int, side: int) -> bool:
         return self._die_in_wafer(col, row, x, y, side)
@@ -2494,7 +2682,7 @@ class EditMapCanvas(QWidget):
         left, top, right, bottom = bounds
         nearest_x = max(left, min(center_x, right))
         nearest_y = max(top, min(center_y, bottom))
-        return (nearest_x - center_x) ** 2 + (nearest_y - center_y) ** 2 <= radius ** 2
+        return (nearest_x - center_x) ** 2 + (nearest_y - center_y) ** 2 < radius ** 2
 
     @staticmethod
     def _rect_inside_circle(bounds, center_x: float, center_y: float, radius: float) -> bool:
@@ -2527,7 +2715,7 @@ class EditMapCanvas(QWidget):
         )
 
     def valid_die_count(self) -> int:
-        x, y, side = self._wafer_geometry()
+        x, y, side = 0, 0, self.diameter
         return sum(
             1
             for col in range(self.columns)
@@ -2539,68 +2727,133 @@ class EditMapCanvas(QWidget):
         self.allow_partial_die = bool(enabled)
         self.update()
 
-    def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if hasattr(event, "button") and event.button() == Qt.LeftButton:
-            position = self._event_position(event)
-            die = self._die_at_position(position)
-            if die:
-                self.drag_start = position
-                self.drag_current = position
-                self.stage_die = die
-                self.update()
+    def _build_stage_panel(self):
+        panel = self.stage_panel = QFrame(self)
+        panel.setStyleSheet("""
+            QFrame { background: #1146bc; color: white; }
+            QPushButton { padding: 0; min-height: 24px; color: #1537aa; }
+        """)
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(1)
+        layout.addWidget(QLabel("Move Stage"), 0, 0, 1, 3)
+        for index, arrow in enumerate("\u2196\u2191\u2197\u2190 \u2192\u2199\u2193\u2198"):
+            if index == 4:
+                continue
+            row, col = divmod(index, 3)
+            button = QPushButton(arrow)
+            button.setAutoDefault(False)
+            button.setAutoRepeat(True)
+            button.setFixedWidth(30)
+            button.clicked.connect(lambda checked=False, dx=col-1, dy=row-1: self._step_stage(dx, dy))
+            layout.addWidget(button, row + 1, col)
+        self.step_mode = QComboBox()
+        self.step_mode.addItems(["Move by Die", "1000 um", "100 um"])
+        layout.addWidget(self.step_mode, 4, 0, 1, 3)
+        panel.setFixedSize(panel.sizeHint())
 
-    def mouseMoveEvent(self, event):  # noqa: N802 - Qt override
+    def resizeEvent(self, event):
+        self.stage_panel.move(16, self.height() - self.stage_panel.height() - 16)
+
+    def _step_stage(self, dx, dy):
+        _, _, w, h = self._grid_geometry(0, 0, self.diameter)
+        mode = self.step_mode.currentIndex()
+        if mode:
+            w = h = (1000, 100)[mode - 1]
+        sx, sy = stage_link.current_stage()
+        self._move_stage(sx + dx * w, sy + dy * h)
+
+    def _move_stage(self, sx, sy):
+        if hypot(sx, sy) > self.diameter / 2:
+            return
+        page = self.dialog.parentWidget()
+        if isinstance(page, WaferMapSetupDialog):
+            page.set_stage_position(sx, sy)
+        else:
+            stage_link.publish(sx, sy)
+
+    @property
+    def stage_die(self):
+        sx, sy = stage_link.current_stage()
+        x, y, side = self._wafer_geometry()
+        return self._die_at_position((x + side * (0.5 + sx / self.diameter),
+                                      y + side * (0.5 + sy / self.diameter)))
+
+    def set_zoom(self, percent):
+        self.zoom_factor = percent / 100
+        if percent == 100:
+            self.zoom_focus = (0.0, 0.0)
+        self.update()
+
+    def _point_um(self, px, py):
+        x, y, side = self._wafer_geometry()
+        return (((px - x) / side - 0.5) * self.diameter,
+                ((py - y) / side - 0.5) * self.diameter)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.modifiers = event.modifiers()
+            self.drag_start = self.drag_current = self._event_position(event)
+
+    def mouseMoveEvent(self, event):
         if self.drag_start:
             self.drag_current = self._event_position(event)
             self.update()
 
-    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt override
-        if not self.drag_start:
+    def mouseReleaseEvent(self, event):
+        if not self.drag_start or event.button() != Qt.LeftButton:
             return
         end = self._event_position(event)
         start = self.drag_start
-        self.drag_start = None
-        self.drag_current = None
-        if abs(end[0] - start[0]) < 5 and abs(end[1] - start[1]) < 5:
+        self.drag_start = self.drag_current = None
+        width, height = abs(end[0] - start[0]), abs(end[1] - start[1])
+        click = max(width, height) < 5
+        if self.modifiers & Qt.ShiftModifier:
+            if click:
+                self._move_stage(*self._point_um(*end))
+            else:
+                focus = self._point_um((start[0]+end[0])/2, (start[1]+end[1])/2)
+                if hypot(*focus) <= self.diameter / 2:
+                    self.zoom_focus = focus
+                    scale = min(self.width()/max(width, 1), self.height()/max(height, 1))
+                    self.dialog.zoom.setValue(round(100 * self.zoom_factor * scale))
+        elif self.modifiers & Qt.ControlModifier:
+            gx, gy, w, h = self._grid_geometry(*self._wafer_geometry())
+            px = gx + round((end[0] - gx) / w) * w
+            py = gy + round((end[1] - gy) / h) * h
+            self._move_stage(*self._point_um(px, py))
+        elif click:
             die = self._die_at_position(end)
-            if die:
-                self.stage_die = die
+            if die is not None:
                 self.dialog._apply_die_action(die)
         else:
-            dies = self._dies_in_screen_rect(start, end)
-            self.dialog._apply_die_rect_action(dies)
+            self.dialog._apply_die_rect_action(self._dies_in_screen_rect(start, end))
         self.update()
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing)
-            painter.fillRect(self.rect(), QColor(PALETTE["window"]))
-            rect = self.rect().adjusted(38, 24, -38, -36)
-            side = min(rect.width(), rect.height())
-            x = rect.center().x() - side // 2
-            y = rect.center().y() - side // 2
+            painter.fillRect(self.rect(), QColor("#808080"))
+            x, y, side = self._wafer_geometry()
             painter.setBrush(QColor("#ffffff"))
             painter.setPen(QPen(QColor("#555555"), 1))
             painter.drawEllipse(x, y, side, side)
+            self._draw_die_grid(painter, x, y, side)
             if self.show_edge_boundary:
                 painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#777777"), 1, Qt.DotLine))
-                _grid_x, _grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-                inset = int(self.edge_margin_cells * min(cell_w, cell_h))
+                painter.setPen(QPen(QColor("#333333"), 2, Qt.DotLine))
+                inset = round(side * (0.5 - self.edge_radius / self.diameter))
                 painter.drawEllipse(x + inset, y + inset, side - inset * 2, side - inset * 2)
-            self._draw_die_grid(painter, x, y, side)
             self._draw_drag_rect(painter)
             paint_shared_stage(painter, x + side / 2.0, y + side / 2.0, side / 2.0)
-            self._draw_move_stage(painter, 18, self.height() - 170)
         finally:
             painter.end()
 
     def _wafer_geometry(self):
-        rect = self.rect().adjusted(38, 24, -38, -36)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
+        side = round((min(self.width(), self.height()) - 40) * self.zoom_factor)
+        x = round((self.width() - side) / 2 - self.zoom_focus[0] * side / self.diameter)
+        y = round((self.height() - side) / 2 - self.zoom_focus[1] * side / self.diameter)
         return x, y, side
 
     @staticmethod
@@ -2621,8 +2874,8 @@ class EditMapCanvas(QWidget):
         if (px - center_x) ** 2 + (py - center_y) ** 2 > (side / 2) ** 2:
             return None
         grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        col = int((px - grid_x) / cell_w)
-        row = int((py - grid_y) / cell_h)
+        col = floor((px - grid_x) / cell_w + 1e-10)
+        row = floor((py - grid_y) / cell_h + 1e-10)
         if 0 <= col < self.columns and 0 <= row < self.rows and self._die_in_wafer(col, row, x, y, side):
             return col, row
         return None
@@ -2640,22 +2893,19 @@ class EditMapCanvas(QWidget):
                 cx = grid_x + (col + 0.5) * cell_w
                 cy = grid_y + (row + 0.5) * cell_h
                 if left <= cx <= right and top <= cy <= bottom:
-                    if self._die_at_position((int(cx), int(cy))):
+                    if self._die_in_wafer(col, row, x, y, side):
                         dies.append((col, row))
         return dies
 
     def _draw_die_grid(self, painter: QPainter, x: int, y: int, side: int):
         grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        wafer_center = (x + side / 2, y + side / 2)
-        radius = side / 2
         painter.save()
         painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
-        painter.setPen(QPen(QColor("#ffffff"), 1))
         for row in range(self.rows):
             for col in range(self.columns):
                 if not self._die_in_wafer(col, row, x, y, side):
                     continue
-                color = QColor("#a8a8a8") if (col, row) in self.invalid_die else QColor("#d2d2d2")
+                color = QColor("#ffffff") if (col, row) in self.invalid_die else QColor("#c0c0c0")
                 painter.fillRect(
                     int(grid_x + col * cell_w),
                     int(grid_y + row * cell_h),
@@ -2663,21 +2913,12 @@ class EditMapCanvas(QWidget):
                     max(1, int(cell_h) - 1),
                     color,
                 )
-        self._draw_die_marker(painter, grid_x, grid_y, cell_w, cell_h, self.origin_die, QColor("#808080"))
-        self._draw_crosshair(painter, grid_x, grid_y, cell_w, cell_h, self.stage_die)
+        col, row = self.origin_die
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#303030"), 1, Qt.DashLine))
+        painter.drawRect(round(grid_x + col * cell_w), round(grid_y + row * cell_h),
+                         max(2, int(cell_w)-1), max(2, int(cell_h)-1))
         painter.restore()
-
-    def _draw_die_marker(self, painter: QPainter, x: float, y: float, cell_w: float, cell_h: float, die, color: QColor):
-        col, row = die
-        painter.fillRect(int(x + col * cell_w), int(y + row * cell_h), max(2, int(cell_w)), max(2, int(cell_h)), color)
-
-    def _draw_crosshair(self, painter: QPainter, x: float, y: float, cell_w: float, cell_h: float, die):
-        col, row = die
-        px = int(x + (col + 0.5) * cell_w)
-        py = int(y + (row + 0.5) * cell_h)
-        painter.setPen(QPen(QColor("#ff5050"), 1))
-        painter.drawLine(px - 10, py, px + 10, py)
-        painter.drawLine(px, py - 10, px, py + 10)
 
     def _draw_drag_rect(self, painter: QPainter):
         if not self.drag_start or not self.drag_current:
@@ -2690,32 +2931,12 @@ class EditMapCanvas(QWidget):
         painter.setPen(QPen(QColor("#2b5fd9"), 1, Qt.DashLine))
         painter.drawRect(left, top, width, height)
 
-    def _draw_move_stage(self, painter: QPainter, x: int, y: int):
-        painter.setBrush(QColor("#3156e8"))
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawRect(x, y, 82, 130)
-        painter.drawText(x + 12, y + 13, "Move Stage")
-        labels = ["\\", "^", "/", "<", "", ">", "/", "v", "\\"]
-        for index, text in enumerate(labels):
-            col = index % 3
-            row = index // 3
-            bx = x + 8 + col * 22
-            by = y + 22 + row * 22
-            painter.setBrush(QColor("#f6f6f6"))
-            painter.setPen(QPen(QColor("#1641d8"), 1))
-            painter.drawRect(bx, by, 18, 18)
-            painter.drawText(bx + 5, by + 13, text)
-        painter.setPen(QPen(QColor("#111111"), 1))
-        painter.setBrush(QColor("#ffffff"))
-        painter.drawRect(x + 9, y + 92, 64, 20)
-        painter.drawText(x + 13, y + 106, "Move by Die")
-        painter.drawRect(x + 20, y + 114, 42, 14)
-        painter.drawText(x + 32, y + 126, ">>")
-
     def toggle_stage_die(self) -> int:
         return self.toggle_die(self.stage_die)
 
     def toggle_die(self, die, refresh: bool = True) -> int:
+        if die is None:
+            return 0
         if die in self.invalid_die:
             self.invalid_die.remove(die)
             if refresh:
@@ -2730,6 +2951,8 @@ class EditMapCanvas(QWidget):
         return self.set_die_valid(self.stage_die, valid)
 
     def set_die_valid(self, die, valid: bool, refresh: bool = True) -> int:
+        if die is None:
+            return 0
         if valid and die in self.invalid_die:
             self.invalid_die.remove(die)
             if refresh:
@@ -2746,20 +2969,23 @@ class EditMapCanvas(QWidget):
         self.set_origin_die(self.stage_die)
 
     def set_origin_die(self, die):
+        if die is None:
+            return
         self.origin_die = self._bounded_die(die)
         self.update()
 
-    def set_edge_boundary(self, enabled: bool, margin_cells: int = 4):
+    def set_edge_boundary(self, enabled: bool, margin_cells=0, *, radius_um=None):
         self.show_edge_boundary = enabled
-        self.edge_margin_cells = max(0, min(max(0, min(self.columns, self.rows) // 2), margin_cells))
+        if radius_um is None:
+            _, _, w, h = self._grid_geometry(0, 0, self.diameter)
+            radius_um = self.diameter / 2 - margin_cells * min(w, h)
+        self.edge_radius = max(0, min(self.diameter / 2, radius_um))
         self.update()
 
     def remove_outside_die(self) -> int:
         added = 0
-        margin = self.edge_margin_cells if self.show_edge_boundary else 4
-        x, y, side = self._wafer_geometry()
-        _grid_x, _grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        exclusion_radius = max(0.0, side / 2 - margin * min(cell_w, cell_h))
+        x, y, side = 0, 0, self.diameter
+        exclusion_radius = self.edge_radius
         for col in range(self.columns):
             for row in range(self.rows):
                 inside_wafer = self._die_in_wafer(col, row, x, y, side)
@@ -2772,10 +2998,8 @@ class EditMapCanvas(QWidget):
         return added
 
     def add_inside_die(self) -> int:
-        margin = self.edge_margin_cells if self.show_edge_boundary else 4
-        x, y, side = self._wafer_geometry()
-        _grid_x, _grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        exclusion_radius = max(0.0, side / 2 - margin * min(cell_w, cell_h))
+        x, y, side = 0, 0, self.diameter
+        exclusion_radius = self.edge_radius
         restored = {
             die
             for die in self.invalid_die
@@ -2802,10 +3026,9 @@ class AdjustDieCornerOptionsDialog(QDialog):
         group.setObjectName("groupPanel")
         title = QLabel("Adjust Die Corner Options")
         title.setProperty("blueTitle", True)
-        title.setParent(group)
-        title.move(8, -1)
         group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(12, 16, 12, 10)
+        group_layout.setContentsMargins(12, 4, 12, 10)
+        group_layout.addWidget(title)
         self.shift_die_corner = QRadioButton("Shift Die Corner")
         self.change_die_corner = QRadioButton("Change Die Corner")
         self.change_die_corner.setChecked(True)
@@ -2854,12 +3077,9 @@ class AdjustDieCornerNotificationDialog(QDialog):
         message_layout = QVBoxLayout(message_frame)
         message_layout.setContentsMargins(8, 8, 8, 8)
         self.message = QLabel(
-            "Test Geometry data components (i.e. Care Area, Light\n"
-            "Focus, Premap etc...) of this recipe has been\n"
-            "changed during Adjust Die Corner, user needs to\n"
-            "verify these components along with sample plan and\n"
-            "edit map for their correctness following are the\n"
-            "warnings: Please click 'More >>' for details."
+            "Adjust Die Corner changes the die grid and related test geometry. "
+            "Verify Care Areas, Light Focus, Sample Plan and Edit Map before running. "
+            "Click More >> to review the affected components and warnings."
         )
         self.message.setWordWrap(True)
         self.message.setAlignment(Qt.AlignLeft | Qt.AlignTop)
@@ -2887,15 +3107,11 @@ class AdjustDieCornerNotificationDialog(QDialog):
         self.details_frame.setObjectName("messageBox")
         details_layout = QVBoxLayout(self.details_frame)
         details_layout.setContentsMargins(8, 8, 8, 8)
-        self.details = QLabel(
-            "Scribeline is changed according to the changed die corner,\n"
-            "please verify the same.\n\n"
-            "Care Area geometry was shifted to preserve die-relative coordinates.\n"
-            "Light Focus and sample plan locations should be reviewed before running the recipe.\n"
-            "Edit Map should be checked for invalid or partial die after the adjustment."
-        )
-        self.details.setWordWrap(True)
-        self.details.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.details = QTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setMinimumHeight(90)
+        self.details.setPlainText(getattr(self.parentWidget(), "adjustment_details", "")
+                                  or "Verify the die grid, scribe lines and test geometry.")
         details_layout.addWidget(self.details)
         root.addWidget(self.details_frame)
 
@@ -2911,283 +3127,209 @@ class AdjustDieCornerNotificationDialog(QDialog):
         with open(path, "w", encoding="utf-8") as file:
             file.write(self.message.text().replace("<br>", "\n"))
             file.write("\n\n")
-            file.write(self.details.text())
+            file.write(self.details.toPlainText())
         self.setWindowTitle(f"Puma 9xxx -- Notification written to {path}")
 
 
 class AdjustDieCornerViewDialog(QDialog):
-    def __init__(
-        self,
-        mode: str,
-        initial_die_corner=(28, 28),
-        invalid_die=None,
-        origin_die=(28, 28),
-        parent: Optional[QWidget] = None,
-    ):
+    def __init__(self, mode, initial_die_corner=(0.0, 0.0), invalid_die=None,
+                 origin_die=(28, 28), parent=None):
         super().__init__(parent)
         self.setWindowTitle("Adjust Die Corner")
-        self.resize(980, 760)
-        self.setMinimumSize(900, 680)
+        self.page = parent if isinstance(parent, WaferMapSetupDialog) else None
+        if self.page:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(980, 760)
         self.mode = mode
-        self.marked = False
-        self._build_ui(initial_die_corner, invalid_die or set(), origin_die)
-        self._refresh_state()
-
-    def _build_ui(self, initial_die_corner, invalid_die, origin_die):
+        self.previous = tuple(initial_die_corner)
+        self.marked_position = None
+        self.offset_um = None
+        self.updated_tests = None
         self.setStyleSheet(wafer_map_chrome())
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
-        body = QHBoxLayout()
-        body.setSpacing(8)
-        self.canvas = AdjustDieCornerCanvas(self, initial_die_corner, invalid_die, origin_die)
-        body.addWidget(self.canvas, 1)
-        body.addWidget(self._right_panel(), 0)
-        root.addLayout(body, 1)
-        root.addWidget(self._instruction_panel())
-        root.addLayout(self._footer())
-
-    def _right_panel(self) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("rightPanel")
-        panel.setFixedWidth(230)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(10, 8, 10, 8)
-        mode_label = QLabel("Shift Die Corner" if self.mode == "shift" else "Change Die Corner")
-        mode_label.setProperty("blueTitle", True)
-        layout.addWidget(mode_label)
-        layout.addSpacing(8)
-        self.corner_label = QLabel("")
-        layout.addWidget(self.corner_label)
-        layout.addStretch(1)
-        layout.addWidget(self._legend_panel())
-        return panel
-
-    def _legend_panel(self) -> QWidget:
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        header = QLabel("Legend")
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
-        grid = QGridLayout()
-        items = [
-            ("#ff6b6b", "Stage Mark"),
-            ("#31c96b", "Marked Die Corner"),
-            ("#ffffff", "Valid Die"),
-            ("#f2d0d0", "Origin Die"),
-            ("#c8c8c8", "Invalid Die"),
-        ]
-        for index, (color, label) in enumerate(items):
-            marker = QLabel("")
-            marker.setFixedSize(12, 12)
-            marker.setStyleSheet(f"background: {color}; border: 1px solid #555555;")
-            row = index // 2
-            column = (index % 2) * 2
-            grid.addWidget(marker, row, column)
-            grid.addWidget(QLabel(label), row, column + 1)
-        layout.addLayout(grid)
-        return panel
-
-    def _instruction_panel(self) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("instructionPanel")
-        panel.setFixedHeight(54)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(6, 4, 6, 4)
-        self.message = QLabel("")
-        self.message.setAlignment(Qt.AlignCenter)
-        self.message.setWordWrap(True)
-        layout.addWidget(self.message)
-        return panel
-
-    def _footer(self) -> QHBoxLayout:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        left = QVBoxLayout()
+        self.canvas = WaferMapCanvas(self)
+        source = self.page.wafer_canvas if self.page else None
+        if source:
+            self.canvas.diameter = source.diameter
+            self.canvas.set_wafer_fiducial(source.fiducial_orientation, source.fiducial_mark)
+            self.canvas.set_die_values(source.pitch_width, source.pitch_height, source.die_count, source.definition_mode)
+            self.canvas.set_edit_map_state(source.die_count, invalid_die, origin_die, self.page.allow_partial_die)
+            self.canvas.die_corner_stage = self.previous
+            self.canvas.stage_changed = self.page.set_stage_position
+        else:
+            self.canvas.stage_changed = self._move_standalone
+        self.canvas.set_stage(*self.previous)
+        self.canvas.move_pad.show()
+        left.addWidget(self.canvas, 1)
         footer = QHBoxLayout()
-        footer.setSpacing(10)
         self.mark_button = QPushButton("Mark")
-        self.mark_button.setFixedWidth(84)
         self.mark_button.clicked.connect(self._mark_corner)
         self.finish_button = QPushButton("Finish")
-        self.finish_button.setFixedWidth(84)
+        self.finish_button.setEnabled(False)
         self.finish_button.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.setFixedWidth(84)
-        cancel.clicked.connect(self.reject)
-        footer.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        footer.addStretch()
         footer.addWidget(self.mark_button)
         footer.addWidget(self.finish_button)
-        footer.addWidget(cancel)
-        return footer
-
-    def set_stage_die(self, die):
-        self.canvas.stage_die = die
-        self._refresh_state()
-        self.canvas.update()
-
-    def _mark_corner(self):
-        self.canvas.marked_die = self.canvas.stage_die
-        self.marked = True
-        self._refresh_state()
-        self.canvas.update()
-
-    def _finish(self):
-        if not self.marked:
-            QMessageBox.warning(self, "Adjust Die Corner", "Mark the die corner before clicking Finish.")
-            return
-        notice = AdjustDieCornerNotificationDialog(self.mode, self)
-        notice_result = notice.exec() if hasattr(notice, "exec") else notice.exec_()
-        if notice_result != QDialog.Accepted:
-            return
-        if self.mode == "change":
-            result = QMessageBox.question(
-                self,
-                "Change die corner confirmation",
-                "Do you want to commit the changes?",
-                QMessageBox.Ok | QMessageBox.Cancel,
-                QMessageBox.Ok,
+        footer.addStretch()
+        footer.addWidget(self.cancel_button)
+        left.addLayout(footer)
+        root.addLayout(left, 1)
+        right = QVBoxLayout()
+        self.old_corner = self._coordinate_row(right, "Previous Die Corner")
+        self.old_corner.setText(self._coordinates(self.previous))
+        self.new_corner = self._coordinate_row(right, "New Die Corner")
+        self.offset_label = self._coordinate_row(right, "Die Corner Offset")
+        right.addWidget(QLabel("High Mag Die Corner Image"))
+        self.reference_image = QLabel()
+        self.reference_image.setFixedSize(136, 136)
+        self._show_reference()
+        right.addWidget(self.reference_image)
+        right.addStretch()
+        right.addWidget(QLabel("Detailed Instructions"), alignment=Qt.AlignCenter)
+        instructions = QTextEdit()
+        instructions.setReadOnly(True)
+        instructions.setMaximumHeight(122)
+        instructions.setMinimumHeight(65)
+        instructions.setPlainText(
+            "1. Move the crosshair with Move Stage, Camera Image or Shift + click.\n"
+            "2. Click Mark, then Finish.\n3. " + (
+                "Shift moves the grid and test regions together." if mode == "shift" else
+                "Change moves the grid while keeping test regions at their physical positions."
             )
-            if result != QMessageBox.Ok:
-                self.message.setText("Change was not committed. Reselect the die corner or click Finish again.")
-                return
-        self.accept()
-
-    def _refresh_state(self):
-        row, column = self.canvas.stage_die[1], self.canvas.stage_die[0]
-        self.corner_label.setText(f"Current Die Corner [ Row , Column ]: {row}, {column}")
-        self.finish_button.setEnabled(self.marked)
-        if self.marked:
-            marked_row, marked_column = self.canvas.marked_die[1], self.canvas.marked_die[0]
-            self.message.setText(f"Die corner marked at {marked_row}, {marked_column}. Click Finish to save the adjustment.")
-        else:
-            self.message.setText(
-                "Move the crosshair to the true site geometry and click Mark. "
-                "Ctrl+click snaps to the nearest die corner in this simulation."
-            )
-
-
-class AdjustDieCornerCanvas(QWidget):
-    def __init__(self, dialog: AdjustDieCornerViewDialog, initial_die_corner, invalid_die, origin_die):
-        super().__init__(dialog)
-        self.dialog = dialog
-        from ..stage_link import follow_shared_stage
-
-        follow_shared_stage(self)
-        self.setMinimumSize(680, 620)
-        self.stage_die = initial_die_corner
-        self.marked_die = initial_die_corner
-        self.invalid_die = set(invalid_die)
-        self.origin_die = origin_die
-
-    def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if hasattr(event, "button") and event.button() == Qt.LeftButton:
-            die = self._die_at_position(self._event_position(event))
-            if die:
-                self.dialog.set_stage_die(die)
-
-    def paintEvent(self, event):  # noqa: N802 - Qt override
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.fillRect(self.rect(), QColor(PALETTE["window"]))
-            x, y, side = self._wafer_geometry()
-            painter.setBrush(QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#555555"), 1))
-            painter.drawEllipse(x, y, side, side)
-            self._draw_die_grid(painter, x, y, side)
-            self._draw_die_marker(painter, x, y, side, self.origin_die, QColor("#f2d0d0"))
-            if self.dialog.marked:
-                self._draw_die_marker(painter, x, y, side, self.marked_die, QColor("#31c96b"))
-            self._draw_crosshair(painter, x, y, side, self.stage_die)
-            paint_shared_stage(painter, x + side / 2.0, y + side / 2.0, side / 2.0)
-            self._draw_move_stage(painter, 18, self.height() - 170)
-            paint_wafer_notch(painter, x, y, side, 180, "#858583")
-        finally:
-            painter.end()
+        )
+        right.addWidget(instructions, 1)
+        self.message = QLabel("Mark the actual die corner.")
+        self.message.setWordWrap(True)
+        right.addWidget(self.message)
+        panel = QWidget()
+        panel.setLayout(right)
+        panel.setFixedWidth(270)
+        root.addWidget(panel)
 
     @staticmethod
-    def _event_position(event):
-        if hasattr(event, "position"):
-            point = event.position()
-            return int(point.x()), int(point.y())
-        point = event.pos()
-        return point.x(), point.y()
+    def _coordinate_row(layout, title):
+        group = QFrame()
+        group.setObjectName("groupPanel")
+        row = QVBoxLayout(group)
+        row.setContentsMargins(6, 3, 6, 4)
+        label = QLabel(title + " (\u00b5m)")
+        label.setProperty("blueTitle", True)
+        row.addWidget(label)
+        value = QLabel("")
+        value.setAlignment(Qt.AlignCenter)
+        row.addWidget(value)
+        layout.addWidget(group)
+        return value
 
-    def _wafer_geometry(self):
-        rect = self.rect().adjusted(34, 20, -34, -28)
-        side = min(rect.width(), rect.height())
-        x = rect.center().x() - side // 2
-        y = rect.center().y() - side // 2
-        return x, y, side
+    @staticmethod
+    def _coordinates(point):
+        return f"X  {point[0]:.3f}      Y  {point[1]:.3f}"
 
-    def _die_at_position(self, position):
-        x, y, side = self._wafer_geometry()
-        px, py = position
-        if not (x <= px <= x + side and y <= py <= y + side):
-            return None
-        center_x = x + side / 2
-        center_y = y + side / 2
-        if (px - center_x) ** 2 + (py - center_y) ** 2 > (side / 2) ** 2:
-            return None
-        cell = side / 58
-        col = int((px - x) / cell)
-        row = int((py - y) / cell)
-        if 0 <= col < 58 and 0 <= row < 58:
-            return col, row
+    def _move_standalone(self, x, y):
+        stage_link.publish(x, y)
+        self.canvas.set_stage(x, y)
+
+    def _show_reference(self):
+        from ..image_display.wafer_field import field_crop, wafer_field_pixmap
+
+        photo = wafer_field_pixmap()
+        image = QPixmap(136, 136)
+        image.fill(QColor("#102894"))
+        painter = QPainter(image)
+        try:
+            if photo is not None and not photo.isNull():
+                crop = field_crop(*self.previous, photo.width(), photo.height(), 136, 136, high_mag=True)
+                painter.drawPixmap(0, 0, 136, 136, photo, *crop)
+            painter.setPen(QPen(QColor("#00e3ef"), 2))
+            painter.drawLine(14, 68, 122, 68)
+            painter.drawLine(68, 14, 68, 122)
+        finally:
+            painter.end()
+        self.reference_image.setPixmap(image)
+
+    def _mark_corner(self):
+        point = self.canvas.stage_position
+        if hypot(*point) > self.canvas.diameter / 2:
+            QMessageBox.warning(self, self.windowTitle(), "Mark a point on the wafer.")
+            return
+        self.marked_position = point
+        self.offset_um = tuple(new - old for new, old in zip(point, self.previous))
+        self.new_corner.setText(self._coordinates(point))
+        self.offset_label.setText(self._coordinates(self.offset_um))
+        self.canvas.marked_corner = point
+        self.canvas.update()
+        self.finish_button.setEnabled(True)
+        self.message.setText("Click Finish to review, or Mark to replace the point.")
+
+    def _finish(self):
+        if self.marked_position is None:
+            return
+        host = self.page._ancestor_with("current_recipe") if self.page else None
+        tests = host.current_recipe.get("tests", []) if host else []
+        indexes = range(len(tests))
+        if host and hasattr(host, "_active_orientation_key"):
+            key = host._active_orientation_key()
+            indexes = [i for i, test in enumerate(tests)
+                       if str(host._orientation_degrees(test.get("orientation", key))) == key]
+        pitch = (self.canvas.pitch_width or 1, self.canvas.pitch_height or 1)
+        try:
+            self.updated_tests, self.adjustment_details = adjusted_tests(
+                tests, indexes, self.mode, self.offset_um, pitch,
+            )
+        except (ValueError, TypeError, KeyError) as error:
+            QMessageBox.warning(self, self.windowTitle(), f"Cannot adjust test geometry: {error}")
+            return
+        # The application allows interaction with other windows while dialogs are open.
+        # Keep the marked point fixed through both steps of this review.
+        self.mark_button.setEnabled(False)
+        self.finish_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+        try:
+            notice = AdjustDieCornerNotificationDialog(self.mode, self)
+            if notice.exec() != QDialog.Accepted:
+                return
+            result = QMessageBox.question(
+                self, "Change die corner confirmation", "Do you want to commit the changes?",
+                QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok,
+            )
+        finally:
+            self.mark_button.setEnabled(True)
+            self.finish_button.setEnabled(True)
+            self.cancel_button.setEnabled(True)
+        if result == QMessageBox.Ok:
+            self.accept()
+        else:
+            self.message.setText("No changes committed. Adjust the position and mark again.")
+
+
+class _ReticleDimension(QLineEdit):
+    """Keep invalid input visible until the operator corrects it."""
+
+    def __init__(self, maximum, value):
+        super().__init__()
+        self._maximum = maximum
+        self.setFixedWidth(43)
+        self.setAlignment(Qt.AlignRight)
+        self.setValue(value)
+
+    def maximum(self):
+        return self._maximum
+
+    def setValue(self, value):
+        self.setText(str(min(self._maximum, max(1, int(value)))))
+
+    def value(self):
+        text = self.text().strip()
+        if text.isascii() and text.isdecimal() and len(text) <= 9:
+            number = int(text)
+            if 1 <= number <= self._maximum:
+                return number
         return None
-
-    def _draw_die_grid(self, painter: QPainter, x: int, y: int, side: int):
-        cell = side / 58
-        center_x = x + side / 2
-        center_y = y + side / 2
-        radius = side / 2
-        painter.setPen(QPen(QColor("#d1d1d1"), 1))
-        for row in range(58):
-            for col in range(58):
-                die_x = x + int(col * cell)
-                die_y = y + int(row * cell)
-                die_cx = die_x + cell / 2
-                die_cy = die_y + cell / 2
-                if (die_cx - center_x) ** 2 + (die_cy - center_y) ** 2 <= radius * radius * 0.93:
-                    color = QColor("#c8c8c8") if (col, row) in self.invalid_die else QColor("#eeeeee")
-                    painter.fillRect(die_x, die_y, max(1, int(cell) - 1), max(1, int(cell) - 1), color)
-
-    def _draw_die_marker(self, painter: QPainter, x: int, y: int, side: int, die, color: QColor):
-        cell = side / 58
-        col, row = die
-        painter.setBrush(color)
-        painter.setPen(QPen(QColor("#222222"), 1))
-        painter.drawRect(int(x + col * cell), int(y + row * cell), max(2, int(cell)), max(2, int(cell)))
-
-    def _draw_crosshair(self, painter: QPainter, x: int, y: int, side: int, die):
-        cell = side / 58
-        col, row = die
-        px = int(x + (col + 0.5) * cell)
-        py = int(y + (row + 0.5) * cell)
-        painter.setPen(QPen(QColor("#ff5050"), 1))
-        painter.drawLine(px - 10, py, px + 10, py)
-        painter.drawLine(px, py - 10, px, py + 10)
-
-    def _draw_move_stage(self, painter: QPainter, x: int, y: int):
-        painter.setBrush(QColor("#3156e8"))
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawRect(x, y, 82, 130)
-        painter.drawText(x + 12, y + 13, "Move Stage")
-        labels = ["\\", "^", "/", "<", "", ">", "/", "v", "\\"]
-        for index, text in enumerate(labels):
-            col = index % 3
-            row = index // 3
-            bx = x + 8 + col * 22
-            by = y + 22 + row * 22
-            painter.setBrush(QColor("#f6f6f6"))
-            painter.setPen(QPen(QColor("#1641d8"), 1))
-            painter.drawRect(bx, by, 18, 18)
-            painter.drawText(bx + 5, by + 13, text)
-        painter.setPen(QPen(QColor("#111111"), 1))
-        painter.setBrush(QColor("#ffffff"))
-        painter.drawRect(x + 9, y + 92, 64, 20)
-        painter.drawText(x + 13, y + 106, "10 um")
-        painter.drawRect(x + 20, y + 114, 42, 14)
-        painter.drawText(x + 32, y + 126, ">>")
 
 
 class ReticleSizeDialog(QDialog):
@@ -3200,173 +3342,185 @@ class ReticleSizeDialog(QDialog):
         reference_die=(29, 9),
         invalid_die=None,
         origin_die=(28, 28),
-        max_width: int = 58,
-        max_height: int = 58,
+        max_width: Optional[int] = None,
+        max_height: Optional[int] = None,
         pitch_width: float = 0.0,
         pitch_height: float = 0.0,
     ):
         super().__init__(parent)
         self.setWindowTitle("Reticle Qualification/Definition")
-        self.resize(980, 760)
-        self.setMinimumSize(900, 680)
-        self.initial_state = (reticle_qualification, reticle_width, reticle_height, reference_die)
-        self.max_width = max(1, int(max_width))
-        self.max_height = max(1, int(max_height))
-        self.pitch_width = float(pitch_width)
-        self.pitch_height = float(pitch_height)
+        if isinstance(parent, WaferMapSetupDialog):
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(1160, 820)
         self.reference_selected = bool(reticle_qualification)
-        self._build_ui(reticle_qualification, reticle_width, reticle_height, reference_die, invalid_die or set(), origin_die)
-
-    def _build_ui(self, qualification: bool, width: int, height: int, reference_die, invalid_die, origin_die):
         self.setStyleSheet(wafer_map_chrome())
-        root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
-        body = QHBoxLayout()
-        body.setSpacing(8)
         self.canvas = ReticleSizeCanvas(
-            self,
-            reference_die,
-            invalid_die,
-            origin_die,
-            pitch_width=self.pitch_width,
-            pitch_height=self.pitch_height,
+            self, reference_die, invalid_die or set(), origin_die,
+            pitch_width=pitch_width, pitch_height=pitch_height,
         )
-        body.addWidget(self.canvas, 1)
-        body.addWidget(self._right_panel(qualification, width, height), 0)
-        root.addLayout(body, 1)
+        self.max_width = max(1, min(max_width or self.canvas.columns, self.canvas.columns))
+        self.max_height = max(1, min(max_height or self.canvas.rows, self.canvas.rows))
+        self._initial_reference = self.canvas.reference_die
+        root = QHBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(10)
+        left = QVBoxLayout()
+        left.addWidget(self.canvas, 1)
         footer = QHBoxLayout()
+        footer.setContentsMargins(0, 12, 0, 12)
         footer.addStretch(1)
-        finish = QPushButton("Finish")
-        finish.setFixedWidth(78)
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.setFixedWidth(78)
-        cancel.clicked.connect(self._cancel_with_confirmation)
-        footer.addWidget(finish)
-        footer.addSpacing(18)
-        footer.addWidget(cancel)
+        self.finish_button = QPushButton("Finish")
+        self.finish_button.clicked.connect(self._finish)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        for button in (self.finish_button, self.cancel_button):
+            button.setFixedWidth(82)
+            button.setAutoDefault(False)
+            footer.addWidget(button)
+        footer.setSpacing(24)
         footer.addStretch(1)
-        root.addLayout(footer)
+        left.addLayout(footer)
+        root.addLayout(left, 1)
+        root.addWidget(self._right_panel(reticle_qualification, reticle_width, reticle_height))
         self._refresh_reference_label()
         self._update_reticle_from_controls()
 
     def _right_panel(self, qualification: bool, width: int, height: int) -> QFrame:
         panel = QFrame()
-        panel.setObjectName("rightPanel")
-        panel.setFixedWidth(250)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(10)
-        layout.addWidget(self._definition_panel(qualification, width, height))
-        layout.addWidget(self._legend_panel())
-        layout.addStretch(1)
-        layout.addWidget(self._instructions_panel())
-        return panel
-
-    def _definition_panel(self, qualification: bool, width: int, height: int) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("groupPanel")
-        title = QLabel("Reticle Definition")
-        title.setProperty("blueTitle", True)
-        title.setParent(panel)
-        title.move(8, -1)
-        layout = QGridLayout(panel)
-        layout.setContentsMargins(10, 16, 10, 10)
-        self.reticle_qualification = QCheckBox("Reticle Qualification")
-        self.reticle_qualification.setChecked(qualification)
-        self.reticle_qualification.toggled.connect(self._update_reticle_from_controls)
-        layout.addWidget(self.reticle_qualification, 0, 0, 1, 4)
-        layout.addWidget(QLabel("Reticle Size [ Width x Height ]:"), 1, 0, 1, 2)
-        self.reticle_width = QSpinBox()
-        self.reticle_width.setRange(1, self.max_width)
-        self.reticle_width.setValue(max(1, width))
-        self.reticle_width.setFixedWidth(48)
-        self.reticle_width.valueChanged.connect(self._update_reticle_from_controls)
-        self.reticle_height = QSpinBox()
-        self.reticle_height.setRange(1, self.max_height)
-        self.reticle_height.setValue(max(1, height))
-        self.reticle_height.setFixedWidth(48)
-        self.reticle_height.valueChanged.connect(self._update_reticle_from_controls)
-        layout.addWidget(self.reticle_width, 1, 2)
-        layout.addWidget(QLabel("x"), 1, 3, alignment=Qt.AlignCenter)
-        layout.addWidget(self.reticle_height, 1, 4)
-        layout.addWidget(QLabel("Reference Die [ Row , Column ]:"), 2, 0, 1, 3)
-        self.reference_die_label = QLabel("")
-        layout.addWidget(self.reference_die_label, 2, 3, 1, 2)
-        return panel
-
-    def _legend_panel(self) -> QWidget:
-        panel = QWidget()
+        panel.setMinimumWidth(282)
+        panel.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        header = QLabel("Legend")
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
-        grid = QGridLayout()
-        items = [
-            ("#ff6b6b", "Stage Mark"),
-            ("#ffffff", "Valid Die"),
-            ("#f2d0d0", "Origin Die"),
-            ("#d9b0b0", "Reference die for reticles"),
-            ("#3e8d9c", "Reticle"),
-        ]
-        for index, (color, label) in enumerate(items):
-            marker = QLabel("")
-            marker.setFixedSize(12, 12)
-            marker.setStyleSheet(f"background: {color}; border: 1px solid #555555;")
-            row = index // 2
-            column = (index % 2) * 2
-            grid.addWidget(marker, row, column)
-            grid.addWidget(QLabel(label), row, column + 1)
-        layout.addLayout(grid)
+        layout.setSpacing(8)
+        definition = QFrame()
+        definition.setObjectName("groupPanel")
+        grid = QGridLayout(definition)
+        grid.setContentsMargins(10, 4, 10, 12)
+        grid.setVerticalSpacing(14)
+        title = QLabel("Reticle Definition")
+        title.setProperty("blueTitle", True)
+        grid.addWidget(title, 0, 0, 1, 4)
+        self.reticle_qualification = QCheckBox("Reticle Qualification")
+        self.reticle_qualification.setChecked(qualification)
+        grid.addWidget(self.reticle_qualification, 1, 0, 1, 4)
+        grid.addWidget(QLabel("Reticle Size ( Width x Height ):"), 2, 0)
+        self.reticle_width = _ReticleDimension(self.max_width, width if qualification else 1)
+        self.reticle_height = _ReticleDimension(self.max_height, height if qualification else 1)
+        grid.addWidget(self.reticle_width, 2, 1)
+        grid.addWidget(QLabel("x"), 2, 2, alignment=Qt.AlignCenter)
+        grid.addWidget(self.reticle_height, 2, 3)
+        grid.addWidget(QLabel("Reference Die (Row, Column):"), 3, 0)
+        self.reference_die_label = QLabel("")
+        self.reference_die_label.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+        self.reference_die_label.setMargin(3)
+        grid.addWidget(self.reference_die_label, 3, 1, 1, 3, alignment=Qt.AlignLeft)
+        layout.addWidget(definition)
+        self.reticle_qualification.toggled.connect(self._toggle_qualification)
+        for field, name in ((self.reticle_width, "Width"), (self.reticle_height, "Height")):
+            field.setAccessibleName("Reticle " + name)
+            field.textChanged.connect(self._update_reticle_from_controls)
+            field.returnPressed.connect(self._validate_dimensions)
+        layout.addWidget(QLabel("Legend"), alignment=Qt.AlignCenter)
+        layout.addWidget(self._legend_panel())
+        layout.addStretch(1)
+        layout.addWidget(QLabel("Detailed Instructions"), alignment=Qt.AlignCenter)
+        self.instructions = QLabel()
+        self.instructions.setObjectName("reticleInstructions")
+        self.instructions.setStyleSheet("QLabel#reticleInstructions { background: white; border: 1px solid #8d9cb0; }")
+        self.instructions.setMargin(6)
+        self.instructions.setWordWrap(True)
+        self.instructions.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.instructions.setMinimumHeight(86)
+        layout.addWidget(self.instructions)
         return panel
 
-    def _instructions_panel(self) -> QFrame:
+    def _legend_panel(self):
         panel = QFrame()
-        panel.setObjectName("instructionPanel")
-        panel.setFixedHeight(84)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 4, 8, 8)
-        title = QLabel("Detailed Instructions")
-        title.setAlignment(Qt.AlignCenter)
-        layout.addWidget(title)
-        body = QLabel(
-            "Enable reticle qualification, enter the reticle width and height, and click a die\n"
-            "for the reference die (lower-left corner) for reticles."
+        panel.setObjectName("reticleLegend")
+        panel.setStyleSheet("QFrame#reticleLegend { background: white; border: 1px solid #8d9cb0; }")
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(6, 6, 6, 6)
+        items = (
+            ("white", "1px solid #d00000", "Stage Mark"),
+            ("#c0c0c0", "1px solid #666666", "Valid Die"),
+            ("#c0c0c0", "1px dashed black", "Origin Die"),
+            ("#c0c0c0", "1px dashed red", "Reference die for reticles"),
+            ("#c0c0c0", "2px solid #165f65", "Reticle"),
         )
-        body.setWordWrap(True)
-        layout.addWidget(body)
+        for index, (color, border, text) in enumerate(items):
+            row, col = divmod(index, 2)
+            marker = QLabel("+" if index == 0 else "")
+            marker.setAlignment(Qt.AlignCenter)
+            marker.setFixedSize(15, 15)
+            marker.setStyleSheet(f"background: {color}; border: {border}; color: red;")
+            grid.addWidget(marker, row, col * 2)
+            grid.addWidget(QLabel(text), row, col * 2 + 1)
+        grid.setRowStretch(3, 1)
+        panel.setMinimumHeight(100)
         return panel
+
+    def _invalid_dimension(self):
+        for field, name in ((self.reticle_width, "width"), (self.reticle_height, "height")):
+            if field.value() is None:
+                return field, f"Enter an integer from 1 to {field.maximum()} for reticle {name}."
+        return None
+
+    def _validate_dimensions(self):
+        error = self._invalid_dimension()
+        if error:
+            field, message = error
+            QMessageBox.warning(self, self.windowTitle(), message)
+            field.setFocus()
+            field.selectAll()
+            return False
+        return True
 
     def set_reference_die(self, die):
+        if not self.reticle_qualification.isChecked() or not self._validate_dimensions():
+            return
         self.canvas.reference_die = die
         self.reference_selected = True
         self._refresh_reference_label()
-        self.canvas.update()
+        self._update_reticle_from_controls()
 
     def _finish(self):
-        if self.reticle_qualification.isChecked() and not self.reference_selected:
-            QMessageBox.warning(
-                self,
-                "Reticle Qualification/Definition",
-                "Click a die to mark the reference die before finishing.",
-            )
-            return
+        if self.reticle_qualification.isChecked():
+            if not self._validate_dimensions():
+                return
+            if not self.reference_selected:
+                QMessageBox.warning(self, self.windowTitle(), "Click a die to mark the reference die before finishing.")
+                return
         self.accept()
 
     def _refresh_reference_label(self):
-        row, column = self.canvas.reference_die[1], self.canvas.reference_die[0]
-        self.reference_die_label.setText(f"{row}, {column}")
+        col, row = self.canvas.reference_die
+        self.reference_die_label.setText(f"{row}, {col}")
 
-    def _update_reticle_from_controls(self, value=None):
-        if hasattr(self, "canvas"):
-            self.canvas.reticle_enabled = self.reticle_qualification.isChecked()
-            self.canvas.reticle_width = self.reticle_width.value()
-            self.canvas.reticle_height = self.reticle_height.value()
-            self.canvas.update()
+    def _toggle_qualification(self, enabled):
+        if not enabled:
+            self.reference_selected = False
+            self.canvas.reference_die = self._initial_reference
+            self._refresh_reference_label()
+            self.reticle_width.setValue(1)
+            self.reticle_height.setValue(1)
+        self._update_reticle_from_controls()
 
-    def _cancel_with_confirmation(self):
+    def _update_reticle_from_controls(self):
+        enabled = self.reticle_qualification.isChecked()
+        self.reticle_width.setEnabled(enabled)
+        self.reticle_height.setEnabled(enabled)
+        error = self._invalid_dimension()
+        self.canvas.reticle_enabled = enabled and self.reference_selected and not error
+        self.canvas.reticle_width = self.reticle_width.value() or 1
+        self.canvas.reticle_height = self.reticle_height.value() or 1
+        self.instructions.setText(error[1] if error else (
+            "Enter the reticle width and height and click on a die for the reference die "
+            "(lower left corner) for reticles."
+        ))
+        self.canvas.update()
+
+    def reject(self):
         result = QMessageBox.information(
             self,
             "Puma 9xxx -- Msg 4002004AH (1073872970)",
@@ -3375,31 +3529,51 @@ class ReticleSizeDialog(QDialog):
             QMessageBox.No,
         )
         if result == QMessageBox.Yes:
-            self.reject()
+            super().reject()
+
+
+def _paint_reticle_fields(painter, wafer, grid, dimensions, reference, width, height):
+    x, y, side = wafer
+    gx, gy, w, h = grid
+    columns, rows = dimensions
+    vertical, horizontal = reticle_boundaries(columns, rows, reference, width, height)
+    painter.save()
+    painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
+    painter.setRenderHint(QPainter.Antialiasing, False)
+    painter.setPen(QPen(QColor("#165f65"), 0))
+    for col in vertical:
+        px = round(gx + col * w)
+        painter.drawLine(px, round(gy), px, round(gy + rows * h))
+    for row in horizontal:
+        py = round(gy + row * h)
+        painter.drawLine(round(gx), py, round(gx + columns * w), py)
+    painter.restore()
+
+
+def _paint_die_outline(painter, grid, die, color, inset=1):
+    gx, gy, w, h = grid
+    col, row = die
+    left, top = round(gx + col * w), round(gy + row * h)
+    right, bottom = round(gx + (col + 1) * w), round(gy + (row + 1) * h)
+    painter.setPen(QPen(QColor(color), 1, Qt.DashLine))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRect(left + inset, top + inset, max(1, right-left-2*inset), max(1, bottom-top-2*inset))
 
 
 class ReticleSizeCanvas(QWidget):
-    def __init__(
-        self,
-        dialog: ReticleSizeDialog,
-        reference_die,
-        invalid_die,
-        origin_die,
-        *,
-        pitch_width: float = 0.0,
-        pitch_height: float = 0.0,
-    ):
+    def __init__(self, dialog, reference_die, invalid_die, origin_die, *, pitch_width=0.0, pitch_height=0.0):
         super().__init__(dialog)
         self.dialog = dialog
-        from ..stage_link import follow_shared_stage
-
-        follow_shared_stage(self)
-        self.setMinimumSize(680, 620)
+        stage_link.follow_shared_stage(self)
+        self.setMinimumSize(320, 280)
+        source = getattr(dialog.parentWidget(), "wafer_canvas", None)
+        self.diameter = getattr(source, "diameter", WAFER_DIAMETER_UM)
+        self.corner = getattr(source, "die_corner_stage", None)
+        self.orientation = getattr(source, "fiducial_orientation", 180)
         self.pitch_width = float(pitch_width)
         self.pitch_height = float(pitch_height)
-        self.columns, self.rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
+        self.columns, self.rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
         self.reference_die = self._bounded_die(reference_die)
-        self.stage_die = self.reference_die
         self.invalid_die = set(invalid_die)
         self.origin_die = self._bounded_die(origin_die)
         self.reticle_enabled = False
@@ -3413,163 +3587,75 @@ class ReticleSizeCanvas(QWidget):
             max(0, min(self.rows - 1, int(row))),
         )
 
-    def _grid_geometry(self, x: int, y: int, side: int):
-        if self.pitch_width > 0 and self.pitch_height > 0:
-            cell_w = side * self.pitch_width / WAFER_DIAMETER_UM
-            cell_h = side * self.pitch_height / WAFER_DIAMETER_UM
-        else:
-            cell_w = side / self.columns
-            cell_h = side / self.rows
-        grid_x = x + side / 2 - self.columns * cell_w / 2
-        grid_y = y + side / 2 - self.rows * cell_h / 2
-        return grid_x, grid_y, cell_w, cell_h
-
-    def mousePressEvent(self, event):  # noqa: N802 - Qt override
-        if hasattr(event, "button") and event.button() == Qt.LeftButton:
-            die = self._die_at_position(self._event_position(event))
-            if die:
-                self.stage_die = die
-                self.dialog.set_reference_die(die)
-
-    def paintEvent(self, event):  # noqa: N802 - Qt override
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.fillRect(self.rect(), QColor(PALETTE["window"]))
-            frame = self.rect().adjusted(10, 10, -10, -10)
-            side = min(frame.width(), frame.height())
-            x = frame.center().x() - side // 2
-            y = frame.center().y() - side // 2
-            painter.fillRect(x, y, side, side, QColor("#858583"))
-            painter.setPen(QPen(QColor("#4f4f4f"), 1))
-            painter.drawRect(x, y, side, side)
-            wafer_side = int(side * 0.92)
-            wafer_x = x + (side - wafer_side) // 2
-            wafer_y = y + (side - wafer_side) // 2
-            painter.setBrush(QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#5e5e5e"), 1))
-            painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
-            self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
-            if self.reticle_enabled:
-                self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
-            self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.origin_die, QColor("#f2d0d0"))
-            self._draw_die_marker(painter, wafer_x, wafer_y, wafer_side, self.reference_die, QColor("#d9b0b0"))
-            self._draw_crosshair(painter, wafer_x, wafer_y, wafer_side, self.stage_die)
-            paint_shared_stage(
-                painter,
-                wafer_x + wafer_side / 2.0,
-                wafer_y + wafer_side / 2.0,
-                wafer_side / 2.0,
-            )
-            paint_wafer_notch(painter, wafer_x, wafer_y, wafer_side, 180, "#858583")
-        finally:
-            painter.end()
-
-    @staticmethod
-    def _event_position(event):
-        if hasattr(event, "position"):
-            point = event.position()
-            return int(point.x()), int(point.y())
-        point = event.pos()
-        return point.x(), point.y()
+    def _grid_geometry(self, x, y, side):
+        return _die_grid_geometry(x, y, side, self.diameter, self.columns, self.rows,
+                                  self.pitch_width, self.pitch_height, self.corner, self.origin_die)
 
     def _wafer_geometry(self):
-        frame = self.rect().adjusted(10, 10, -10, -10)
-        side = min(frame.width(), frame.height())
-        x = frame.center().x() - side // 2
-        y = frame.center().y() - side // 2
-        wafer_side = int(side * 0.92)
-        wafer_x = x + (side - wafer_side) // 2
-        wafer_y = y + (side - wafer_side) // 2
-        return wafer_x, wafer_y, wafer_side
+        side = min(self.width(), self.height()) - 36
+        return (self.width() - side) // 2, (self.height() - side) // 2, side
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.dialog.reticle_qualification.isChecked():
+            die = self._die_at_position(EditMapCanvas._event_position(event))
+            if die is not None:
+                self.dialog.set_reference_die(die)
 
     def _die_at_position(self, position):
         x, y, side = self._wafer_geometry()
         px, py = position
-        if not (x <= px <= x + side and y <= py <= y + side):
+        if hypot(px - x - side / 2, py - y - side / 2) > side / 2:
             return None
-        center_x = x + side / 2
-        center_y = y + side / 2
-        if (px - center_x) ** 2 + (py - center_y) ** 2 > (side / 2) ** 2:
-            return None
-        grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        col = int((px - grid_x) / cell_w)
-        row = int((py - grid_y) / cell_h)
+        gx, gy, w, h = self._grid_geometry(x, y, side)
+        col, row = floor((px - gx) / w), floor((py - gy) / h)
         if 0 <= col < self.columns and 0 <= row < self.rows:
-            die_cx = grid_x + (col + 0.5) * cell_w
-            die_cy = grid_y + (row + 0.5) * cell_h
-            if (die_cx - center_x) ** 2 + (die_cy - center_y) ** 2 > (side / 2) ** 2:
-                return None
             return col, row
         return None
 
-    def _draw_die_grid(self, painter: QPainter, x: int, y: int, side: int):
-        grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        center_x = x + side / 2
-        center_y = y + side / 2
-        radius = side / 2
-        painter.save()
-        painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
-        painter.setPen(QPen(QColor("#d1d1d1"), 1))
-        for row in range(self.rows):
-            for col in range(self.columns):
-                die_x = grid_x + col * cell_w
-                die_y = grid_y + row * cell_h
-                die_cx = die_x + cell_w / 2
-                die_cy = die_y + cell_h / 2
-                if (die_cx - center_x) ** 2 + (die_cy - center_y) ** 2 <= radius * radius:
-                    color = QColor("#c8c8c8") if (col, row) in self.invalid_die else QColor("#eeeeee")
-                    painter.fillRect(
-                        int(die_x),
-                        int(die_y),
-                        max(1, int(cell_w) - 1),
-                        max(1, int(cell_h) - 1),
-                        color,
-                    )
-        painter.restore()
-
-    def _draw_reticle_fields(self, painter: QPainter, x: int, y: int, side: int):
-        grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        ref_col, ref_row = self.reference_die
-        width = max(1, self.reticle_width)
-        height = max(1, self.reticle_height)
-        painter.save()
-        painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#1d6f78"), 1))
-        for col in range(self.columns):
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillRect(self.rect(), QColor("#808080"))
+            painter.setPen(QPen(QColor("#444444"), 1))
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            wafer = self._wafer_geometry()
+            x, y, side = wafer
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(x, y, side, side)
+            grid = self._grid_geometry(x, y, side)
+            gx, gy, w, h = grid
+            painter.save()
+            painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
+            # Clip edge dies to the wafer. Invalid die retain their place in the field lattice.
+            valid = QColor("#c0c0c0")
             for row in range(self.rows):
-                if (col - ref_col) % width == 0 and (row - ref_row) % height == 0:
-                    rect_x = int(grid_x + col * cell_w)
-                    rect_y = int(grid_y + row * cell_h)
-                    rect_w = max(1, int(width * cell_w))
-                    rect_h = max(1, int(height * cell_h))
-                    painter.drawRect(rect_x, rect_y, rect_w, rect_h)
-        painter.restore()
-
-    def _draw_die_marker(self, painter: QPainter, x: int, y: int, side: int, die, color: QColor):
-        grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        col, row = die
-        painter.save()
-        painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
-        painter.setBrush(color)
-        painter.setPen(QPen(QColor("#222222"), 1))
-        painter.drawRect(
-            int(grid_x + col * cell_w),
-            int(grid_y + row * cell_h),
-            max(2, int(cell_w)),
-            max(2, int(cell_h)),
-        )
-        painter.restore()
-
-    def _draw_crosshair(self, painter: QPainter, x: int, y: int, side: int, die):
-        grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
-        col, row = die
-        px = int(grid_x + (col + 0.5) * cell_w)
-        py = int(grid_y + (row + 0.5) * cell_h)
-        painter.setPen(QPen(QColor("#ff5050"), 1))
-        painter.drawLine(px - 10, py, px + 10, py)
-        painter.drawLine(px, py - 10, px, py + 10)
+                top = round(gy + row * h)
+                bottom = round(gy + (row + 1) * h)
+                for col in range(self.columns):
+                    if (col, row) in self.invalid_die:
+                        continue
+                    left = round(gx + col * w)
+                    right = round(gx + (col + 1) * w)
+                    painter.fillRect(left, top, max(1, right-left-1), max(1, bottom-top-1), valid)
+            if self.reticle_enabled:
+                _paint_reticle_fields(painter, wafer, grid, (self.columns, self.rows),
+                                       self.reference_die, self.reticle_width, self.reticle_height)
+            _paint_die_outline(painter, grid, self.origin_die, "#222222")
+            if self.reticle_enabled:
+                inset = 2 if self.reference_die == self.origin_die else 1
+                _paint_die_outline(painter, grid, self.reference_die, "#e00000", inset)
+            painter.restore()
+            paint_shared_stage(painter, x + side/2, y + side/2, side/2)
+            # Only mark the rim, so the fiducial does not cover the partial fields.
+            dx, dy = {0: (0, -1), 90: (1, 0), 180: (0, 1), 270: (-1, 0)}[self.orientation]
+            notch_x = round(x + side * (1 + dx) / 2)
+            notch_y = round(y + side * (1 + dy) / 2)
+            painter.setBrush(QColor("#808080"))
+            painter.setPen(QPen(QColor("#444444"), 1))
+            painter.drawEllipse(notch_x - 4, notch_y - 4, 8, 8)
+        finally:
+            painter.end()
 
 
 class _WaferMapMovePad(QFrame):
@@ -3596,6 +3682,7 @@ class WaferMapCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(160, 160)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.diameter = WAFER_DIAMETER_UM
         self.grid_defined = False
         self.pitch_width = 0.0
         self.pitch_height = 0.0
@@ -3617,6 +3704,7 @@ class WaferMapCanvas(QWidget):
         self.fiducial_orientation = 180
         self.fiducial_mark = "notch"
         self.die_corner_stage = None
+        self.marked_corner = None
         self.stage_position = (0.0, 0.0)
         self.stage_changed = None
         self.view_scale = 1.0
@@ -3643,13 +3731,15 @@ class WaferMapCanvas(QWidget):
 
     def set_die_values(self, pitch_width: float, pitch_height: float, die_count: int, mode: str):
         self.grid_defined = True
+        self.scribe_lines_defined = False
+        self.scribe_x = self.scribe_y = 0.0
         self.pitch_width = pitch_width
         self.pitch_height = pitch_height
         self.die_count = die_count
         self.definition_mode = mode
         self.edit_map_applied = False
         self.invalid_die.clear()
-        self.origin_die = centered_die_origin(*die_grid_dimensions(pitch_width, pitch_height))
+        self.origin_die = centered_die_origin(*die_grid_dimensions(pitch_width, pitch_height, self.diameter))
         self.reference_die = self.origin_die
         self.update()
 
@@ -3672,7 +3762,6 @@ class WaferMapCanvas(QWidget):
 
     def set_reticle_state(self, enabled: bool, width: int, height: int, reference_die):
         self.grid_defined = True
-        self.edit_map_applied = True
         self.reticle_enabled = enabled
         self.reticle_width = max(1, width)
         self.reticle_height = max(1, height)
@@ -3686,11 +3775,22 @@ class WaferMapCanvas(QWidget):
         self.edit_map_applied = True
         self.adjust_die_corner_mode = mode
         self.adjusted_die_corner = die_corner
-        if mode == "shift":
-            self.origin_die = die_corner
         if not self.definition_mode:
             self.definition_mode = "wafer_map"
         self.update()
+
+    def count_valid_die(self):
+        cols, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        radius = self.diameter / 2
+        gx, gy, w, h = _die_grid_geometry(-radius, -radius, self.diameter, self.diameter, cols, rows,
+                                          self.pitch_width, self.pitch_height, self.die_corner_stage, self.origin_die)
+        inside = (EditMapCanvas._rect_intersects_circle if self.allow_partial_die
+                  else EditMapCanvas._rect_inside_circle)
+        return sum(
+            1 for col in range(cols) for row in range(rows)
+            if (col, row) not in self.invalid_die and
+            inside((gx + col*w, gy + row*h, gx + (col+1)*w, gy + (row+1)*h), 0, 0, radius)
+        )
 
     def set_stage(self, x_value: float, y_value: float):
         self.stage_position = (float(x_value), float(y_value))
@@ -3790,12 +3890,12 @@ class WaferMapCanvas(QWidget):
             painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
             if self.grid_defined:
                 self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
-                if self.scribe_lines_defined:
+                if self.scribe_lines_defined and not (self.site_selection or self.scribe_mode):
                     self._draw_scribe_lines(painter, wafer_x, wafer_y, wafer_side)
                 if self.reticle_enabled:
                     self._draw_reticle_fields(painter, wafer_x, wafer_y, wafer_side)
                 self._draw_origin_and_reticle(painter, wafer_x, wafer_y, wafer_side)
-                if self.adjust_die_corner_mode:
+                if self.adjust_die_corner_mode or self.marked_corner is not None:
                     self._draw_adjusted_die_corner(painter, wafer_x, wafer_y, wafer_side)
             self._paint_blank_fiducial(painter, wafer_x, wafer_y, wafer_side)
             if self.site_selection:
@@ -3954,107 +4054,89 @@ class WaferMapCanvas(QWidget):
         painter.restore()
 
     def _draw_die_grid(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
-        cols, rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
-        cell_w = wafer_side * max(self.pitch_width, 1.0) / WAFER_DIAMETER_UM
-        cell_h = wafer_side * max(self.pitch_height, 1.0) / WAFER_DIAMETER_UM
+        cols, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        cell_w = wafer_side * max(self.pitch_width, 1.0) / self.diameter
+        cell_h = wafer_side * max(self.pitch_height, 1.0) / self.diameter
         center_x = wafer_x + wafer_side / 2
         center_y = wafer_y + wafer_side / 2
         grid_x, grid_y = self._grid_origin(wafer_x, wafer_y, wafer_side, cell_w, cell_h, cols, rows)
         radius = wafer_side / 2
         painter.save()
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
-        painter.setPen(QPen(QColor("#d1d1d1"), 1))
+        # Adjacent cells share one grid edge, without a white gutter.
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(QPen(QColor("#aaaaaa"), 0))
+        painter.setBrush(QColor("#eeeeee"))
+        inside = (EditMapCanvas._rect_intersects_circle if self.allow_partial_die
+                  else EditMapCanvas._rect_inside_circle)
         for col in range(cols):
             for row in range(rows):
                 die_x = grid_x + col * cell_w
                 die_y = grid_y + row * cell_h
-                die_cx = die_x + cell_w / 2
-                die_cy = die_y + cell_h / 2
-                dx = die_cx - center_x
-                dy = die_cy - center_y
-                if dx * dx + dy * dy <= radius * radius:
+                bounds = (die_x, die_y, die_x + cell_w, die_y + cell_h)
+                if inside(bounds, center_x, center_y, radius):
                     if self.edit_map_applied and (col, row) in self.invalid_die:
-                        painter.setBrush(QColor("#c8c8c8"))
-                    else:
-                        painter.setBrush(QColor("#eeeeee"))
-                    painter.drawRect(
-                        int(die_x),
-                        int(die_y),
-                        max(1, int(cell_w) - 1),
-                        max(1, int(cell_h) - 1),
-                    )
+                        continue
+                    left, top = round(die_x), round(die_y)
+                    painter.drawRect(left, top, round(die_x + cell_w) - left, round(die_y + cell_h) - top)
         painter.restore()
 
     def _draw_origin_and_reticle(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
-        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
-        cell_w = wafer_side * max(self.pitch_width, 1.0) / WAFER_DIAMETER_UM
-        cell_h = wafer_side * max(self.pitch_height, 1.0) / WAFER_DIAMETER_UM
+        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        cell_w = wafer_side * max(self.pitch_width, 1.0) / self.diameter
+        cell_h = wafer_side * max(self.pitch_height, 1.0) / self.diameter
         grid_x, grid_y = self._grid_origin(wafer_x, wafer_y, wafer_side, cell_w, cell_h, columns, rows)
-        col, row = self.origin_die
-        center_x = int(grid_x + (col + 0.5) * cell_w)
-        center_y = int(grid_y + (row + 0.5) * cell_h)
-        origin_size = max(8, wafer_side // 48)
+        grid = (grid_x, grid_y, cell_w, cell_h)
         painter.save()
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
-        painter.setBrush(QColor("#f2d0d0"))
-        painter.setPen(QPen(QColor("#222222"), 1))
-        painter.drawRect(center_x - origin_size // 2, center_y - origin_size // 2, origin_size, origin_size)
+        _paint_die_outline(painter, grid, self.origin_die, "#222222")
         if self.reticle_enabled:
-            col, row = self.reference_die
-            ref_x = int(grid_x + col * cell_w)
-            ref_y = int(grid_y + row * cell_h)
-            painter.setBrush(QColor("#d9b0b0"))
-            painter.setPen(QPen(QColor("#222222"), 1))
-            painter.drawRect(ref_x, ref_y, max(3, int(cell_w)), max(3, int(cell_h)))
+            inset = 2 if self.reference_die == self.origin_die else 1
+            _paint_die_outline(painter, grid, self.reference_die, "#e00000", inset)
         painter.restore()
 
     def _draw_scribe_lines(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
-        spacing_x = max(3, int(wafer_side * max(self.pitch_width, 1.0) / WAFER_DIAMETER_UM))
-        spacing_y = max(3, int(wafer_side * max(self.pitch_height, 1.0) / WAFER_DIAMETER_UM))
-        vertical_width = max(1, int(wafer_side * max(self.scribe_x, 1.0) / WAFER_DIAMETER_UM))
-        horizontal_width = max(1, int(wafer_side * max(self.scribe_y, 1.0) / WAFER_DIAMETER_UM))
-        center_x = wafer_x + wafer_side // 2
-        center_y = wafer_y + wafer_side // 2
-        radius = wafer_side // 2
-        painter.setPen(QPen(QColor("#f7f7f7"), vertical_width))
-        for offset in range(-radius, radius + 1, spacing_x):
-            x_line = center_x + offset
-            y_extent = int((radius * radius - offset * offset) ** 0.5) if abs(offset) <= radius else 0
-            painter.drawLine(x_line, center_y - y_extent, x_line, center_y + y_extent)
-        painter.setPen(QPen(QColor("#f7f7f7"), horizontal_width))
-        for offset in range(-radius, radius + 1, spacing_y):
-            y_line = center_y + offset
-            x_extent = int((radius * radius - offset * offset) ** 0.5) if abs(offset) <= radius else 0
-            painter.drawLine(center_x - x_extent, y_line, center_x + x_extent, y_line)
-
-    def _draw_reticle_fields(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
-        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
-        cell_w = wafer_side * max(self.pitch_width, 1.0) / WAFER_DIAMETER_UM
-        cell_h = wafer_side * max(self.pitch_height, 1.0) / WAFER_DIAMETER_UM
+        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        scale = wafer_side / self.diameter
+        cell_w, cell_h = self.pitch_width * scale, self.pitch_height * scale
         grid_x, grid_y = self._grid_origin(wafer_x, wafer_y, wafer_side, cell_w, cell_h, columns, rows)
-        ref_col, ref_row = self.reference_die
-        width = max(1, self.reticle_width)
-        height = max(1, self.reticle_height)
         painter.save()
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#1d6f78"), 1))
-        for col in range(columns):
-            for row in range(rows):
-                if (col - ref_col) % width == 0 and (row - ref_row) % height == 0:
-                    rect_x = int(grid_x + col * cell_w)
-                    rect_y = int(grid_y + row * cell_h)
-                    painter.drawRect(rect_x, rect_y, max(1, int(width * cell_w)), max(1, int(height * cell_h)))
+        # Center each street on the shared die edge, even with an offset Mark Site.
+        if self.scribe_x > 0:
+            painter.setPen(QPen(QColor("#ffffff"), max(2, round(self.scribe_x * scale))))
+            for col in range(1, columns):
+                x = round(grid_x + col * cell_w)
+                painter.drawLine(x, round(grid_y), x, round(grid_y + rows * cell_h))
+        if self.scribe_y > 0:
+            painter.setPen(QPen(QColor("#ffffff"), max(2, round(self.scribe_y * scale))))
+            for row in range(1, rows):
+                y = round(grid_y + row * cell_h)
+                painter.drawLine(round(grid_x), y, round(grid_x + columns * cell_w), y)
         painter.restore()
 
-    def _draw_adjusted_die_corner(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
-        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height)
-        cell_w = wafer_side * max(self.pitch_width, 1.0) / WAFER_DIAMETER_UM
-        cell_h = wafer_side * max(self.pitch_height, 1.0) / WAFER_DIAMETER_UM
+    def _draw_reticle_fields(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
+        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        cell_w = wafer_side * max(self.pitch_width, 1.0) / self.diameter
+        cell_h = wafer_side * max(self.pitch_height, 1.0) / self.diameter
         grid_x, grid_y = self._grid_origin(wafer_x, wafer_y, wafer_side, cell_w, cell_h, columns, rows)
-        col, row = self.adjusted_die_corner
-        px = int(grid_x + (col + 0.5) * cell_w)
-        py = int(grid_y + (row + 0.5) * cell_h)
+        _paint_reticle_fields(
+            painter, (wafer_x, wafer_y, wafer_side), (grid_x, grid_y, cell_w, cell_h),
+            (columns, rows), self.reference_die, self.reticle_width, self.reticle_height,
+        )
+
+    def _draw_adjusted_die_corner(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
+        columns, rows = die_grid_dimensions(self.pitch_width, self.pitch_height, self.diameter)
+        cell_w = wafer_side * max(self.pitch_width, 1.0) / self.diameter
+        cell_h = wafer_side * max(self.pitch_height, 1.0) / self.diameter
+        grid_x, grid_y = self._grid_origin(wafer_x, wafer_y, wafer_side, cell_w, cell_h, columns, rows)
+        point = self.marked_corner or self.die_corner_stage
+        if point is not None:
+            px, py = map(round, self._screen_from_stage(*point))
+        else:
+            col, row = self.adjusted_die_corner
+            px = round(grid_x + col * cell_w)
+            py = round(grid_y + row * cell_h)
         painter.setPen(QPen(QColor("#31c96b"), 2))
         painter.drawLine(px - 12, py, px + 12, py)
         painter.drawLine(px, py - 12, px, py + 12)

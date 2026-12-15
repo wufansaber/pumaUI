@@ -6,6 +6,7 @@ import hashlib
 import re
 from uuid import uuid4
 
+from ...config import DEFAULT_OPERATOR
 from ...qt_compat import (
     QAbstractItemView,
     QCheckBox,
@@ -45,10 +46,10 @@ def default_system_admin_state() -> dict:
         "erc_catalog": [],
         "security": {
             "enabled": True,
-            "current_user": "kttool",
+            "current_user": DEFAULT_OPERATOR,
             "inactivity_timeout_minutes": 0,
             "users": [{
-                "username": "kttool",
+                "username": DEFAULT_OPERATOR,
                 "domain": "Local",
                 "access": "System Administrator",
                 "password_hash": "",
@@ -456,7 +457,7 @@ class UserAdministrationDialog(QDialog):
         rows = self.user_table.selectionModel().selectedRows()
         if not rows: return
         username = self.state["security"]["users"][rows[0].row()]["username"]
-        if username == "kttool":
+        if username == DEFAULT_OPERATOR:
             QMessageBox.warning(self, "User Administration", "The initial System Administrator cannot be deleted."); return
         self.state["security"]["users"] = [item for item in self.state["security"]["users"] if item.get("username") != username]; self._refresh_users()
 

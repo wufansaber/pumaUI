@@ -17,12 +17,16 @@ from .demo_content import (
 from .modules.configure_overview import DEFAULT_VISIBLE_RECIPE_PARAMETERS, SelectVisibleRecipeParametersDialog
 from .modules.defect_data import SelectDefectDataDialog, SelectImportedWaferDialog
 from .modules.design_based_binning import DBBSetupDialog, DBBViewDialog, DBCSetupDialog, DesignRegistrationDialog, normalized_dbb_state
-from .modules.image_display import AdvancedOpticsDialog, ImageDisplayWindow
+from .modules.image_display import ImageDisplayWindow
+from .modules.optics import OpticsControls, PIXEL_SIZES
+from .modules.optics_files import OpticsFiles, default_inspection_optics_files
+from .modules.results_review.dialogs import AdvancedReviewOpticsSettingsDialog, default_review_optics_files
 from .modules.inspection_matching import InspectionMatchingUtilityDialog
 from .modules.inspection_tests import SamplePlanColorsDialog, TestsSetupDialog
 from .modules.inspection_tests.fourier import fourier_channel_training_score
 from .modules.inspection_tests.light_training import light_channel_metrics
-from .modules.inspection_tests.sample_plan import inspectable_die_count
+from .modules.die_grid import InspectionGrid, inspection_layout
+from .modules.inspection_tests.sample_plan import inspectable_die_count, paint_sample_grid
 from .modules.lot_plan import LotPlanDialog
 from .modules.results_review import (
     KlarfMatchDialog,
@@ -31,6 +35,7 @@ from .modules.results_review import (
     import_klarf_text,
     recipe_from_klarf,
 )
+from .modules.results_review.icons import icon as review_icon
 from .modules.results_review.models import upgrade_sensitivity_recipe, version_match_errors
 from .modules.run_control import (
     InspectionJobQueueDialog,
@@ -132,7 +137,7 @@ from .modules.xp_offline import (
     apply_component_to_recipe,
     normalized_xp_state,
 )
-from .recipe_store import RecipeStore
+from .recipe_store import RecipeStore, recipe_folder_for, recipe_key
 from .qt_compat import (
     QAction,
     QApplication,
@@ -427,6 +432,8 @@ class CareAreasPreview(QWidget):
 
 
 class SamplePlanPreview(QWidget):
+    grid = None
+
     def __init__(self, size: int = 168, zoom_callback=None, parent=None, show_magnifier: bool = True):
         super().__init__(parent)
         self.zoom_callback = zoom_callback
@@ -454,16 +461,8 @@ class SamplePlanPreview(QWidget):
             clip.addEllipse(x, y, side, side)
             painter.setClipPath(clip)
             painter.fillRect(int(x), int(y), side, side, QColor("#e6e9f0"))
-            cell = max(4, side // 26)
-            for row in range(int(y), int(y + side), cell):
-                for col in range(int(x), int(x + side), cell):
-                    tone = QColor("#b7bfce") if ((row // cell + col // cell) % 2 == 0) else QColor("#d5dbe6")
-                    painter.fillRect(col, row, cell, cell, tone)
-            painter.setPen(QPen(QColor("#9aa3b5"), 1))
-            for row in range(int(y), int(y + side) + cell, cell):
-                painter.drawLine(int(x), row, int(x + side), row)
-            for col in range(int(x), int(x + side) + cell, cell):
-                painter.drawLine(col, int(y), col, int(y + side))
+            if self.grid:
+                paint_sample_grid(painter, self.grid, x, y, side)
             painter.setClipping(False)
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor("#d5d5d5"), 3))
@@ -1315,18 +1314,6 @@ class PumaMainWindow(QMainWindow):
         painter.end()
         return self._color_icon(pixmap)
 
-    def _paint_optics_horn(self, painter: QPainter):
-        painter.setPen(QPen(QColor("#333333"), 1))
-        painter.setBrush(QColor("#d5d5d5"))
-        painter.drawRoundedRect(3, 9, 6, 6, 1, 1)
-        horn = QPainterPath()
-        horn.moveTo(8, 8)
-        horn.lineTo(19, 4)
-        horn.lineTo(19, 20)
-        horn.lineTo(8, 16)
-        horn.closeSubpath()
-        painter.drawPath(horn)
-
     def _paint_light_hand(self, painter: QPainter):
         painter.setPen(QPen(QColor("#444444"), 1))
         painter.setBrush(QColor("#ececec"))
@@ -1335,6 +1322,13 @@ class PumaMainWindow(QMainWindow):
         painter.drawRoundedRect(8, 8, 3, 6, 1, 1)
 
     def _toolbar_icon(self, kind: str) -> QIcon:
+        # Setup names buttons by their action. The icon shows the current state.
+        if kind == "disengage_optics":
+            return review_icon("optics_engaged", 24)
+        if kind == "engage_optics":
+            return review_icon("optics_disengaged", 24)
+        if kind == "apply_optics":
+            return review_icon("optics_apply", 24)
         if kind == "wafer_handling":
             return self._wafer_handling_icon()
         if kind == "job_queue":
@@ -1371,27 +1365,6 @@ class PumaMainWindow(QMainWindow):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#111111"))
             painter.drawEllipse(10, 18, 3, 3)
-        elif kind == "disengage_optics":
-            self._paint_optics_horn(painter)
-        elif kind == "engage_optics":
-            self._paint_optics_horn(painter)
-            painter.setPen(QPen(QColor("#e10600"), 2))
-            painter.drawLine(4, 4, 20, 20)
-            painter.drawLine(20, 4, 4, 20)
-        elif kind == "apply_optics":
-            self._paint_optics_horn(painter)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#2aa4d6"))
-            arrow = QPainterPath()
-            arrow.moveTo(21, 9)
-            arrow.lineTo(21, 15)
-            arrow.lineTo(15, 15)
-            arrow.lineTo(15, 18)
-            arrow.lineTo(8, 12)
-            arrow.lineTo(15, 6)
-            arrow.lineTo(15, 9)
-            arrow.closeSubpath()
-            painter.drawPath(arrow)
         elif kind == "pixel_size":
             painter.setPen(QPen(QColor("#222222"), 1.2))
             painter.setBrush(QColor("#3a5ad6"))
@@ -1562,14 +1535,65 @@ class PumaMainWindow(QMainWindow):
         self.statusBar().showMessage(text)
 
     def _current_toolbar_optics(self):
-        return {
-            "pixel_size": self.pixel_size_combo.currentText(),
-            "imaging_mode": self.imaging_mode_combo.currentText(),
-            "aperture": self.aperture_spin.value(),
-            "automatic_light": self.automatic_light,
-            "illumination_level": self.illumination_spin.value(),
-            "focus_offset": self.focus_offset_spin.value(),
-        }
+        values = self.toolbar_optics.values(self.automatic_light)
+        # Retain the original Setup field names for existing callers.
+        values["automatic_light"] = values["light_automatic"]
+        values["illumination_level"] = values["light_level"]
+        return values
+
+    def _sync_camera_optics(self):
+        settings = self.optics_applied_settings
+        ruler = self.ruler_visible
+        defect = None
+        for review in self.findChildren(ReviewWorkspace):
+            if review.isVisible() and hasattr(review, "image_widgets") and review._machine_is_free():
+                settings = review.review_optics_state
+                ruler = review.sizing_ruler_button.isChecked()
+                defect = review.image_widgets[0].defect
+                break
+        for camera in self.findChildren(ImageDisplayWindow):
+            camera.set_toolbar_optics(settings, ruler, defect)
+
+    def _load_toolbar_optics(self, values):
+        self.toolbar_optics.load(values)
+        self.aperture_button.setEnabled(self.imaging_mode_combo.currentText() != "DarkField")
+        self.automatic_light = bool(values.get("light_automatic", True))
+        self._sync_optics_button_visibility()
+
+    def _apply_review_preset(self, name):
+        values = self.review_optics_files.get(name)
+        if values is None:
+            self._toolbar_status(f"{name}.xml is unavailable. Current optics retained.")
+            return
+        self._load_toolbar_optics(values)
+        self._commit_toolbar_optics()
+
+    def set_test_optics_pixel(self, pixel):
+        # Inspection SL identifiers have no calibrated mapping to camera magnifications.
+        self.inspection_pixel_size = pixel
+        for camera in self.findChildren(ImageDisplayWindow):
+            camera.set_inspection_pixel(pixel)
+
+    def _reset_toolbar_optics(self, recipe):
+        self.inspection_pixel_size = None
+        self._set_optics_engaged(True)
+        self.ruler_button.setChecked(False)
+        self.ruler_visible = False
+        values = recipe.get("review_optics") or {}
+        # Older recipes stored the separate SL channel dialog here.
+        if values.get("pixel_size") not in PIXEL_SIZES:
+            values = self.review_optics_files.get("DefaultReview", self._default_toolbar_optics)
+        self._load_toolbar_optics(values)
+        self._commit_toolbar_optics()
+
+    def _change_imaging_mode(self, mode):
+        self.toolbar_optics.change_mode(mode)
+        self.aperture_button.setEnabled(mode != "DarkField")
+        self._optics_control_changed()
+
+    def _commit_toolbar_optics(self):
+        self.optics_applied_settings = self._current_toolbar_optics()
+        self._sync_camera_optics()
 
     def _show_toolbar_button(self, button, visible: bool):
         button.setVisible(visible)
@@ -1586,6 +1610,8 @@ class PumaMainWindow(QMainWindow):
         self._show_toolbar_button(self.auto_light_button, automatic)
 
     def _set_optics_engaged(self, engaged: bool):
+        if engaged and not self.optics_engaged:
+            self._load_toolbar_optics(self.optics_applied_settings)
         self.optics_engaged = engaged
         self._sync_optics_button_visibility()
         self.apply_optics_button.setEnabled(not engaged)
@@ -1597,7 +1623,7 @@ class PumaMainWindow(QMainWindow):
 
     def _optics_control_changed(self, *args):
         if self.optics_engaged:
-            self.optics_applied_settings = self._current_toolbar_optics()
+            self._commit_toolbar_optics()
             self._toolbar_status("Optics setting applied")
         else:
             self._toolbar_status("Optics setting pending; click Apply Optics Settings")
@@ -1605,7 +1631,7 @@ class PumaMainWindow(QMainWindow):
     def _apply_toolbar_optics(self):
         if self.optics_engaged:
             return
-        self.optics_applied_settings = self._current_toolbar_optics()
+        self._commit_toolbar_optics()
         self._toolbar_status("Disengaged optics settings applied")
 
     def _set_automatic_light(self, automatic: bool):
@@ -1617,6 +1643,7 @@ class PumaMainWindow(QMainWindow):
 
     def _toggle_ruler(self):
         self.ruler_visible = self.ruler_button.isChecked()
+        self._sync_camera_optics()
         self._toolbar_status(f"Ruler {'ON' if self.ruler_visible else 'OFF'}")
 
     def _toggle_wafermap_image(self):
@@ -1723,26 +1750,16 @@ class PumaMainWindow(QMainWindow):
             self.toggle_wafermap_image_action.blockSignals(False)
 
     def _change_toolbar_magnification(self, direction: int):
-        choices = []
-        for index in range(self.pixel_size_combo.count()):
-            text = self.pixel_size_combo.itemText(index)
-            try:
-                magnification = float(text.split("(", 1)[1].split("X", 1)[0])
-            except (IndexError, ValueError):
-                magnification = float(index)
-            choices.append((magnification, index))
-        choices.sort()
-        current = self.pixel_size_combo.currentIndex()
-        position = next((i for i, (_value, index) in enumerate(choices) if index == current), 0)
-        position = max(0, min(len(choices) - 1, position + int(direction)))
-        self.pixel_size_combo.setCurrentIndex(choices[position][1])
+        if self.pixel_size_combo.isEnabled():
+            index = self.pixel_size_combo.currentIndex() + direction
+            self.pixel_size_combo.setCurrentIndex(max(0, min(self.pixel_size_combo.count() - 1, index)))
 
     def _install_global_optics_shortcuts(self):
         shortcuts = (
             ("F3", lambda: self._change_toolbar_magnification(1)),
             ("F4", lambda: self._change_toolbar_magnification(-1)),
-            ("F5", lambda: self.illumination_spin.stepUp()),
-            ("F6", lambda: self.illumination_spin.stepDown()),
+            ("F5", lambda: self.illumination_spin.isEnabled() and self.illumination_spin.stepUp()),
+            ("F6", lambda: self.illumination_spin.isEnabled() and self.illumination_spin.stepDown()),
             ("F7", lambda: self.focus_offset_spin.stepUp()),
             ("F8", lambda: self.focus_offset_spin.stepDown()),
         )
@@ -1846,6 +1863,8 @@ class PumaMainWindow(QMainWindow):
         }
 
     def _navigate_to(self, route_key: str, *, record: bool = True):
+        if route_key == "test_sample_plan":
+            return self.open_tests_setup(initial_module="sample_plan")
         if route_key == "select_inspection":
             return self.open_inspection_recipe()
         if route_key == "home" and self._active_route_key != "home":
@@ -1875,6 +1894,10 @@ class PumaMainWindow(QMainWindow):
         if route_key in {"home", "setup"}:
             routes[route_key][2]()
             return self.workspace_pages[route_key]
+        if (route_key == "tests" and "tests" in self.workspace_pages
+                and self._effective_wafer_map_state().get("die_corner_adjustment_required")
+                and WaferMapSetupDialog.ask_adjustment(self)):
+            return self._open_required_corner()
         if self._activate_workspace_page(route_key):
             return self.workspace_pages[route_key]
         result = routes[route_key][2]()
@@ -1937,7 +1960,7 @@ class PumaMainWindow(QMainWindow):
         completed = {"value": False}
 
         def finish_page(result):
-            if completed["value"]:
+            if completed["value"] or self.workspace_pages.get(route_key) is not dialog:
                 return
             completed["value"] = True
             accepted = result == QDialog.Accepted
@@ -1959,6 +1982,8 @@ class PumaMainWindow(QMainWindow):
         return dialog
 
     def _navigate_history(self, offset: int):
+        if offset < 0 and self._close_active_sample_plan():
+            return
         target = self._navigation_index + offset
         if target < 0 or target >= len(self._navigation_history):
             return
@@ -1974,9 +1999,11 @@ class PumaMainWindow(QMainWindow):
             return
         route_key = route_key or self._navigation_history[self._navigation_index]
         if hasattr(self, "copy_test_action"):
+            page = self.workspace_pages.get("tests") if hasattr(self, "workspace_pages") else None
+            if route_key == "tests" and getattr(page, "sample_plan_page", None) is not None:
+                route_key = "test_sample_plan"
             tests_active = route_key == "tests"
             self.copy_test_action.setEnabled(tests_active)
-            page = self.workspace_pages.get("tests") if hasattr(self, "workspace_pages") else None
             self.paste_test_action.setEnabled(
                 tests_active
                 and isinstance(page, TestsSetupDialog)
@@ -2087,9 +2114,18 @@ class PumaMainWindow(QMainWindow):
         if route_key:
             self._navigate_to(str(route_key))
 
+    def _close_active_sample_plan(self):
+        page = self.workspace_stack.currentWidget()
+        if isinstance(page, TestsSetupDialog) and page.sample_plan_page is not None:
+            page.sample_plan_page.reject()
+            return True
+        return False
+
     def _open_breadcrumb_target(self):
         button = self.sender()
         route_key = button.property("routeKey") if button is not None else None
+        if route_key == "tests" and self._close_active_sample_plan():
+            return
         if route_key:
             self._navigate_to(str(route_key))
 
@@ -2190,13 +2226,13 @@ class PumaMainWindow(QMainWindow):
         self.disengage_optics_button = self._add_tool_button(
             toolbar,
             "disengage_optics",
-            "Disengage Optics: toolbar changes apply immediately. Click to disengage optics.",
+            "Optics Engaged. Changes apply immediately. Click to disengage.",
             lambda: self._set_optics_engaged(False),
         )
         self.engage_optics_button = self._add_tool_button(
             toolbar,
             "engage_optics",
-            "Engage Optics: changes wait until Apply Optics Settings is pressed.",
+            "Optics Disengaged. Click Apply to commit changes or re-engage to discard them.",
             lambda: self._set_optics_engaged(True),
         )
         self.apply_optics_button = self._add_tool_button(
@@ -2209,7 +2245,7 @@ class PumaMainWindow(QMainWindow):
             toolbar, "pixel_size", "Pixel Size: select a pixel size for the inspection.", lambda: self.pixel_size_combo.setFocus()
         )
         self.pixel_size_combo = QComboBox()
-        self.pixel_size_combo.addItems(["2.000 (5X)", "1.000 (2.5X)", "4.000 (10X)"])
+        self.pixel_size_combo.addItems(PIXEL_SIZES)
         self.pixel_size_combo.setFixedWidth(104)
         self.pixel_size_combo.setToolTip("Pixel Size")
         self.pixel_size_combo_action = toolbar.addWidget(self.pixel_size_combo)
@@ -2280,7 +2316,7 @@ class PumaMainWindow(QMainWindow):
             toolbar, "advanced_optics", "Advanced Optics Settings: open the advanced optics dialog.", self.open_review_optics
         )
         self.ruler_button = self._add_tool_button(
-            toolbar, "ruler", "Ruler: turn the ruler on or off in the boundary box display.", self._toggle_ruler
+            toolbar, "ruler", "Sizing Ruler. Show a dimension box on the camera image.", self._toggle_ruler
         )
         self.ruler_button.setCheckable(True)
 
@@ -2372,9 +2408,18 @@ class PumaMainWindow(QMainWindow):
             self.rotate_wafer_button,
         ]
 
+        self.toolbar_optics = OpticsControls(
+            self.pixel_size_combo, self.imaging_mode_combo, self.aperture_spin,
+            self.illumination_spin, self.focus_offset_spin,
+        )
+        self.review_optics_files = OpticsFiles(self.recipe_store, "Review", default_review_optics_files())
+        self.inspection_optics_files = OpticsFiles(
+            self.recipe_store, "Inspection", default_inspection_optics_files(),
+        )
+        self.inspection_pixel_size = None
+        self.imaging_mode_combo.currentTextChanged.connect(self._change_imaging_mode)
         for control in (
             self.pixel_size_combo,
-            self.imaging_mode_combo,
             self.aperture_spin,
             self.illumination_spin,
             self.focus_offset_spin,
@@ -2385,7 +2430,8 @@ class PumaMainWindow(QMainWindow):
                 control.valueChanged.connect(self._optics_control_changed)
         self._set_automatic_light(True)
         self._set_optics_engaged(True)
-        self.optics_applied_settings = self._current_toolbar_optics()
+        self._apply_review_preset("DefaultReview")
+        self._default_toolbar_optics = self._current_toolbar_optics()
         self._install_global_optics_shortcuts()
 
     def _build_central(self):
@@ -3503,10 +3549,9 @@ class PumaMainWindow(QMainWindow):
         layout.setSpacing(2)
         title = self._overview_heading("Sample Plan")
         layout.addWidget(title)
-        preview = SamplePlanPreview(
-            zoom_callback=self.open_sample_plan_zoom
-        )
-        preview.setToolTip("Click the magnifier to view the enlarged Sample Plan wafermap")
+        preview = SamplePlanPreview(zoom_callback=title.callback)
+        context["sample_plan_preview"] = preview
+        preview.setToolTip("Click the magnifier to open Sample Plan in Tests")
         layout.addWidget(preview, alignment=Qt.AlignLeft | Qt.AlignTop)
         sample_label, dies_label = self._add_overview_metric_form(
             layout,
@@ -4076,29 +4121,86 @@ class PumaMainWindow(QMainWindow):
             recipe = prepare_loaded_recipe(dialog.selected_recipe)
             recipe["dirty"] = False
             self._recipe_loaded_from_library = True
-            active_orientation = recipe.get(
-                "active_setup_orientation",
-                self._orientation_degrees(
-                    (recipe.get("wafer_properties") or {}).get(
-                        "orientation", "Down (180 deg.)"
-                    )
-                ),
-            )
-            self.wafer_runtime_state["required_orientation"] = str(
-                self._orientation_degrees(active_orientation)
-            )
-            self.wafer_runtime_state["wafer_aligned"] = False
-            source_port = self.wafer_runtime_state.get("wafer_source_port")
-            source_slot = self.wafer_runtime_state.get("wafer_source_slot")
-            slot_states = self.wafer_runtime_state.get("slot_states") or {}
-            port_slots = slot_states.get(source_port)
-            if port_slots is None:
-                port_slots = slot_states.get(str(source_port), {})
-            if source_slot is not None and port_slots.get(source_slot) == "Aligned":
-                port_slots[source_slot] = "Loaded"
-            elif source_slot is not None and port_slots.get(str(source_slot)) == "Aligned":
-                port_slots[str(source_slot)] = "Loaded"
+            self._reset_wafer_alignment(recipe)
+            self._reset_toolbar_optics(recipe)
             self._set_current_recipe(recipe, message=f"Loaded recipe {recipe['inspection']}")
+
+    def _reset_wafer_alignment(self, recipe):
+        active_orientation = recipe.get(
+            "active_setup_orientation",
+            self._orientation_degrees(
+                (recipe.get("wafer_properties") or {}).get(
+                    "orientation", "Down (180 deg.)"
+                )
+            ),
+        )
+        self.wafer_runtime_state["required_orientation"] = str(
+            self._orientation_degrees(active_orientation)
+        )
+        self.wafer_runtime_state["wafer_aligned"] = False
+        source_port = self.wafer_runtime_state.get("wafer_source_port")
+        source_slot = self.wafer_runtime_state.get("wafer_source_slot")
+        slot_states = self.wafer_runtime_state.get("slot_states") or {}
+        port_slots = slot_states.get(source_port)
+        if port_slots is None:
+            port_slots = slot_states.get(str(source_port), {})
+        if source_slot is not None and port_slots.get(source_slot) == "Aligned":
+            port_slots[source_slot] = "Loaded"
+        elif source_slot is not None and port_slots.get(str(source_slot)) == "Aligned":
+            port_slots[str(source_slot)] = "Loaded"
+
+    def _reset_new_inspection(self, recipe):
+        from .modules import stage_link
+
+        # Discard cached editors before evaluating readiness for the new recipe.
+        handling = getattr(self, "_wafer_handling_dialog", None)
+        if handling is not None:
+            if not handling.close():
+                return False
+            self._sync_live_wafer_handling()
+            self._wafer_handling_dialog = None
+        self._recipe_loaded_from_library = False
+        self._reset_wafer_alignment(recipe)
+        self.selected_test_index = 0
+        self.alignment_context_active = False
+        self._single_run_summary = None
+        self._queue_run_summary = None
+        self._set_lot_summary_checked(False)
+        summary = getattr(self, "setup_run_lot_summary", None)
+        if summary is not None:
+            summary.hide()
+
+        # Alignment can open its own camera separate from the toolbar camera.
+        cameras = [view for view in self.findChildren(ImageDisplayWindow) if not view.embedded]
+        camera_geometry = None
+        for camera in cameras:
+            camera.stage_position_changed = None
+            camera.cycle_timer.stop()
+            if camera.isVisible():
+                camera_geometry = camera.geometry()
+            camera.hide()
+            camera.deleteLater()
+        self.image_display_window = None
+
+        for key, page in list(self.workspace_pages.items()):
+            if isinstance(page, QDialog):
+                self.workspace_pages.pop(key)
+                self.workspace_stack.removeWidget(page)
+                page.deleteLater()
+
+        self._reset_toolbar_optics(recipe)
+        self._apply_new_recipe_laser_default(recipe)
+        self._set_current_recipe(recipe, message="Inspection: New")
+        self._navigation_history = ["home", "setup"]
+        self._navigation_index = 1
+        self._navigate_to("setup", record=False)
+        self._refresh_wafer_status()
+        stage_link.set_wafer_diameter_um(self._wafer_diameter_mm() * 1000)
+        stage_link.publish(0.0, 0.0, force=True)
+        if camera_geometry is not None:
+            self.open_image_display()
+            self.image_display_window.setGeometry(camera_geometry)
+        return True
 
     def _has_loaded_recipe(self, recipe=None):
         recipe = recipe or self.current_recipe
@@ -4134,19 +4236,20 @@ class PumaMainWindow(QMainWindow):
         prompt_result = prompt.exec() if hasattr(prompt, "exec") else prompt.exec_()
         if prompt_result != QMessageBox.Ok:
             return False
-        self._recipe_loaded_from_library = False
-        recipe = self.recipe_store.new_recipe()
-        self._apply_new_recipe_laser_default(recipe)
-        self._set_current_recipe(recipe, message="Inspection: New")
-        if self._active_route_key != "setup":
-            self._navigate_to("setup")
-        self.inspection_status_label.setText(
-            f"Inspection: {self.current_recipe.get('inspection') or 'New'}"
-            f"    Device: {self.current_recipe.get('device') or '-'}"
-            f"    Step: {self.current_recipe.get('step') or '-'}"
-        )
+        if not self._reset_new_inspection(self.recipe_store.new_recipe()):
+            return False
         self.statusBar().showMessage("Inspection: New")
         return True
+
+    def _confirm_recipe_destination(self, target):
+        key = recipe_key(target)
+        existing = next((item for item in self.recipe_store.list_recipes() if recipe_key(item) == key), None)
+        folder = recipe_folder_for(target, self.recipe_store.recipes_root)
+        if existing is None and not folder.exists():
+            return True, None
+        overwrite = OverwriteConfirmationDialog(self)
+        result = overwrite.exec() if hasattr(overwrite, "exec") else overwrite.exec_()
+        return result == QDialog.Accepted, existing["id"] if existing else None
 
     def save_inspection(self, checked: bool = False, *, save_copy: bool = False):
         source = dict(self.current_recipe)
@@ -4159,24 +4262,11 @@ class PumaMainWindow(QMainWindow):
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted or not dialog.recipe_values:
             return False
-        target = dialog.recipe_values
-        existing = next(
-            (
-                recipe
-                for recipe in self.recipe_store.list_recipes()
-                if recipe.get("inspection") == target["inspection"]
-                and recipe.get("device") == target["device"]
-                and recipe.get("step") == target["step"]
-            ),
-            None,
-        )
-        overwrite_recipe_id = None
-        if existing is not None:
-            overwrite = OverwriteConfirmationDialog(self)
-            overwrite_result = overwrite.exec() if hasattr(overwrite, "exec") else overwrite.exec_()
-            if overwrite_result != QDialog.Accepted:
-                return False
-            overwrite_recipe_id = existing["id"]
+        confirmed, overwrite_recipe_id = self._confirm_recipe_destination(dialog.recipe_values)
+        if not confirmed:
+            return False
+        if isinstance(getattr(dialog, "context_save_source", None), dict):
+            source = dialog.context_save_source
         self._apply_save_inspection(
             dialog,
             source=source,
@@ -4195,24 +4285,21 @@ class PumaMainWindow(QMainWindow):
     ):
         if not dialog.recipe_values:
             return
-        if save_copy:
-            recipe = self.recipe_store.duplicate_recipe(
-                source,
-                dialog.recipe_values["inspection"],
-                derivative=False,
-            )
-        else:
-            recipe = source
+        # Saving to a different device, step or name must keep the original library entry.
+        stored = self.recipe_store.get_recipe(source.get("id"))
+        recipe = deepcopy(source)
+        new_destination = stored and recipe_key(stored) != recipe_key(dialog.recipe_values)
+        if save_copy or new_destination:
+            recipe.pop("id", None)
+            recipe.pop("date_created", None)
+            recipe["recent"] = True
         if overwrite_recipe_id is not None:
             recipe["id"] = overwrite_recipe_id
+            existing = self.recipe_store.get_recipe(overwrite_recipe_id)
+            if existing:
+                recipe["date_created"] = existing["date_created"]
         recipe.update(dialog.recipe_values)
-        recipe["path"] = str(
-            self.recipe_store.path.parent
-            / "Recipes"
-            / recipe["device"]
-            / recipe["step"]
-            / recipe["inspection"]
-        )
+        recipe["path"] = str(recipe_folder_for(recipe, self.recipe_store.recipes_root))
         if recipe.get("status") == "Incomplete" and recipe.get("inspection") != "New":
             recipe["state"] = recipe.get("state") or "Recipe setup is incomplete."
         saved = self.recipe_store.save_recipe(
@@ -4351,11 +4438,16 @@ class PumaMainWindow(QMainWindow):
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted or not dialog.recipe_values:
             return
+        confirmed, existing_id = self._confirm_recipe_destination(dialog.recipe_values)
+        if not confirmed:
+            return
         recipe = self.recipe_store.duplicate_recipe(
             source,
             dialog.recipe_values["inspection"],
             derivative=True,
         )
+        if existing_id:
+            recipe["id"] = existing_id
         recipe.update(dialog.recipe_values)
         recipe["path"] = str(
             self.recipe_store.path.parent
@@ -4442,10 +4534,13 @@ class PumaMainWindow(QMainWindow):
             recipe["state"] = (
                 "The recipe was created on another tool and has been translated to work on this machine."
             )
-        if "Registration" in selected:
+        if "Registration" in selected or "Alignment" in selected:
             recipe["alignment"] = {"sites_defined": True, "imported": True, "mode": "DF", "status": "Incomplete"}
-        if "Wafer layout" in selected:
+        if "Wafer layout" in selected or "Wafer Layout" in selected:
             recipe["wafer_map"] = {"die_pattern_defined": True, "imported": True, "status": "Incomplete"}
+        if {"Registration", "Wafer layout", "Wafer Layout", "Alignment"}.intersection(selected):
+            recipe.setdefault("wafer_map", {})["die_corner_adjustment_required"] = True
+            recipe["state"] += " Adjust Die Corner before running."
         if "Data Analysis" in selected:
             recipe["data_analysis"] = {"imported": True}
         if "Lot Plan" in selected:
@@ -4467,6 +4562,7 @@ class PumaMainWindow(QMainWindow):
             / recipe["inspection"]
         )
         saved = self.recipe_store.save_recipe(recipe, event="Import Recipe")
+        self._discard_geometry_pages(include_map=True)
         self._set_current_recipe(saved, message=f"Imported recipe {saved['inspection']}")
 
     def extract_components(self):
@@ -4501,12 +4597,42 @@ class PumaMainWindow(QMainWindow):
         dialog = InsertComponentDialog(self.recipe_store, self.current_recipe, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted and dialog.result_recipe:
+            if (dialog.result_recipe.get("wafer_map") or {}).get("die_corner_adjustment_required"):
+                self._discard_geometry_pages(include_map=True)
+                self._store_active_orientation_setup(dialog.result_recipe)
             self._set_current_recipe(dialog.result_recipe, message="Recipe components inserted; save required")
 
-    def show_recipe_history(self):
-        inspection = self.current_recipe.get("inspection", "")
-        dialog = RecipeHistoryDialog(self.recipe_store, inspection, self)
+    def _discard_geometry_pages(self, *, include_map=False):
+        # Old editors must not overwrite geometry after component replacement.
+        for key, page in list(self.workspace_pages.items()):
+            if isinstance(page, TestsSetupDialog) or (include_map and key in {"alignment", "wafer_map"}):
+                self.workspace_pages.pop(key)
+                self.workspace_stack.removeWidget(page)
+                page.deleteLater()
+                if self._active_route_key == key:
+                    self._navigate_to("setup")
+
+    def _open_required_corner(self):
+        page = self._navigate_to("wafer_map")
+        if isinstance(page, WaferMapSetupDialog):
+            if page.corner_page is None:
+                page._begin_corner_adjustment()
+        return page
+
+    def show_recipe_history(self, checked=False, *, recipe=None):
+        target = self.current_recipe if recipe is None else recipe
+        dialog = RecipeHistoryDialog(self.recipe_store, parent=self, recipe=target)
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        return dialog
+
+    def _select_recipe_history(self):
+        picker = OpenInspectionRecipeDialog(
+            self, recipe_store=self.recipe_store, show_wafer=False, selection_only=True,
+        )
+        result = picker.exec() if hasattr(picker, "exec") else picker.exec_()
+        if result != QDialog.Accepted or not picker.selected_recipe:
+            return None
+        return self.show_recipe_history(recipe=picker.selected_recipe)
 
     def open_inspection_properties(self):
         dialog = InspectionPropertiesDialog(
@@ -4592,7 +4718,7 @@ class PumaMainWindow(QMainWindow):
                 and wafer_setup_ready
             )
         )
-        self._run_setup_ready = run_ready
+        self._run_setup_ready = run_ready and die_corner_ready
         self.setup_run_button.setEnabled(True)
         self.run_wafer_button.setEnabled(True)
         self.review_wafer_button.setEnabled(True)
@@ -4609,8 +4735,6 @@ class PumaMainWindow(QMainWindow):
         if wafer.get("type", "Patterned") == "Blank":
             return True
         wafer_map = self._effective_wafer_map_state(recipe)
-        if wafer_map.get("die_corner_adjustment_required"):
-            return False
         alignment = self._effective_alignment_state(recipe)
         derivative_reference_ready = (
             not alignment.get("derivative_origin_reselection_required")
@@ -4685,6 +4809,7 @@ class PumaMainWindow(QMainWindow):
             "wafer_loaded": ready,
             "wafer_aligned": ready,
             "wafer_geometry_defined": geometry_ready,
+            "wafer_map": inspection_layout({**recipe, "wafer_map": wafer_map}),
             "die_size_um": (
                 float(wafer_map.get("die_pitch_width") or 5100.0),
                 float(wafer_map.get("die_pitch_height") or 16600.0),
@@ -4715,6 +4840,9 @@ class PumaMainWindow(QMainWindow):
             self.home_status_labels[key].setText(str(value))
 
     def open_wafer_menu(self):
+        if (self._wafer_drawer_open and self._effective_wafer_map_state().get("die_corner_adjustment_required")
+                and WaferMapSetupDialog.ask_adjustment(self)):
+            return self._open_required_corner()
         self._set_wafer_drawer_expanded(not self._wafer_drawer_open)
         self.statusBar().showMessage(
             "Wafer setup drawer expanded"
@@ -4754,16 +4882,21 @@ class PumaMainWindow(QMainWindow):
         initial_module: str | None = None,
         initial_test_index: int | None = None,
     ):
+        if initial_module == "sample_plan":
+            # The overview and the Tests menu share one set of pending test edits.
+            page = self._navigate_to("tests")
+            if isinstance(page, TestsSetupDialog):
+                if page.sample_plan_page is None and initial_test_index is not None:
+                    page.current_test = min(max(initial_test_index, 0), len(page.tests) - 1)
+                    page._refresh_current_test()
+                page._sample_plan()
+            return page
         wafer_map = self._effective_wafer_map_state(self.current_recipe)
-        if wafer_map.get("die_corner_adjustment_required"):
-            QMessageBox.warning(
-                self,
-                "Adjust Die Corner Required",
-                "Adjust the die corner before opening the Test summary grid.",
-            )
-            return False
+        pending_corner = wafer_map.get("die_corner_adjustment_required")
+        if pending_corner and WaferMapSetupDialog.ask_adjustment(self):
+            return self._open_required_corner()
         self._tests_setup_ready = self._tests_setup_access_ready(self.current_recipe)
-        if not self._tests_setup_ready:
+        if not self._tests_setup_ready and not pending_corner:
             QMessageBox.warning(
                 self,
                 "Tests",
@@ -4794,13 +4927,17 @@ class PumaMainWindow(QMainWindow):
             ),
             parent=self,
         )
+        if initial_module is None:
+            dialog.pages.currentChanged.connect(
+                lambda _index: self._update_navigation_strip("tests")
+                if self._active_route_key == "tests" else None
+            )
         route_key = {
             "fourier_filter": "test_fourier_filter",
             "light_level": "test_light_level",
             "sensitivity": "test_sensitivity",
             "defect_filters": "test_defect_filters",
             "care_areas": "test_care_areas",
-            "sample_plan": "test_sample_plan",
         }.get(initial_module, "tests")
         return self._show_workspace_dialog(
             route_key,
@@ -4847,7 +4984,8 @@ class PumaMainWindow(QMainWindow):
                 invalid = [test for test in defined if test.get("status") != "Valid"]
                 tests_valid = bool(defined) and not invalid
                 alignment_ready = bool(self.current_recipe.get("alignment", {}).get("sites_defined"))
-                map_ready = bool(self.current_recipe.get("wafer_map", {}).get("die_pattern_defined"))
+                layout = self.current_recipe.get("wafer_map") or {}
+                map_ready = bool(layout.get("die_pattern_defined")) and not layout.get("die_corner_adjustment_required")
                 wafer_type = self.current_recipe.get("wafer_properties", {}).get(
                     "type", "Patterned"
                 )
@@ -4974,6 +5112,8 @@ class PumaMainWindow(QMainWindow):
         )
 
     def _setup_run_blocked_reason(self):
+        if self._effective_wafer_map_state().get("die_corner_adjustment_required"):
+            return "Adjust Die Corner in Wafer Map before running this inspection."
         communication = normalized_communication_status(
             self.recipe_store.get_preferences().get("communication")
         )
@@ -5463,6 +5603,8 @@ class PumaMainWindow(QMainWindow):
             tests[0] if tests else None,
         )
         plan = (selected or {}).get("sample_plan")
+        if isinstance(plan, dict) and plan.get("inspection_type") in ("Partial Die", "Inner Die"):
+            return {**plan, "_wafer_map": inspection_layout(recipe)}
         return plan if isinstance(plan, dict) else None
 
     def open_current_run_log(self):
@@ -5532,6 +5674,9 @@ class PumaMainWindow(QMainWindow):
 
     def _apply_run_setup(self, dialog):
         if dialog.result_setup is None:
+            return
+        if self._effective_wafer_map_state().get("die_corner_adjustment_required"):
+            QMessageBox.warning(self, "Run One Wafer", self._setup_run_blocked_reason())
             return
         self.current_recipe["run_setup"] = dialog.result_setup
         self.current_recipe["dirty"] = True
@@ -6038,6 +6183,14 @@ class PumaMainWindow(QMainWindow):
         plan = job_execution_plan(job, recipes)
         if job.get("chuck_wafer_only"):
             plan = plan[:1]
+        for item in plan:
+            source = by_id[item["recipe_id"]]
+            pending = (source.get("wafer_map") or {}).get("die_corner_adjustment_required")
+            if source.get("id") == self.current_recipe.get("id"):
+                pending = pending or self._effective_wafer_map_state().get("die_corner_adjustment_required")
+            if pending:
+                QMessageBox.warning(self, "Run", "Adjust Die Corner and save the recipe before running this inspection.")
+                return []
         self._run_surface = "run_commands"
         self._ensure_run_command_page()
         self._activate_workspace_page("run_commands")
@@ -6387,7 +6540,6 @@ class PumaMainWindow(QMainWindow):
         titles = {
             "run": "Run Log",
             "daily": "Daily Logs",
-            "recipe": "Recipe History Log",
             "flight": "Flight Recorder Logs",
         }
         if kind == "run":
@@ -6420,18 +6572,17 @@ class PumaMainWindow(QMainWindow):
         if kind == "daily":
             return self._present_current_log("Daily Log", self._daily_log_entries())
         if kind == "recipe":
-            entries = self.recipe_store.history()
-        else:
-            entries = self.recipe_store.utility_events()
-            entries.extend(
-                {
-                    "timestamp": job.get("created", ""),
-                    "category": "Inspection Job",
-                    "severity": job.get("status", "Queued"),
-                    "message": job.get("name", job.get("lot_id", "")),
-                }
-                for job in self.recipe_store.list_jobs()
-            )
+            return self._select_recipe_history()
+        entries = self.recipe_store.utility_events()
+        entries.extend(
+            {
+                "timestamp": job.get("created", ""),
+                "category": "Inspection Job",
+                "severity": job.get("status", "Queued"),
+                "message": job.get("name", job.get("lot_id", "")),
+            }
+            for job in self.recipe_store.list_jobs()
+        )
         dialog = SystemLogDialog(titles.get(kind, "System Logs"), entries, self)
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
@@ -6784,6 +6935,8 @@ class PumaMainWindow(QMainWindow):
             action.setChecked(True)
         for widget in getattr(self, "optics_toolbar_widgets", []):
             widget.setEnabled(True)
+        self._load_toolbar_optics(self._current_toolbar_optics())
+        self.apply_optics_button.setEnabled(not self.optics_engaged)
 
     def set_secs_control_mode(self, mode):
         requested_mode = {"Remote": "Remote", "Offline": "Offline"}.get(mode, "Local")
@@ -7119,6 +7272,13 @@ class PumaMainWindow(QMainWindow):
         )
         alignment_state["_orientation"] = self._active_orientation_key(self.current_recipe)
         alignment = AlignmentMenuDialog(alignment_state=alignment_state)
+        preset = self.inspection_optics_files.get("DefaultAlignmentLowMag")
+        if preset:
+            self.inspection_pixel_size = None
+            alignment.image_display.apply_inspection_profile("DefaultAlignmentLowMag", preset)
+            camera = self._live_image_display()
+            if camera is not None:
+                camera.apply_inspection_profile("DefaultAlignmentLowMag", preset)
 
         def apply_alignment(page):
             if page.alignment_result:
@@ -7181,9 +7341,15 @@ class PumaMainWindow(QMainWindow):
                 if save_result != QDialog.Accepted or not save_dialog.recipe_values:
                     self.statusBar().showMessage("Wafer orientation change cancelled; original recipe retained")
                     return False
+                confirmed, existing_id = self._confirm_recipe_destination(save_dialog.recipe_values)
+                if not confirmed:
+                    self.statusBar().showMessage("Wafer orientation change cancelled; original recipe retained")
+                    return False
                 saved = self.recipe_store.duplicate_recipe(
                     updated, save_dialog.recipe_values["inspection"], derivative=False,
                 )
+                if existing_id:
+                    saved["id"] = existing_id
                 saved.update(save_dialog.recipe_values)
                 saved["path"] = str(
                     self.recipe_store.path.parent / "Recipes" / saved["device"]
@@ -7210,6 +7376,22 @@ class PumaMainWindow(QMainWindow):
             return False
         previous_map = deepcopy(self.current_recipe.get("wafer_map") or {})
         dialog = WaferMapSetupDialog(self, state=previous_map)
+        recipe_id = self.current_recipe.get("id")
+
+        def commit_corner(tests):
+            if self.workspace_pages.get("wafer_map") is not dialog or self.current_recipe.get("id") != recipe_id:
+                return
+            self._discard_geometry_pages()
+            self.current_recipe["tests"] = tests
+            self.current_recipe["test_setup_valid"] = False
+            self.current_recipe["status"] = "Incomplete"
+            self.current_recipe["state"] = "Die corner adjusted. Verify test geometry and sample plan."
+            self._apply_wafer_map(dialog, previous_map)
+            previous_map.clear()
+            previous_map.update(dialog.result_state())
+            dialog.changed = False
+
+        dialog.on_corner_committed = commit_corner
         orientation, mark = self._wafer_map_fiducial()
         dialog.set_wafer_context(orientation, mark, self._wafer_diameter_mm())
         from puma_ui.modules.stage_link import current_stage
@@ -7228,6 +7410,15 @@ class PumaMainWindow(QMainWindow):
     def _apply_wafer_map(self, dialog, previous_map):
         if dialog.changed:
             updated_map = dialog.result_state()
+            if dialog.die_values_redefined:
+                self._discard_geometry_pages()
+                for test in self.current_recipe.get("tests", []):
+                    if test.get("mode") != "No Test":
+                        test["status"] = "Incomplete"
+                self.current_recipe["test_setup_valid"] = False
+                self.current_recipe["status"] = "Incomplete"
+                self.current_recipe["state"] = "Die pattern redefined. Validate inspection tests."
+                dialog.die_values_redefined = False
             self.current_recipe["wafer_map"] = updated_map
             self._store_active_orientation_setup(self.current_recipe)
             if previous_map != updated_map and self.current_recipe.get("dbb", {}).get("registered"):
@@ -7328,15 +7519,6 @@ class PumaMainWindow(QMainWindow):
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self.statusBar().showMessage("Care Area image closed")
 
-    def open_sample_plan_zoom(self):
-        dialog = OverviewPreviewDialog(
-            "Sample Plan Wafermap",
-            SamplePlanPreview(430, show_magnifier=False),
-            self,
-        )
-        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        self.statusBar().showMessage("Sample Plan wafermap closed")
-
     def _config_laser_power_sensitive(self) -> bool:
         preferences = self.recipe_store.get_preferences()
         config_path = self.recipe_store.path.with_name("config.xml")
@@ -7380,8 +7562,9 @@ class PumaMainWindow(QMainWindow):
         )
         self._wafer_handling_dialog = dialog
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if getattr(self, "_wafer_handling_dialog", None) is dialog:
-            self._wafer_handling_dialog = None
+        if getattr(self, "_wafer_handling_dialog", None) is not dialog:
+            return
+        self._wafer_handling_dialog = None
         result_state = dialog.result_state()
         if result_state is not None:
             self.wafer_runtime_state = result_state
@@ -7423,6 +7606,8 @@ class PumaMainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self.image_display_window = window
+        if self.inspection_pixel_size:
+            window.set_inspection_pixel(self.inspection_pixel_size)
         window.show()
         window.raise_()
         window.activateWindow()
@@ -7471,16 +7656,19 @@ class PumaMainWindow(QMainWindow):
         return window
 
     def open_review_optics(self):
-        dialog = AdvancedOpticsDialog(
-            self,
-            state=self.current_recipe.get("review_optics"),
+        def install(values):
+            self._load_toolbar_optics(values)
+            self._commit_toolbar_optics()
+            if self.current_recipe.get("review_optics") != values:
+                self.current_recipe["review_optics"] = dict(values)
+                self.current_recipe["dirty"] = True
+                self._set_current_recipe(self.current_recipe, message="Review optics updated; save required")
+
+        dialog = AdvancedReviewOpticsSettingsDialog(
+            self.toolbar_optics.values(self.automatic_light), self.review_optics_files,
+            self, on_apply=install,
         )
-        dialog.setWindowTitle("Advanced Review Optics Settings")
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted and dialog.result_settings:
-            self.current_recipe["review_optics"] = deepcopy(dialog.result_settings)
-            self.current_recipe["dirty"] = True
-            self._set_current_recipe(self.current_recipe, message="Review optics updated; save required")
+        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
     def configure_recipe_overview(self):
         test_count = max(1, len(self.current_recipe.get("tests") or []))
@@ -7969,8 +8157,11 @@ class PumaMainWindow(QMainWindow):
         context["sample_plan_label"].setText(
             str(sample_plan.get("inspection_type", "-") if present else "-")
         )
+        preview = context["sample_plan_preview"]
+        preview.grid = InspectionGrid(sample_plan, inspection_layout(self.current_recipe or {})) if present else None
+        preview.update()
         context["sample_plan_dies"].setText(
-            str(inspectable_die_count(sample_plan)) if present else "-"
+            str(inspectable_die_count(sample_plan, grid=preview.grid)) if present else "-"
         )
 
     def _apply_wafer_post_processing_to_overview(self, recipe):
@@ -8119,7 +8310,7 @@ class PumaMainWindow(QMainWindow):
             return False
         if previous_map is not None and updated_map is not None:
             geometry_keys = {
-                "die_value_mode", "die_pitch_width", "die_pitch_height", "origin_die",
+                "die_value_mode", "die_pitch_width", "die_pitch_height", "origin_die", "die_corner_stage",
                 "adjust_die_corner_mode", "adjusted_die_corner", "inner_die_rows",
                 "inner_die_columns",
             }

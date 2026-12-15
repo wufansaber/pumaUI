@@ -45,7 +45,7 @@ def unsubscribe(callback) -> None:
         pass
 
 
-def publish(x_value, y_value, origin=None) -> None:
+def publish(x_value, y_value, origin=None, *, force=False) -> None:
     """Tell every other wafer and the camera about a new stage position."""
     global _position, _busy
     try:
@@ -56,7 +56,7 @@ def publish(x_value, y_value, origin=None) -> None:
     if _busy:
         _position = (x_number, y_number)
         return
-    if abs(x_number - _position[0]) <= 0.0001 and abs(y_number - _position[1]) <= 0.0001:
+    if not force and abs(x_number - _position[0]) <= 0.0001 and abs(y_number - _position[1]) <= 0.0001:
         return
     _position = (x_number, y_number)
     _busy = True

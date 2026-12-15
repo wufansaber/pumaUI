@@ -587,58 +587,59 @@ class Walkthrough:
         self.check("Scribe line state is stored", page.scribe_lines_defined and page.scribe_x > 0 and page.scribe_y > 0, f"{page.scribe_x:.3f} x {page.scribe_y:.3f} um")
 
     def edit_map(self, page: WaferMapSetupDialog) -> None:
-        before = page.die_count
-
-        def handle_edit(dialog: EditMapDialog) -> None:
-            self.capture(dialog, "10-edit-map-start.png")
-            self.click(dialog.canvas)
-            self.check("Clicking a die changes the valid count", dialog.valid_die_count == before - 1, f"{before} -> {dialog.valid_die_count}")
-            self.check("Edit Map enables Undo", dialog.undo_button.isEnabled(), "undo enabled")
-            self.click(dialog.undo_button)
-            self.check("Undo restores the valid count", dialog.valid_die_count == before, str(dialog.valid_die_count))
-            self.click(dialog.redo_button)
-            self.check("Redo reapplies the edit", dialog.valid_die_count == before - 1, str(dialog.valid_die_count))
-            self.click(dialog.allow_partial)
-            full_die_count = dialog.valid_die_count
-            self.check(
-                "Disabling partial die removes edge intersections",
-                full_die_count < before - 1,
-                f"full={full_die_count}, partial={before - 1}",
-            )
-            self.click(dialog.allow_partial)
-            self.check(
-                "Enabling partial die restores intersecting edge die",
-                dialog.valid_die_count == before - 1,
-                f"restored={dialog.valid_die_count}",
-            )
-            dialog.edge_enabled.setFocus()
-            QTest.keyClick(dialog.edge_enabled, Qt.Key_Space)
-            self.wait()
-            self.check("Edge exclusion controls enable", dialog.edge_enabled.isChecked() and dialog.apply_edge.isEnabled(), "Apply enabled")
-            self.click(dialog.apply_edge)
-            self.check("Edge exclusion boundary applies", dialog.canvas.show_edge_boundary, "boundary visible")
-            self.capture(dialog, "11-edit-map-complete.png")
-            self.click(self.button(dialog, "Finish"))
-
-        self.schedule_modal(EditMapDialog, handle_edit)
         self.click(page.menu_buttons["Edit Map"])
+        dialog = page.edit_map_page
+        self.check("Edit Map stays in Wafer Map", isinstance(dialog, EditMapDialog)
+                   and dialog.window() is page.window(), "embedded editor")
+        before = dialog.valid_die_count
+        self.capture(dialog, "10-edit-map-start.png")
+        self.click(dialog.canvas)
+        self.check("Clicking a die changes the valid count", dialog.valid_die_count == before - 1, f"{before} -> {dialog.valid_die_count}")
+        self.check("Edit Map enables Undo", dialog.undo_button.isEnabled(), "undo enabled")
+        self.click(dialog.undo_button)
+        self.check("Undo restores the valid count", dialog.valid_die_count == before, str(dialog.valid_die_count))
+        self.click(dialog.redo_button)
+        self.check("Redo reapplies the edit", dialog.valid_die_count == before - 1, str(dialog.valid_die_count))
+        self.click(dialog.allow_partial)
+        full_die_count = dialog.valid_die_count
+        self.check(
+            "Disabling partial die removes edge intersections",
+            full_die_count < before - 1,
+            f"full={full_die_count}, partial={before - 1}",
+        )
+        self.click(dialog.allow_partial)
+        self.check(
+            "Enabling partial die restores intersecting edge die",
+            dialog.valid_die_count == before - 1,
+            f"restored={dialog.valid_die_count}",
+        )
+        dialog.edge_enabled.setFocus()
+        QTest.keyClick(dialog.edge_enabled, Qt.Key_Space)
+        self.wait()
+        self.check("Edge exclusion controls enable", dialog.edge_enabled.isChecked() and dialog.apply_edge.isEnabled(), "Apply enabled")
+        self.click(dialog.apply_edge)
+        self.check("Edge exclusion boundary applies", dialog.canvas.show_edge_boundary, "boundary visible")
+        self.capture(dialog, "11-edit-map-complete.png")
+        self.click(self.button(dialog, "Finish"))
+
         self.check("Edited die count returns to Wafer Map", page.die_count == before - 1, f"{before} -> {page.die_count}")
         self.check("Invalid die set is persisted", bool(page.invalid_die), f"invalid={len(page.invalid_die)}")
 
     def define_reticle(self, page: WaferMapSetupDialog) -> None:
-        def handle_reticle(dialog: ReticleSizeDialog) -> None:
-            self.capture(dialog, "12-reticle-start.png")
-            if not dialog.reticle_qualification.isChecked():
-                self.click(dialog.reticle_qualification)
-            self.replace_text(dialog.reticle_width, "3")
-            self.replace_text(dialog.reticle_height, "1")
-            self.click(dialog.canvas)
-            self.check("Reference die is selected from the map", dialog.reference_selected, dialog.reference_die_label.text())
-            self.capture(dialog, "13-reticle-complete.png")
-            self.click(self.button(dialog, "Finish"))
-
-        self.schedule_modal(ReticleSizeDialog, handle_reticle)
         self.click(page.menu_buttons["Reticle Size"])
+        dialog = page.reticle_page
+        self.check("Reticle Size stays in Wafer Map", isinstance(dialog, ReticleSizeDialog)
+                   and dialog.window() is page.window(), "embedded editor")
+        self.capture(dialog, "12-reticle-start.png")
+        if not dialog.reticle_qualification.isChecked():
+            self.click(dialog.reticle_qualification)
+        self.replace_text(dialog.reticle_width, "3")
+        self.replace_text(dialog.reticle_height, "1")
+        self.click(dialog.canvas)
+        self.check("Reference die is selected from the map", dialog.reference_selected, dialog.reference_die_label.text())
+        self.capture(dialog, "13-reticle-complete.png")
+        self.click(self.button(dialog, "Finish"))
+
         self.check("Reticle qualification is stored", page.reticle_qualification and page.reticle_width == 3 and page.reticle_height == 1, f"{page.reticle_width} x {page.reticle_height}")
         self.capture(self.window, "14-wafer-map-complete.png")
 

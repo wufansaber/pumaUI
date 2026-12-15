@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from html import escape
 from pathlib import Path
 import re
 import tempfile
@@ -30,6 +31,7 @@ from ...qt_compat import (
     QRadioButton,
     QSize,
     QStyle,
+    QTextDocument,
     QTextEdit,
     QUrl,
     QPrinter,
@@ -43,7 +45,7 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...recipe_store import RecipeStore
+from ...recipe_store import HISTORY_COLUMNS, HISTORY_NOTICE, RecipeStore, history_rows
 from ...widgets import ClassicButton
 from ..wafer_post_processing import validate_wpp
 from .save_inspection_dialog import SaveInspectionDialog
@@ -1205,7 +1207,12 @@ class InsertComponentDialog(QDialog):
                 "Lot Plan": "lot_plan",
             }
             if component_name in direct_keys:
-                updated[direct_keys[component_name]] = value
+                key = direct_keys[component_name]
+                if component_name in {"Wafer Layout", "Alignment"} and updated.get(key) != value:
+                    geometry_changed = True
+                if key == "wafer_map" and (updated.get(key) or {}).get("die_corner_adjustment_required"):
+                    geometry_changed = True
+                updated[key] = value
             else:
                 parts = _test_component_parts(component_name)
                 if parts is None:
@@ -1222,7 +1229,6 @@ class InsertComponentDialog(QDialog):
             status_item.setText("Insertion succeeded")
             status_item.setBackground(QColor("#d0d0d0"))
             selected_count += 1
-            geometry_changed = geometry_changed or component_name in {"Wafer Layout", "Alignment"}
         if selected_count == 0:
             if any(combo.currentData() for combo in self.component_combos):
                 self.status.setText("The selected components are not valid for insertion.")
@@ -1248,54 +1254,114 @@ class InsertComponentDialog(QDialog):
 
 
 class RecipeHistoryDialog(QDialog):
-    def __init__(self, store: RecipeStore, inspection: str = "", parent=None):
+    """Display and print the same chronological snapshot, even after another save."""
+
+    def __init__(self, store: RecipeStore, inspection: str = "", parent=None, *, recipe=None):
         super().__init__(parent)
-        self.setWindowTitle("Recipe History Log")
-        self.resize(760, 460)
-        self.setStyleSheet(_dialog_style().replace("#d8ead4", "#efede2"))
+        entries = store.recipe_history(recipe) if recipe is not None else store.history(inspection)
+        self.rows = list(history_rows(entries))
+        self.inspection = (recipe or {}).get("inspection") or inspection or "All Inspections"
+        self.setWindowTitle(f"Recipe History for {self.inspection}")
+        self.resize(1140, 570)
+        self.setMinimumSize(680, 340)
+        self.setStyleSheet(
+            "QDialog { background: #ece9d8; }"
+            "QFrame#historyPaper { background: white; border: 1px solid #96958a; }"
+            "QLabel, QTableWidget, QHeaderView::section { background: white; color: #181818; }"
+            "QTableWidget { border: none; selection-background-color: #dce9f7; selection-color: black; }"
+            "QHeaderView::section { border: none; border-bottom: 1px solid #333; padding: 6px; }"
+            "QTableWidget::item { padding: 6px; }"
+        )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Date / Time", "Event", "Inspection", "Device", "Layer", "Detail"])
-        self.table.verticalHeader().setVisible(False)
+        layout.setContentsMargins(10, 10, 10, 10)
+        paper = QFrame()
+        paper.setObjectName("historyPaper")
+        body = QVBoxLayout(paper)
+        body.setContentsMargins(12, 12, 12, 10)
+        notice = QLabel(HISTORY_NOTICE)
+        notice.setStyleSheet("font-weight: bold;")
+        body.addWidget(notice)
+        self.context = self.inspection
+        if recipe is not None:
+            self.context += f"    Device: {recipe.get('device', '')}    Step: {recipe.get('step', '')}"
+        caption = QLabel(f"{self.context}    Records: {len(self.rows)}")
+        caption.setTextFormat(Qt.PlainText)
+        caption.setWordWrap(True)
+        caption.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        body.addWidget(caption)
+
+        self.table = QTableWidget(len(self.rows), len(HISTORY_COLUMNS))
+        self.table.setHorizontalHeaderLabels(HISTORY_COLUMNS)
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
-        for entry in reversed(store.history(inspection)):
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            values = [
-                entry.get("timestamp", ""),
-                entry.get("event", ""),
-                entry.get("inspection", ""),
-                entry.get("device", ""),
-                entry.get("step", ""),
-                entry.get("detail", ""),
-            ]
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setWordWrap(True)
+        header = self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        for row, values in enumerate(self.rows):
             for column, value in enumerate(values):
-                self.table.setItem(row, column, QTableWidgetItem(value))
-        layout.addWidget(self.table, 1)
+                self.table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.table.ensurePolished()
+        self.table.resizeColumnsToContents()
+        comment = len(HISTORY_COLUMNS) - 1
+        for column in range(comment):
+            self.table.setColumnWidth(column, self.table.columnWidth(column) + 20)
+        self.table.setColumnWidth(comment, 270)
+        header.setStretchLastSection(True)
+        header.sectionResized.connect(self._resize_comments)
+        self.table.resizeRowsToContents()
+        body.addWidget(self.table, 1)
+        if not self.rows:
+            body.addWidget(QLabel("No recorded history for this inspection."))
+        layout.addWidget(paper, 1)
         buttons = QHBoxLayout()
-        print_button = QPushButton("Print")
-        print_button.setFixedWidth(96)
-        print_button.clicked.connect(self._print_history)
-        buttons.addWidget(print_button)
         buttons.addStretch(1)
-        close = QPushButton("Close")
-        close.setFixedWidth(96)
-        close.clicked.connect(self.accept)
-        buttons.addWidget(close)
+        self.print_button = QPushButton("Print")
+        self.print_button.setFixedSize(100, 30)
+        self.print_button.clicked.connect(self._print_history)
+        buttons.addWidget(self.print_button)
+        buttons.addSpacing(12)
+        ok = QPushButton("OK")
+        ok.setFixedSize(100, 30)
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        buttons.addWidget(ok)
+        buttons.addStretch(1)
         layout.addLayout(buttons)
+
+    def _resize_comments(self, column, old_size, new_size):
+        if column == self.table.columnCount() - 1:
+            self.table.resizeRowsToContents()
+
+    def _history_document(self):
+        # Flow each entry onto as many pages as needed, including multiline comments.
+        document = QTextDocument()
+        document.setDefaultStyleSheet(
+            "body { font-family: Arial; font-size: 10pt; }"
+            "h2 { font-size: 14pt; } p { margin: 3pt 0; }"
+            ".comment { white-space: pre-wrap; margin: 0; }"
+        )
+        parts = [
+            f"<h2>{escape(self.windowTitle())}</h2>",
+            f"<p>{HISTORY_NOTICE}</p>",
+            f"<p>{escape(self.context)} &nbsp; Records: {len(self.rows)}</p>",
+        ]
+        for values in self.rows:
+            fields = [f"<b>{label}</b> {escape(str(value))}"
+                      for label, value in zip(HISTORY_COLUMNS, values)]
+            parts.append("<hr><p>" + " &nbsp; ".join(fields[:4]) + "</p>")
+            parts.append("<p>" + " &nbsp; ".join(fields[4:8]) + "</p>")
+            for line in fields[8].split("\n"):
+                parts.append(f"<p class='comment'>{line or '&nbsp;'}</p>")
+        document.setHtml("".join(parts))
+        return document
 
     def _print_history(self):
         printer = QPrinter(QPrinter.HighResolution)
+        printer.setDocName(self.windowTitle())
         dialog = QPrintDialog(printer, self)
-        if dialog.exec() != QDialog.Accepted:
-            return
-        snapshot = self.table.grab()
-        painter = QPainter(printer)
-        target = painter.viewport()
-        scaled = snapshot.scaled(target.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        painter.drawPixmap(target.x(), target.y(), scaled)
-        painter.end()
+        if dialog.exec() == QDialog.Accepted:
+            self._history_document().print_(printer)

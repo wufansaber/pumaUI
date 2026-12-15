@@ -7,6 +7,10 @@ import json
 import math
 from pathlib import Path
 
+from ..die_grid import InspectionGrid, inspection_geometry, inspection_layout
+from ..reticle import reticle_indices
+from ..optics_files import OpticsFiles, validate_name
+from ..optics import OpticsControls, PIXEL_SIZES, draw_sizing_ruler, magnification, shade_preview
 from ...qt_compat import (
     QAbstractButton,
     QAbstractItemView,
@@ -36,6 +40,7 @@ from ...qt_compat import (
     QObject,
     QPainter,
     QPainterPath,
+    QRectF,
     QPen,
     QPixmap,
     QPrintDialog,
@@ -353,6 +358,7 @@ class WaferDefectMap(QWidget):
         self.show_legend = False
         self.show_care_areas = False
         self.show_partial_die = False
+        self.inspection_layers = {}
         self.show_selected_crosshair = True
         self.show_overview = False
         self.show_tooltips = False
@@ -467,6 +473,57 @@ class WaferDefectMap(QWidget):
         y0 = self.height() / 2 - side / 2 + center_y * side / 2
         return x0, y0, side
 
+    def set_inspection_geometry(self, geometry):
+        self.inspection_layers = {
+            name: (InspectionGrid(layer["plan"], geometry["layout"]), layer)
+            for name, layer in geometry.get("layers", {}).items()
+        }
+        self.update()
+
+    def _draw_inspection(self, painter, x0, y0, side):
+        cx, cy = x0 + side / 2, y0 + side / 2
+        visible = {d.get("test") for d in self.defects}
+        for name, (grid, layer) in self.inspection_layers.items():
+            if visible and name not in visible:
+                continue
+            scale = side / grid.diameter
+            r = grid.inspection_radius * scale
+            clip = QPainterPath()
+            clip.addEllipse(cx - r, cy - r, 2 * r, 2 * r)
+            painter.save()
+            painter.setClipPath(clip)
+            w, h = grid.width * scale, grid.height * scale
+            for col, row in grid.cells(inspected=True):
+                x, y = grid.corner(col, row)
+                left, top = cx + x * scale, cy + y * scale
+                cell = QRectF(left, top, w, h)
+                if not cell.intersects(QRectF(self.rect())):
+                    continue
+                if self.show_die:
+                    painter.setPen(QPen(QColor("#ffffff"), 1))
+                    painter.setBrush(QColor("#c0c0c0"))
+                    painter.drawRect(cell)
+                if self.show_die and grid.inner and min(w / grid.inner_columns, h / grid.inner_rows) >= 3:
+                    painter.setPen(QPen(QColor("#6277af"), 0))
+                    for i in range(1, grid.inner_columns):
+                        px = round(left + w * i / grid.inner_columns)
+                        painter.drawLine(px, round(top), px, round(top + h))
+                    for j in range(1, grid.inner_rows):
+                        py = round(top + h * j / grid.inner_rows)
+                        painter.drawLine(round(left), py, round(left + w), py)
+                if self.show_care_areas:
+                    for key, color in (("care", "#838200"), ("excluded", "#b6cede")):
+                        painter.setPen(QPen(QColor("#333333"), 1))
+                        painter.setBrush(QColor(color))
+                        for u, v, width, height in layer[key]:
+                            rect = QRectF(left + u*w, top + v*h, width*w, height*h)
+                            painter.drawRect(rect.intersected(cell))
+            painter.restore()
+            if self.show_partial_die:
+                painter.setPen(QPen(QColor("#2f9e4f"), 2, Qt.DotLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(clip)
+
     def set_display_rules(self, rules):
         self.display_rules = deepcopy(rules or [])
         self.update()
@@ -480,7 +537,11 @@ class WaferDefectMap(QWidget):
         painter.setPen(QPen(QColor("#202020"), 1))
         painter.setBrush(QColor("#f4f4f1"))
         painter.drawEllipse(int(x0), int(y0), int(side), int(side))
-        if self.show_die:
+        physical_map = self.inspection_layers and self.display_mode == "Wafer Map"
+        if physical_map:
+            self._draw_inspection(painter, x0, y0, side)
+            mark = min(mark, 4.0 if self.defect_resolution == "Small" else 7.0)
+        elif self.show_die:
             painter.setPen(QPen(QColor("#c9c9c5"), 1))
             step = max(4, int(side / 22))
             for offset in range(step, int(side), step):
@@ -528,7 +589,11 @@ class WaferDefectMap(QWidget):
                 QColor("#ffe13d") if selected else QColor("#15a85d") if marked else QColor("#4c7fd4") if secondary else QColor(color)
             )
             radius = mark * (1.7 if selected else 1.0)
-            if shape in ("Square", "Rectangle"):
+            if (physical_map and self.show_care_areas and not selected and not marked
+                    and defect.get("test") in self.inspection_layers and color == "#d62d2d"):
+                painter.setPen(QPen(QColor("#123da5"), 2))
+                painter.drawLine(int(px - radius), int(py), int(px + radius), int(py))
+            elif shape in ("Square", "Rectangle"):
                 painter.drawRect(int(px - radius), int(py - radius), int(radius * 2), int(radius * 2))
             elif shape == "Diamond":
                 painter.drawRect(int(px - radius), int(py - radius), int(radius * 2), int(radius * 2))
@@ -558,12 +623,12 @@ class WaferDefectMap(QWidget):
             painter.setBrush(Qt.NoBrush)
             painter.drawLine(int(stage_x - mark * 1.5), int(stage_y), int(stage_x + mark * 1.5), int(stage_y))
             painter.drawLine(int(stage_x), int(stage_y - mark * 1.5), int(stage_x), int(stage_y + mark * 1.5))
-        if self.show_partial_die:
+        if self.show_partial_die and not physical_map:
             painter.setPen(QPen(QColor("#2f9e4f"), 2))
             painter.setBrush(Qt.NoBrush)
             inset = side * 0.08
             painter.drawEllipse(int(x0 + inset), int(y0 + inset), int(side - inset * 2), int(side - inset * 2))
-        if self.show_care_areas:
+        if self.show_care_areas and not physical_map:
             painter.setPen(QPen(QColor("#c45a12"), 1))
             painter.setBrush(QColor(255, 196, 64, 70))
             for rect in self.care_rects:
@@ -872,6 +937,7 @@ class DefectImageWidget(QWidget):
         self.defect = None
         self.zoom = 1.0
         self.show_ruler = False
+        self.optics = {}
         self.setMinimumSize(150, 130)
 
     def set_defect(self, defect):
@@ -893,16 +959,24 @@ class DefectImageWidget(QWidget):
         palette = self.PALETTES[int(self.defect.get("image_kind", 0)) % len(self.PALETTES)]
         painter.fillRect(6, 23, self.width() - 12, self.height() - 29, QColor(palette[0]))
         painter.fillRect(self.width() // 2, 23, self.width() // 2 - 6, self.height() - 29, QColor(palette[1]))
-        painter.setPen(QPen(QColor(palette[2]), 2))
-        cx = self.width() // 2 + int(float(self.defect.get("x", 0.0)) * 25 * self.zoom)
-        cy = self.height() // 2 - int(float(self.defect.get("y", 0.0)) * 20 * self.zoom)
-        painter.drawLine(cx - 11, cy, cx + 11, cy)
-        painter.drawLine(cx, cy - 11, cx, cy + 11)
+        # The synthetic defect glyph is a locator, not a calibrated measurement.
+        scale = self.zoom * (magnification(self.optics) / 10 if self.optics else 1)
+        frame = self.rect().adjusted(6, 23, -6, -6)
+        radius = max(3, min(round(11 * scale), frame.width() // 5, frame.height() // 5))
+        cx = self.width() // 2 + round(float(self.defect.get("x", 0.0)) * 25)
+        cy = self.height() // 2 - round(float(self.defect.get("y", 0.0)) * 20)
+        margin = min(max(radius + 2, 28), frame.width() // 3, frame.height() // 3)
+        cx = max(frame.left() + margin, min(frame.right() - margin, cx))
+        cy = max(frame.top() + margin, min(frame.bottom() - margin, cy))
+        color = QColor(palette[2])
+        blur = min(12, abs(self.optics.get("focus_offset", 0)))
+        color.setAlpha(round(255 / (1 + blur)))
+        painter.setPen(QPen(color, 2 + blur))
+        painter.drawLine(cx - radius, cy, cx + radius, cy)
+        painter.drawLine(cx, cy - radius, cx, cy + radius)
+        shade_preview(painter, frame, self.optics)
         if self.show_ruler:
-            painter.setPen(QPen(QColor("#f2f2f2"), 1))
-            box = max(18, int(28 * self.zoom))
-            painter.drawRect(cx - box, cy - box // 2, box * 2, box)
-            painter.drawText(cx - box, cy + box // 2 + 14, f"{box * 2} px")
+            draw_sizing_ruler(painter, frame, cx, cy, self.defect, scale=max(1, radius / 11))
         painter.setPen(QColor("#ffffff"))
         display_title = {
             "Reference Image": "Reference",
@@ -4559,7 +4633,7 @@ class _LegendComboBox(QComboBox):
             Qt.AlignLeft | Qt.AlignVCenter,
             caption,
         )
-        underline = min(self.width() - 4, 4 + metrics.width(caption) + 13)
+        underline = min(self.width() - 4, 4 + metrics.horizontalAdvance(caption) + 13)
         painter.setPen(QPen(QColor("#6b6b6b"), 1))
         painter.drawLine(3, self.height() - 2, underline, self.height() - 2)
         painter.setPen(QPen(QColor("#2b2b2b"), 1))
@@ -10895,19 +10969,13 @@ class _ReviewStatusIcon(QWidget):
 
 
 _REVIEW_OPTICS_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_REVIEW_OPTICS_PIXEL_SIZES = (
-    "2.000 (5X)",
-    "1.000 (10X)",
-    "0.500 (20X)",
-    "0.250 (40X)",
-    "0.1000 (100X)",
-)
 _DEFAULT_REVIEW_OPTICS_ORDER = (
     "DefaultAttemptAlignmentHighMag",
     "DefaultAttemptAlignmentLowMag",
     "DefaultCameraRegistrationHighMag",
     "DefaultCameraRegistrationLowMag",
     "DefaultReview",
+    "DefaultScribeLinesDefinitionHighMag",
     "DefaultSetupHighMag",
     "DefaultSetupLowMag",
     "PumaDefaultReview",
@@ -10933,7 +11001,8 @@ def default_review_optics_files() -> dict:
         "DefaultAttemptAlignmentLowMag": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultCameraRegistrationHighMag": ("0.500 (20X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultCameraRegistrationLowMag": ("2.000 (5X)", "DarkField", 100, 100, True, 0.0, 1.0),
-        "DefaultReview": ("0.1000 (100X)", "BrightField", 5, 100, True, 0.0, 1.0),
+        "DefaultReview": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
+        "DefaultScribeLinesDefinitionHighMag": ("0.250 (40X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultSetupHighMag": ("0.250 (40X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultSetupLowMag": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "PumaDefaultReview": ("1.000 (10X)", "BrightField", 20, 100, True, 0.0, 1.0),
@@ -11039,15 +11108,15 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         self.files = files
         self.on_apply = on_apply
         self.applied_values = None
-        self._brightfield_aperture = int(values.get("aperture", 20))
         self.setWindowTitle("Advanced Review Optics Settings")
-        self.resize(640, 390)
+        self.resize(700, 318)
         self.setStyleSheet(
-            "QDialog { background: #d5d0c4; color: #111111; font-family: Arial; font-size: 11px; }"
-            "QGroupBox { border: 1px solid #8d897f; margin-top: 12px; background: #d5d0c4; }"
+            "QDialog { background: #ece9d8; color: #111111; font-family: Arial; font-size: 12px; }"
+            "QGroupBox { border: 1px solid #c7c5b7; margin-top: 12px; background: #ece9d8; }"
             "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #1d4f9c; }"
-            "QComboBox, QSpinBox, QDoubleSpinBox { background: #ffffff; border: 1px solid #7a756c; min-height: 22px; }"
-            "QPushButton { background: #ece8de; min-height: 26px; padding: 2px 12px;"
+            "QComboBox, QSpinBox, QDoubleSpinBox { background: #ffffff; min-height: 25px; }"
+            "QSpinBox:disabled, QDoubleSpinBox:disabled { background: #ece9d8; color: #888888; }"
+            "QPushButton { background: #f6f5ef; min-height: 26px; padding: 2px 12px;"
             " border-top: 1px solid #ffffff; border-left: 1px solid #ffffff;"
             " border-right: 1px solid #6e6b64; border-bottom: 1px solid #6e6b64; }"
         )
@@ -11055,8 +11124,15 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 12)
         root.setSpacing(12)
         root.addLayout(self._settings_form(values))
+        self.controls = OpticsControls(
+            self.pixel_size, self.imaging_mode, self.aperture, self.illumination, self.focus_offset,
+        )
+        root.addSpacing(8)
         root.addWidget(self._named_settings())
+        root.addSpacing(6)
         root.addLayout(self._footer())
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self._apply_values(values)
 
     def _icon_label(self, filename: str) -> QLabel:
@@ -11071,11 +11147,11 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         form = QGridLayout()
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(10)
-        form.setColumnMinimumWidth(0, 150)
+        form.setColumnMinimumWidth(0, 124)
         form.setColumnMinimumWidth(3, 168)
 
         self.pixel_size = QComboBox()
-        self.pixel_size.addItems(list(_REVIEW_OPTICS_PIXEL_SIZES))
+        self.pixel_size.addItems(PIXEL_SIZES)
         self.pixel_size.setFixedWidth(150)
         self.imaging_mode = QComboBox()
         self.imaging_mode.addItems(["BrightField", "DarkField"])
@@ -11087,14 +11163,15 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         self.aperture.setFixedWidth(110)
         self.illumination = QSpinBox()
         self.illumination.setRange(0, 255)
-        self.illumination.setFixedWidth(90)
+        self.illumination.setFixedWidth(110)
         self.light_automatic = True
         self.light_button = QPushButton()
-        self.light_button.setFixedSize(36, 26)
+        self.light_button.setFixedSize(32, 28)
+        self.light_button.setStyleSheet("padding: 0;")
         self.light_button.setToolTip("Illumination Level")
         self.light_button.clicked.connect(self._toggle_light)
         self.focus_offset = QDoubleSpinBox()
-        self.focus_offset.setRange(-50.0, 50.0)
+        self.focus_offset.setRange(-1000.0, 1000.0)
         self.focus_offset.setDecimals(3)
         self.focus_offset.setSuffix(" μm")
         self.focus_offset.setFixedWidth(110)
@@ -11108,6 +11185,8 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         self.focus_step.setToolTip("Focus Offset Step Size. Adjustable in increments of 0.001 μm.")
         self.focus_step.valueChanged.connect(self._step_changed)
 
+        for spin in (self.illumination, self.aperture, self.focus_offset, self.focus_step):
+            spin.setAlignment(Qt.AlignRight)
         form.addWidget(QLabel("Pixel Size:"), 0, 0, alignment=Qt.AlignRight)
         form.addWidget(self._icon_label("optics_pixel.png"), 0, 1)
         form.addWidget(self.pixel_size, 0, 2)
@@ -11125,7 +11204,8 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         form.addWidget(self.aperture, 2, 2)
         form.addWidget(QLabel("Focus Offset Step Size:"), 2, 3, alignment=Qt.AlignRight)
         form.addWidget(self.focus_step, 2, 5)
-        form.setColumnStretch(6, 1)
+        form.setColumnStretch(0, 1)
+        form.setColumnStretch(3, 1)
         return form
 
     def _named_settings(self) -> QGroupBox:
@@ -11135,7 +11215,9 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         row.setSpacing(8)
         self.named_settings = QComboBox()
         self.named_settings.setEditable(True)
-        self.named_settings.setFixedWidth(230)
+        self.named_settings.setInsertPolicy(QComboBox.NoInsert)
+        self.named_settings.setToolTip("Enter a name of up to 21 characters, or select a saved file.")
+        self.named_settings.setFixedWidth(266)
         self.named_settings.addItem("")
         for name in _DEFAULT_REVIEW_OPTICS_ORDER:
             if name in self.files:
@@ -11144,7 +11226,8 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
             if self.named_settings.findText(name) < 0:
                 self.named_settings.addItem(name)
         browse = QPushButton("...")
-        browse.setFixedSize(28, 26)
+        browse.setFixedSize(30, 28)
+        browse.setStyleSheet("padding: 0;")
         browse.setToolTip("Browse")
         browse.clicked.connect(self._browse)
         load = QPushButton("Load")
@@ -11155,6 +11238,7 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         delete.clicked.connect(self._delete_file)
         for button in (load, save, delete):
             button.setFixedWidth(72)
+        row.addStretch(1)
         row.addWidget(self.named_settings)
         row.addWidget(browse)
         row.addSpacing(8)
@@ -11176,48 +11260,21 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         apply_button.clicked.connect(self._apply)
         cancel.clicked.connect(self.reject)
         footer.addWidget(ok)
-        footer.addSpacing(28)
+        footer.addStretch(2)
         footer.addWidget(apply_button)
-        footer.addSpacing(28)
+        footer.addStretch(2)
         footer.addWidget(cancel)
         footer.addStretch(1)
         return footer
 
     def _current_values(self) -> dict:
-        return {
-            "pixel_size": self.pixel_size.currentText(),
-            "imaging_mode": self.imaging_mode.currentText(),
-            "aperture": self.aperture.value(),
-            "light_level": self.illumination.value(),
-            "light_automatic": self.light_automatic,
-            "focus_offset": self.focus_offset.value(),
-            "focus_step": self.focus_step.value(),
-        }
+        return self.controls.values(self.light_automatic)
 
     def _apply_values(self, values: dict):
-        pixel = str(values.get("pixel_size") or "1.000 (10X)")
-        if self.pixel_size.findText(pixel) < 0:
-            self.pixel_size.addItem(pixel)
-        self.pixel_size.setCurrentText(pixel)
+        self.controls.load(values)
         self.light_automatic = bool(values.get("light_automatic", True))
         self._refresh_light_button()
-        self.illumination.setValue(int(values.get("light_level", 100)))
-        step = float(values.get("focus_step", 1.0) or 1.0)
-        self.focus_step.blockSignals(True)
-        self.focus_step.setValue(step)
-        self.focus_step.blockSignals(False)
-        self.focus_offset.setSingleStep(max(0.001, step))
-        self.focus_offset.setValue(float(values.get("focus_offset", 0.0)))
-        mode = str(values.get("imaging_mode") or "BrightField")
-        aperture = int(values.get("aperture", 20))
-        if mode != "DarkField":
-            self._brightfield_aperture = aperture
-        self.imaging_mode.blockSignals(True)
-        self.imaging_mode.setCurrentText(mode if mode in ("BrightField", "DarkField") else "BrightField")
-        self.imaging_mode.blockSignals(False)
-        self._imaging_mode_changed(self.imaging_mode.currentText())
-        if self.imaging_mode.currentText() != "DarkField":
-            self.aperture.setValue(aperture)
+        self.focus_step.setValue(self.focus_offset.singleStep())
 
     def _refresh_light_button(self):
         pixmap = _review_optics_pixmap(
@@ -11236,15 +11293,7 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         self._refresh_light_button()
 
     def _imaging_mode_changed(self, mode: str):
-        if mode == "DarkField":
-            if self.aperture.isEnabled():
-                self._brightfield_aperture = self.aperture.value()
-            self.aperture.setEnabled(False)
-            self.aperture.setValue(100)
-        else:
-            self.aperture.setEnabled(True)
-            if self.aperture.value() == 100:
-                self.aperture.setValue(self._brightfield_aperture)
+        self.controls.change_mode(mode)
 
     def _step_changed(self, value: float):
         self.focus_offset.setSingleStep(max(0.001, float(value)))
@@ -11273,7 +11322,16 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         if not name:
             QMessageBox.warning(self, "Review Optics Named Settings", "Enter a name before saving.")
             return
-        self.files[name] = {**self._current_values(), "updated": _review_optics_timestamp()}
+        values = {**self._current_values(), "updated": _review_optics_timestamp()}
+        try:
+            if isinstance(self.files, OpticsFiles):
+                self.files.save(name, values)
+            else:
+                validate_name(name, _DEFAULT_REVIEW_OPTICS_ORDER)
+                self.files[name] = values
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Review Optics Named Settings", str(error))
+            return
         self._set_named_text(name)
 
     def _delete_file(self):
@@ -11290,7 +11348,14 @@ class AdvancedReviewOpticsSettingsDialog(QDialog):
         )
         if answer != QMessageBox.Yes:
             return
-        self.files.pop(name, None)
+        try:
+            if isinstance(self.files, OpticsFiles):
+                self.files.delete(name)
+            else:
+                self.files.pop(name)
+        except OSError as error:
+            QMessageBox.warning(self, "Review Optics Named Settings", str(error))
+            return
         index = self.named_settings.findText(name)
         if index >= 0:
             self.named_settings.removeItem(index)
@@ -11374,12 +11439,8 @@ class ReviewWorkspace(QDialog):
         self.gallery_attribute_value = None
         self.folder_view = "icons"
         self.advanced_attribute_values = None
-        self.review_optics_state = {
-            "magnification_step": 0,
-            "light_level": 50,
-            "focus_offset": 0,
-            "aperture": 50,
-        }
+        self.review_optics_state = {}
+        self._pending_optics = None
         self.coordinate_mode = "wafer"
         self._loading = False
         self.setWindowTitle("Snapshot Review" if snapshot_mode else "Wafer Inspection Review")
@@ -11468,6 +11529,11 @@ class ReviewWorkspace(QDialog):
         if hasattr(self, "window_buttons"):
             self.window_buttons.sync()
         super().showEvent(event)
+        self._refresh_optics_views()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._sync_parent_camera()
 
     def changeEvent(self, event):
         if event.type() == QEvent.WindowStateChange and not self.isMinimized():
@@ -11700,8 +11766,18 @@ class ReviewWorkspace(QDialog):
             return
         self._load_result(dialog.selected_result)
 
+    def _set_inspection_geometry(self):
+        geometry = self.result.get("inspection_geometry")
+        if geometry is None:
+            recipe = self.current_recipe or {}
+            names = self.result.get("selected_tests") or []
+            tests = [t for t in recipe.get("tests", []) if not names or t.get("name") in names]
+            geometry = inspection_geometry(inspection_layout(recipe), tests)
+        self.wafer_map.set_inspection_geometry(geometry)
+
     def _load_result(self, result):
         self.result = deepcopy(result)
+        self._set_inspection_geometry()
         self.available_grid_columns = _review_grid_columns(self.result)
         self.grid_columns = _initial_review_grid_columns(self.result, self.available_grid_columns)
         if hasattr(self, "_grid_columns_with_postprocess"):
@@ -11753,8 +11829,6 @@ class ReviewWorkspace(QDialog):
         optics.setSpacing(4)
         self.optics_engaged = True
         self.light_automatic = True
-        self._brightfield_aperture = 20
-        self._focus_step = 1.0
         self.optics_engage_button = QPushButton()
         self.optics_engage_button.setCheckable(True)
         self.optics_engage_button.setChecked(True)
@@ -11769,7 +11843,7 @@ class ReviewWorkspace(QDialog):
         self.apply_optics_button.setEnabled(False)
         self.apply_optics_button.clicked.connect(self._apply_optics_settings)
         self.review_pixel_size = QComboBox()
-        self.review_pixel_size.addItems(["2.000 (5X)", "1.000 (10X)", "0.500 (20X)", "0.250 (40X)"])
+        self.review_pixel_size.addItems(PIXEL_SIZES)
         self.review_pixel_size.setCurrentText("1.000 (10X)")
         self.review_pixel_size.setToolTip("Pixel Size")
         self.review_pixel_size.currentTextChanged.connect(lambda _text: self._stage_optics("Pixel Size"))
@@ -11798,7 +11872,7 @@ class ReviewWorkspace(QDialog):
         self.review_focus = QDoubleSpinBox()
         self.review_focus.setRange(-50.0, 50.0)
         self.review_focus.setDecimals(3)
-        self.review_focus.setSingleStep(0.001)
+        self.review_focus.setSingleStep(1.0)
         self.review_focus.setSuffix(" μm")
         self.review_focus.setValue(0.0)
         self.review_focus.setToolTip("Focus Offset")
@@ -11840,6 +11914,19 @@ class ReviewWorkspace(QDialog):
         optics.addWidget(self.sizing_ruler_button)
         optics.addStretch(1)
         layout.addLayout(optics)
+        self.optics_controls = OpticsControls(
+            self.review_pixel_size, self.review_imaging_mode, self.review_aperture,
+            self.review_light, self.review_focus,
+        )
+        self.review_optics_files = getattr(self.parent(), "review_optics_files", None)
+        if self.review_optics_files is None:
+            self.review_optics_files = OpticsFiles(self.store, "Review", default_review_optics_files())
+        saved = self.review_optics_files.get("DefaultReview")
+        if saved:
+            self._load_optics_values(saved)
+        elif hasattr(self.parent(), "optics_applied_settings"):
+            self._load_optics_values(self.parent().optics_applied_settings)
+        self.review_optics_state.update(self._optics_form_values())
         self.optics_toolbar_host = bar
         self.machine_free_controls.append(bar)
         return bar
@@ -12020,6 +12107,9 @@ class ReviewWorkspace(QDialog):
         return bool(self.result.get("snapshot_complete"))
 
     def _set_optics_engaged(self, engaged):
+        if engaged and self._pending_optics is not None:
+            self._load_optics_values(self.review_optics_state)
+            self._pending_optics = None
         self.optics_engaged = bool(engaged)
         self.apply_optics_button.setEnabled(not self.optics_engaged)
         self._set_optics_button_face(
@@ -12029,49 +12119,32 @@ class ReviewWorkspace(QDialog):
         self.optics_engage_button.setToolTip(
             "Optics Engaged. Changes apply to the machine state immediately."
             if self.optics_engaged
-            else "Optics Disengaged. Click Apply Optics Settings to change the machine state."
+            else "Optics Disengaged. Click Apply to commit changes or re-engage to discard them."
         )
 
     def _toggle_light_mode(self):
         self.light_automatic = not self.light_automatic
+        self._refresh_light_mode()
+        self._stage_optics("Light Level")
+
+    def _refresh_light_mode(self):
         self.review_light.setEnabled(not self.light_automatic)
         self._set_optics_button_face(
-            self.light_mode_button,
-            "light-auto" if self.light_automatic else "light",
+            self.light_mode_button, "light-auto" if self.light_automatic else "light",
         )
         self.light_mode_button.setToolTip(
             "Light Level Automatic" if self.light_automatic else "Light Level Manual"
         )
-        self._stage_optics("Light Level")
 
     def _imaging_mode_changed(self, mode):
-        if mode == "DarkField":
-            if self.review_aperture.isEnabled():
-                self._brightfield_aperture = self.review_aperture.value()
-            self.review_aperture.setEnabled(False)
-            if self.review_aperture.value() != 100:
-                self.review_aperture.setValue(100)
-        else:
-            self.review_aperture.setEnabled(True)
-            if self.review_aperture.value() != self._brightfield_aperture:
-                self.review_aperture.setValue(self._brightfield_aperture)
+        self.optics_controls.change_mode(mode)
         self._stage_optics("Imaging Mode")
 
     def _stage_optics(self, label):
-        if not hasattr(self, "review_pixel_size"):
-            return
-        values = {
-            "pixel_size": self.review_pixel_size.currentText(),
-            "imaging_mode": self.review_imaging_mode.currentText(),
-            "aperture": self.review_aperture.value(),
-            "light_level": self.review_light.value(),
-            "light_automatic": self.light_automatic,
-            "focus_offset": self.review_focus.value(),
-            "focus_step": getattr(self, "_focus_step", 1.0),
-            "optics_engaged": self.optics_engaged,
-        }
+        values = self._optics_form_values()
         if self.optics_engaged:
             self.review_optics_state.update(values)
+            self._refresh_optics_views()
             message = f"{label} applied."
         else:
             self._pending_optics = values
@@ -12080,26 +12153,25 @@ class ReviewWorkspace(QDialog):
             self.status.setText(message)
 
     def _apply_optics_settings(self):
+        if self.optics_engaged:
+            return
+        self._commit_optics_settings()
+
+    def _commit_optics_settings(self):
         self.review_optics_state.update(self._optics_form_values())
         self._pending_optics = None
+        self._refresh_optics_views()
         self.status.setText("Optics settings applied.")
 
     def _optics_form_values(self):
-        return {
-            "pixel_size": self.review_pixel_size.currentText(),
-            "imaging_mode": self.review_imaging_mode.currentText(),
-            "aperture": self.review_aperture.value(),
-            "light_level": self.review_light.value(),
-            "light_automatic": self.light_automatic,
-            "focus_offset": self.review_focus.value(),
-            "focus_step": getattr(self, "_focus_step", 1.0),
-            "optics_engaged": self.optics_engaged,
-        }
+        values = self.optics_controls.values(self.light_automatic)
+        values["magnification_step"] = self.review_pixel_size.currentIndex()
+        return values
 
     def _step_pixel_size(self, direction):
-        index = self.review_pixel_size.currentIndex() + direction
-        index = max(0, min(self.review_pixel_size.count() - 1, index))
-        self.review_pixel_size.setCurrentIndex(index)
+        if self.review_pixel_size.isEnabled():
+            index = self.review_pixel_size.currentIndex() + direction
+            self.review_pixel_size.setCurrentIndex(max(0, min(self.review_pixel_size.count() - 1, index)))
 
     def _step_spin(self, spin, direction):
         if not spin.isEnabled():
@@ -12111,13 +12183,22 @@ class ReviewWorkspace(QDialog):
             spin.stepDown()
 
     def _toggle_sizing_ruler(self, checked):
+        self._refresh_optics_views()
+
+    def _sync_parent_camera(self):
+        sync = getattr(self.parent(), "_sync_camera_optics", None)
+        if sync:
+            sync()
+
+    def _refresh_optics_views(self):
         for widget in getattr(self, "image_widgets", []):
-            widget.show_ruler = bool(checked)
+            widget.show_ruler = self.sizing_ruler_button.isChecked()
+            widget.optics = self.review_optics_state.copy()
             widget.update()
+        if self.isVisible():
+            self._sync_parent_camera()
 
     def _open_advanced_review_optics(self):
-        if not hasattr(self, "review_optics_files"):
-            self.review_optics_files = default_review_optics_files()
         dialog = AdvancedReviewOpticsSettingsDialog(
             self._optics_form_values(),
             self.review_optics_files,
@@ -12126,35 +12207,14 @@ class ReviewWorkspace(QDialog):
         )
         _exec(dialog)
 
-    def _install_optics_values(self, values: dict):
-        pixel = str(values.get("pixel_size") or "")
-        if pixel and self.review_pixel_size.findText(pixel) < 0:
-            self.review_pixel_size.addItem(pixel)
-        if pixel:
-            self.review_pixel_size.setCurrentText(pixel)
+    def _load_optics_values(self, values):
+        self.optics_controls.load(values)
         self.light_automatic = bool(values.get("light_automatic", True))
-        self.review_light.setEnabled(not self.light_automatic)
-        self._set_optics_button_face(
-            self.light_mode_button,
-            "light-auto" if self.light_automatic else "light",
-        )
-        self.light_mode_button.setToolTip(
-            "Light Level Automatic" if self.light_automatic else "Light Level Manual"
-        )
-        self.review_light.setValue(int(values.get("light_level", self.review_light.value())))
-        step = max(0.001, float(values.get("focus_step", getattr(self, "_focus_step", 1.0)) or 1.0))
-        self._focus_step = step
-        self.review_focus.setSingleStep(step)
-        self.review_focus.setValue(float(values.get("focus_offset", self.review_focus.value())))
-        mode = str(values.get("imaging_mode") or "BrightField")
-        aperture = int(values.get("aperture", self.review_aperture.value()))
-        if mode != "DarkField":
-            self._brightfield_aperture = aperture
-        if mode in ("BrightField", "DarkField"):
-            self.review_imaging_mode.setCurrentText(mode)
-        if self.review_imaging_mode.currentText() != "DarkField":
-            self.review_aperture.setValue(aperture)
-        self.review_optics_state["focus_step"] = step
+        self._refresh_light_mode()
+
+    def _install_optics_values(self, values: dict):
+        self._load_optics_values(values)
+        self._commit_optics_settings()
 
     def _update_active_filter_label(self):
         if not hasattr(self, "active_filter_label"):
@@ -12732,6 +12792,7 @@ class ReviewWorkspace(QDialog):
         self.show_die.toggled.connect(self._map_options_changed)
         self.show_defects.toggled.connect(self._map_options_changed)
         self.wafer_map = WaferDefectMap()
+        self._set_inspection_geometry()
         self.wafer_map.setToolTip(
             "Select a mode from the Select list. Drag a rectangle to select defects, "
             "dies, or reticles. Double-click a defect to select it. "
@@ -14554,6 +14615,7 @@ class ReviewWorkspace(QDialog):
             self.selected_id = None
             for widget in self.image_widgets:
                 widget.set_defect(None)
+            self._refresh_optics_views()
             self._sync_defect_details()
             self._sync_review_status()
         self._sync_grid_highlight()
@@ -14572,6 +14634,7 @@ class ReviewWorkspace(QDialog):
         self.wafer_map.select_defect(defect_id)
         for widget in self.image_widgets:
             widget.set_defect(defect)
+        self._refresh_optics_views()
         defect["reviewed"] = True
         self.defect_details.setText(
             f"Defect {defect.get('id')}    Die ({defect.get('die_x')}, {defect.get('die_y')})    "
@@ -14643,11 +14706,6 @@ class ReviewWorkspace(QDialog):
         index = next((i for i, item in enumerate(marked) if item.get("id") == self.selected_id), -1)
         self._select_id(marked[(index + direction) % len(marked)].get("id"))
 
-    def _adjust_review_optics(self, key, delta, label):
-        low, high = (-20, 20) if key in {"magnification_step", "focus_offset"} else (0, 100)
-        self.review_optics_state[key] = max(low, min(high, self.review_optics_state[key] + delta))
-        self.status.setText(f"{label}: {self.review_optics_state[key]}")
-
     def _quick_grab(self, source):
         defect = next((item for item in self.result.get("defects", []) if item.get("id") == self.selected_id), None)
         if defect is None:
@@ -14655,6 +14713,8 @@ class ReviewWorkspace(QDialog):
             return
         defect["has_manual_image"] = True
         defect["manual_image_settings"] = {"image_optics": source}
+        if source == "Current Review Optics":
+            defect["manual_image_settings"]["toolbar_optics"] = self.review_optics_state.copy()
         self._save_result()
         self._refresh_defects(self.selected_id)
         self.status.setText(f"Grabbed current defect image using {source}.")
@@ -14687,17 +14747,13 @@ class ReviewWorkspace(QDialog):
         else:
             self.wafer_map.setCursor(Qt.CrossCursor)
 
-    def _reticle_size(self):
-        layout = self.current_recipe.get("wafer_map", {}) if self.current_recipe else {}
-        return max(1, int(layout.get("reticle_width", 1))), max(1, int(layout.get("reticle_height", 1)))
-
     def _die_key(self, defect):
         return (int(defect.get("die_x", 0)), int(defect.get("die_y", 0)))
 
     def _reticle_key(self, defect):
-        width, height = self._reticle_size()
-        die_x, die_y = self._die_key(defect)
-        return die_x // width, die_y // height
+        layout = (self.current_recipe or {}).get("wafer_map") or {}
+        field, _ = reticle_indices(layout, *self._die_key(defect))
+        return field
 
     def _die_at_point(self, px, py):
         if not self.visible_defects:
@@ -15214,7 +15270,7 @@ class ReviewWorkspace(QDialog):
             return
         try:
             Path(filename).write_text(export_klarf_text(self.result, self.visible_defects), encoding="utf-8")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Export KLARF", str(exc))
             return
         self.result.setdefault("exports", []).append(filename)
@@ -15505,21 +15561,21 @@ class ReviewWorkspace(QDialog):
         elif event.key() == Qt.Key_L and modifiers & Qt.ControlModifier:
             self._navigate_marked(1)
         elif event.key() == Qt.Key_F3:
-            self._adjust_review_optics("magnification_step", 1, "Magnification")
+            self._step_pixel_size(1)
         elif event.key() == Qt.Key_F4:
-            self._adjust_review_optics("magnification_step", -1, "Magnification")
+            self._step_pixel_size(-1)
         elif event.key() == Qt.Key_F5:
-            self._adjust_review_optics("light_level", 1, "Light level")
+            self._step_spin(self.review_light, 1)
         elif event.key() == Qt.Key_F6:
-            self._adjust_review_optics("light_level", -1, "Light level")
+            self._step_spin(self.review_light, -1)
         elif event.key() == Qt.Key_F7:
-            self._adjust_review_optics("focus_offset", 1, "Focus offset")
+            self._step_spin(self.review_focus, 1)
         elif event.key() == Qt.Key_F8:
-            self._adjust_review_optics("focus_offset", -1, "Focus offset")
+            self._step_spin(self.review_focus, -1)
         elif event.key() == Qt.Key_P and modifiers & Qt.ControlModifier:
-            self._adjust_review_optics("aperture", 1, "Aperture")
+            self._step_spin(self.review_aperture, 1)
         elif event.key() == Qt.Key_E and modifiers & Qt.ControlModifier:
-            self._adjust_review_optics("aperture", -1, "Aperture")
+            self._step_spin(self.review_aperture, -1)
         elif event.key() == Qt.Key_S and modifiers & Qt.ControlModifier and modifiers & Qt.ShiftModifier:
             self._quick_grab("Current Review Optics")
         elif event.key() == Qt.Key_T and modifiers & Qt.ControlModifier and modifiers & Qt.ShiftModifier:

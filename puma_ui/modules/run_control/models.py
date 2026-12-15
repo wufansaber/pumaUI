@@ -9,6 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from ..die_grid import InspectionGrid, care_rectangles, inspection_geometry, inspection_layout
+from ..reticle import reticle_indices
+
 RESULTS300_ROOT = r"e:\Data\KTINSPTR\Usr\Results300"
 RESULTS300_BACKUP_ROOT = r"e:\Data\KTINSPTR\Usr\Results300Backup"
 
@@ -408,7 +411,21 @@ def _die_area_cm2(recipe: dict) -> float:
 def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict:
     """Lot Summary figures for one wafer, taken from its simulated defects."""
     names = [str(name) for name in (tests or []) if str(name).strip()]
-    cells = _summary_cells_for_tests(recipe or {}, names)
+    layout = inspection_layout(recipe or {})
+    selected = _selected_test_states(recipe or {}, names or _test_names(recipe or {}))
+    grids = {test.get("name", "Test 1"): InspectionGrid(test.get("sample_plan") or {}, layout)
+             for test in selected}
+    if any(g.partial or g.inner or g.defined for g in grids.values()):
+        # A cell shared by several tests contributes only its largest inspected portion.
+        cells = {}
+        for grid in grids.values():
+            for cell in grid.cells(inspected=True):
+                cells[cell] = max(cells.get(cell, 0), grid.area_um2(*cell))
+        area = sum(cells.values()) / 1e8
+    else:
+        grids = {}
+        cells = _summary_cells_for_tests(recipe or {}, names)
+        area = len(cells) * _die_area_cm2(recipe or {})
     counted = []
     for defect in defects or []:
         if not isinstance(defect, dict):
@@ -435,13 +452,17 @@ def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict
         except (TypeError, ValueError):
             x_value = 0.0
             y_value = 0.0
-        cell = _defect_die_cell(x_value, y_value, cells)
+        if grids:
+            grid = grids.get(defect.get("test")) or next(iter(grids.values()))
+            point = grid.locate(x_value, y_value)
+            cell = point[:2] if point and point[:2] in cells else None
+        else:
+            cell = _defect_die_cell(x_value, y_value, cells)
         if cell is not None:
             hit_dies.add(cell)
         test_name = str(defect.get("test") or "")
         if test_name in per_test:
             per_test[test_name] += 1
-    area = len(cells) * _die_area_cm2(recipe or {})
     defect_count = len(counted)
     density = defect_count / area if area else 0.0
     inspected = len(cells)
@@ -1137,24 +1158,19 @@ def _apply_clustering(defects: list[dict], parameters: dict) -> dict:
 def _repeater_position_um(defect: dict, algorithm: str, recipe: dict) -> tuple[float, float]:
     if algorithm == "Reticle Wafer" and defect.get("reticle_local_x_um") is not None:
         return float(defect["reticle_local_x_um"]), float(defect.get("reticle_local_y_um", 0.0))
+    layout = recipe.get("wafer_map") or {}
+    width = max(1.0, float(layout.get("die_width_um") or layout.get("die_pitch_width") or 1000.0))
+    height = max(1.0, float(layout.get("die_height_um") or layout.get("die_pitch_height") or 1000.0))
     if defect.get("die_local_x_um") is not None:
         local_x = float(defect["die_local_x_um"])
         local_y = float(defect.get("die_local_y_um", 0.0))
     else:
-        wafer_map = recipe.get("wafer_map") or {}
-        width = max(1.0, float(wafer_map.get("die_width_um", 1000.0) or 1000.0))
-        height = max(1.0, float(wafer_map.get("die_height_um", 1000.0) or 1000.0))
         x, y = _venn_position_um(defect)
         local_x, local_y = x % width, y % height
     if algorithm == "Reticle Wafer":
-        wafer_map = recipe.get("wafer_map") or {}
-        reticle = wafer_map.get("reticle_size") or [1, 1]
-        reticle_width = int(reticle[0]) if len(reticle) > 0 else 1
-        reticle_height = int(reticle[1]) if len(reticle) > 1 else 1
-        die_width = max(1.0, float(wafer_map.get("die_width_um", 1000.0) or 1000.0))
-        die_height = max(1.0, float(wafer_map.get("die_height_um", 1000.0) or 1000.0))
-        local_x += (int(defect.get("die_x", 0)) % max(1, reticle_width)) * die_width
-        local_y += (int(defect.get("die_y", 0)) % max(1, reticle_height)) * die_height
+        _, (col, row) = reticle_indices(layout, int(defect.get("die_x", 0)), int(defect.get("die_y", 0)))
+        local_x += col * float(layout.get("die_pitch_width") or width)
+        local_y += row * float(layout.get("die_pitch_height") or height)
     return local_x, local_y
 
 
@@ -1172,13 +1188,13 @@ def _apply_repeater_analysis(defects: list[dict], parameters: dict, recipe: dict
         if algorithm == "Die Row":
             population = ("die-row", int(defect.get("die_y", 0)))
         elif algorithm == "Reticle Row":
-            reticle = (recipe.get("wafer_map") or {}).get("reticle_size") or [1, 1]
-            height = max(1, int(reticle[1]) if len(reticle) > 1 else 1)
-            population = ("reticle-row", int(defect.get("die_y", 0)) // height)
+            field, _ = reticle_indices(recipe.get("wafer_map") or {}, 0, int(defect.get("die_y", 0)))
+            population = ("reticle-row", field[1])
         else:
             population = (algorithm, 0)
         populations.setdefault(population, []).append(index)
 
+    positions = [_repeater_position_um(defect, algorithm, recipe) for defect in defects]
     repeater_count = 0
     repeater_defects = 0
     for indexes in populations.values():
@@ -1186,10 +1202,10 @@ def _apply_repeater_analysis(defects: list[dict], parameters: dict, recipe: dict
         while pending:
             seed = min(pending)
             pending.remove(seed)
-            seed_x, seed_y = _repeater_position_um(defects[seed], algorithm, recipe)
+            seed_x, seed_y = positions[seed]
             matches = [seed]
             for other in list(pending):
-                other_x, other_y = _repeater_position_um(defects[other], algorithm, recipe)
+                other_x, other_y = positions[other]
                 if abs(seed_x - other_x) <= x_tolerance and abs(seed_y - other_y) <= y_tolerance:
                     pending.remove(other)
                     matches.append(other)
@@ -1580,6 +1596,8 @@ def apply_wafer_post_processing(
 
 def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
     errors = []
+    if (recipe.get("wafer_map") or {}).get("die_corner_adjustment_required"):
+        errors.append("Adjust Die Corner in Wafer Map before running this inspection.")
     lot_id = str(setup.get("lot_id", "")).strip()
     if not lot_id:
         errors.append("Lot ID is required")
@@ -1593,6 +1611,22 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
     selected = [name for name in setup.get("selected_tests", []) if name in available]
     if not selected:
         errors.append("Select at least one test to run")
+    layout = inspection_layout(recipe)
+    if layout.get("klarf_die_basis") == "Inner Die" and not InspectionGrid({}, layout).inner_defined:
+        errors.append("Define Inner Die in Wafer Map before using Inner Die KLARF output.")
+    for test in _selected_test_states(recipe, selected):
+        plan = test.get("sample_plan") or {}
+        if plan.get("inspection_type") not in ("Partial Die", "Inner Die"):
+            continue
+        grid = InspectionGrid(plan, layout)
+        if plan["inspection_type"] == "Inner Die":
+            if not grid.inner or not grid.defined:
+                errors.append("Define Die Values and Inner Die in Wafer Map before running Inner Die inspection.")
+                continue
+        elif not grid.allowed:
+            errors.append("Enable Allow Partial Die in Wafer Map > Edit Map or select Full Die.")
+        if not 0 <= grid.boundary_um < grid.limit:
+            errors.append(f"Die edge exclusion boundary must be 0 to below {grid.limit:g} um.")
     if setup.get("repeat_test") and not 1 <= int(setup.get("repeat_count", 0)) <= 999:
         errors.append("Repeat count must be between 1 and 999")
     if setup.get("auto_transfer") and not str(setup.get("transfer_host", "")).strip():
@@ -1621,6 +1655,9 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
 def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None):
     """Apply per-die sample modes and simulated swath coverage before reporting."""
     test_states = {test.get("name", "Test 1"): test for test in tests}
+    grids = {name: InspectionGrid(test.get("sample_plan") or {}, wafer_map)
+             for name, test in test_states.items()}
+    rectangles = {name: care_rectangles(test) for name, test in test_states.items()}
     reticle_height = max(
         1,
         int(
@@ -1639,6 +1676,12 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None):
             f"{int(defect.get('die_x', 0))},{int(defect.get('die_y', 0))}",
             "Primary Threshold",
         )
+        grid = grids.get(test_name)
+        positioned = "x" in defect and "y" in defect
+        if plan.get("inspection_type") == "Inner Die" and not (grid.inner and grid.defined and positioned):
+            mode = "Do Not Inspect"
+        elif grid and (grid.partial or grid.defined) and positioned:
+            mode = grid.sample_point(defect, rectangles[test_name])
         coverage = float(plan.get("coverage", test.get("coverage", 100.0)))
         denominator = 1 if coverage >= 100 else 2 if coverage >= 50 else 4 if coverage >= 25 else 8
         basis = plan.get("coverage_basis", "Die Based")
@@ -1798,14 +1841,22 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     defect_count = 0 if collecting_bandwidth else (10000 if setup.get("osts_data") else 56 + seed % 95)
     defects = []
     class_codes = [0, 1, 2, 10, 20, 30]
+    layout = inspection_layout(recipe)
+    geometry = inspection_geometry(layout, selected_test_states)
+    source_orientation = recipe.get("active_setup_orientation")
+    if source_orientation in (None, ""):
+        source_orientation = recipe.get("wafer_orientation", (recipe.get("wafer_properties") or {}).get(
+            "orientation", "Down (180 deg.)"
+        ))
     for defect_id in range(1, defect_count + 1):
-        radius = math.sqrt(rng.random()) * 0.94
+        test_name = tests[(defect_id - 1) % len(tests)]
+        include_edge = test_name in geometry.get("layers", {})
+        radius = math.sqrt(rng.random()) * (1.0 if include_edge else 0.94)
         angle = rng.random() * math.tau
         x = radius * math.cos(angle)
         y = radius * math.sin(angle)
         size = round(rng.uniform(0.08, 8.5), 3)
         signal = round(rng.uniform(4.0, 260.0), 2)
-        test_name = tests[(defect_id - 1) % len(tests)]
         defects.append(
             {
                 "id": defect_id,
@@ -1983,7 +2034,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     defects, sample_plan_execution = apply_sample_plans(
         defects,
         selected_test_states,
-        recipe.get("wafer_map") or {},
+        layout,
     )
     dbb = recipe.get("dbb") or {}
     dbb_enabled = bool(dbb.get("enabled") and dbb.get("registered"))
@@ -2170,12 +2221,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         ],
         "path": str(setup.get("results_path") or "").strip()
         or (f"{RESULTS300_ROOT}\\{str(setup.get('lot_id', '')).strip()}" if str(setup.get("lot_id", "")).strip() else ""),
-        "wafer_orientation": recipe.get(
-            "wafer_orientation",
-            (recipe.get("wafer_properties") or {}).get(
-                "orientation", "Down (180 deg.)"
-            ),
-        ),
+        "wafer_orientation": source_orientation,
         "test_orientations": test_orientations,
         "die_height_um": (recipe.get("wafer_map") or {}).get("die_height_um", 0),
         "status": status,
@@ -2189,6 +2235,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         "nef_filtered_count": nef_filtered_count,
         "nanopoint_execution": nanopoint_execution,
         "sample_plan_execution": sample_plan_execution,
+        "inspection_geometry": deepcopy(geometry),
         "sensitivity_execution": sensitivity_execution,
         "wpp_execution": wpp_execution,
         "dbb_execution": dbb_execution,

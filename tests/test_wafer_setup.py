@@ -1048,6 +1048,77 @@ class WaferSetupTests(unittest.TestCase):
         open_sample_plan.assert_called_once_with()
         self.assertIsNone(dialog.initial_module)
 
+    def test_sample_plan_is_embedded_and_returns_to_selected_test(self):
+        page = TestsSetupDialog([default_test(1), default_test(2)], initial_test_index=1)
+        page.show()
+        self.addCleanup(page.deleteLater)
+        original = deepcopy(page.tests)
+        for action in ("Cancel", "Escape", "Finish"):
+            page.module_buttons["Sample Plan"].click()
+            QApplication.processEvents()
+            editor = page.sample_plan_page
+            self.assertIsInstance(editor, SamplePlanDialog)
+            self.assertIs(editor.window(), page)
+            self.assertFalse(editor.isWindow())
+            self.assertTrue(editor.isVisible())
+            self.assertFalse(page.matrix.isVisible())
+            self.assertIsNone(QApplication.activeModalWidget())
+            editor.inspection_type_buttons["Partial Die"].click()
+            editor.partial_boundary.setValue(5100)
+            if action == "Escape":
+                QTest.keyClick(editor.partial_boundary, Qt.Key_Escape)
+            else:
+                next(b for b in editor.findChildren(QPushButton) if b.text() == action).click()
+            self.assertIsNone(page.sample_plan_page)
+            self.assertTrue(page.matrix.isVisible())
+            self.assertEqual(page.current_test, 1)
+            self.assertEqual(page.pages.count(), 1)
+            if action != "Finish":
+                self.assertFalse(page.changed)
+                self.assertEqual(page.tests, original)
+        self.assertTrue(page.changed)
+        self.assertEqual(page.tests[0]["sample_plan"], original[0]["sample_plan"])
+        self.assertEqual(page.tests[1]["sample_plan"]["partial_die_edge_exclusion_um"], 5100)
+
+    def test_sample_plan_overview_links_share_the_tests_workspace(self):
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        recipe = window.recipe_store.new_recipe()
+        recipe["alignment"] = {"sites_defined": True}
+        recipe["wafer_map"] = {"die_pattern_defined": True, "die_pitch_width": 30000, "die_pitch_height": 37500}
+        recipe["tests"] = [default_test(1), default_test(2)]
+        window._set_current_recipe(recipe)
+        window.resize(1180, 760)
+        window.show()
+        window._navigate_to("setup")
+        window.overview_action_labels[("Sample Plan", 1)].activate()
+        QApplication.processEvents()
+        page = window.workspace_pages["tests"]
+        editor = page.sample_plan_page
+        self.assertIs(editor.window(), window)
+        self.assertIs(window.workspace_stack.currentWidget(), page)
+        self.assertEqual(page.current_test, 1)
+        self.assertFalse(window.copy_test_action.isEnabled())
+        self.assertEqual(window.current_view_label.text(), "Sample Plan")
+        self.assertEqual(editor.grid.columns, 10)
+        editor.inspection_type_buttons["Partial Die"].click()
+        editor._finish()
+        self.assertTrue(window.copy_test_action.isEnabled())
+        self.assertEqual(window.current_view_label.text(), "Tests")
+        window._navigate_to("setup")
+        window.test_overview_contexts[0]["sample_plan_preview"].zoom_callback()
+        self.assertIs(window.workspace_stack.currentWidget(), page)
+        self.assertEqual(page.current_test, 0)
+        self.assertIs(page.sample_plan_page.window(), window)
+        window.parent_breadcrumb.click()
+        self.assertIsNone(page.sample_plan_page)
+        page.module_buttons["Sample Plan"].click()
+        window.back_button.click()
+        self.assertTrue(page.matrix.isVisible())
+        page._finish()
+        self.assertEqual(window.current_recipe["tests"][1]["sample_plan"]["inspection_type"], "Partial Die")
+        self.assertEqual(window.current_recipe["tests"][0]["sample_plan"]["inspection_type"], "Full Die")
+
     def test_sample_plan_copy_paste_and_manual_shortcuts(self):
         first = default_test(1)
         second = default_test(2)
@@ -1198,8 +1269,11 @@ class WaferSetupTests(unittest.TestCase):
         callbacks = []
         care_area = CareAreasPreview(zoom_callback=lambda: callbacks.append("care"))
         sample_plan = SamplePlanPreview(zoom_callback=lambda: callbacks.append("sample"))
-        care_area.mousePressEvent(None)
-        sample_plan.mousePressEvent(None)
+        for preview in (care_area, sample_plan):
+            point = preview.rect().bottomRight()
+            point.setX(point.x() - 12)
+            point.setY(point.y() - 12)
+            QTest.mouseClick(preview, Qt.LeftButton, Qt.NoModifier, point)
         self.assertEqual(callbacks, ["care", "sample"])
 
     def test_recipe_overview_uses_current_wafer_and_test_state(self):
@@ -1269,7 +1343,7 @@ class WaferSetupTests(unittest.TestCase):
         self.assertIn("Partial Die", window.sample_plan_overview_label.text())
         self.assertEqual(
             window.sample_plan_dies_label.text(),
-            str(inspectable_die_count(test["sample_plan"])),
+            str(inspectable_die_count(test["sample_plan"], recipe["wafer_map"])),
         )
         self.assertEqual(
             window._test_overview_values("Inspection Optics", "Focus Offset")[0].text(),
@@ -1490,7 +1564,11 @@ class WaferSetupTests(unittest.TestCase):
             self.assertFalse(hasattr(dialog, "wafer_panel"))
             self.assertEqual(dialog.filter_combo.currentText(), "All Recipes")
             self.assertEqual(dialog.recipe_table.rowCount(), 2)
-            dialog.filter_combo.setCurrentText("Invalid Recipes")
+            self.assertEqual(
+                [dialog.filter_combo.itemText(i) for i in range(dialog.filter_combo.count())],
+                ["All Recipes", "Normal", "FEM", "PWQ"],
+            )
+            dialog.filter_combo.setCurrentText("FEM")
             self.assertEqual(dialog.recipe_table.rowCount(), 1)
             self.assertEqual(dialog.recipe_table.item(0, 0).text(), "FemRecipe")
             self.assertIn("180", dialog.footer_label.text())
@@ -1601,6 +1679,135 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(restored.adjusted_die_corner, (10, 11))
         self.assertTrue(restored.inner_die_defined)
 
+    def test_edit_map_modified_clicks_zoom_and_stage_selection(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = EditMapDialog(pitch_width=5000, pitch_height=5000)
+        canvas = dialog.canvas
+        canvas.resize(840, 840)
+        target = canvas.rect().center()
+        target.setX(474)
+        target.setY(449)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, target)
+        self.assertAlmostEqual(stage_link.current_stage()[0], 20250)
+        self.assertEqual(canvas.stage_die, (34, 32))
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ControlModifier, target)
+        self.assertAlmostEqual(stage_link.current_stage()[1], 10000)
+        canvas._step_stage(1, 0)
+        self.assertEqual(canvas.stage_die, (35, 32))
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.ShiftModifier, target)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.ShiftModifier, canvas.rect().center())
+        self.assertGreater(dialog.zoom.value(), 100)
+        self.assertFalse(canvas.invalid_die)
+        dialog._select_die_at_stage_position()
+        self.assertEqual(canvas.invalid_die, {(35, 32)})
+        dialog.zoom.setValue(100)
+        self.assertEqual(canvas._wafer_geometry(), (20, 20, 800))
+
+    def test_edit_map_physical_exclusion_and_disabled_boundary(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        self.addCleanup(stage_link.set_wafer_diameter_um, stage_link.wafer_diameter_um())
+        page = WaferMapSetupDialog()
+        page.set_wafer_context(diameter_mm=200)
+        dialog = EditMapDialog(page, pitch_width=5000, pitch_height=10000)
+        canvas = dialog.canvas
+        self.assertEqual((canvas.columns, canvas.rows), (40, 20))
+        dialog.edge_enabled.setChecked(True)
+        dialog.apply_edge.click()
+        self.assertEqual(canvas.edge_radius, 97000)
+        dialog.edge_percent.setChecked(True)
+        dialog.apply_edge.click()
+        self.assertEqual(canvas.edge_radius, 98000)
+        stage_link.publish(30000, 40000)
+        dialog.edge_stage.setChecked(True)
+        dialog.apply_edge.click()
+        self.assertEqual(canvas.edge_radius, 50000)
+        dialog._remove_outside_die()
+        self.assertIn((29, 10), canvas.invalid_die)
+        self.assertNotIn((28, 10), canvas.invalid_die)
+        self.assertEqual(dialog.valid_die_count, canvas.valid_die_count())
+        dialog.edge_enabled.setChecked(False)
+        self.assertFalse(canvas.show_edge_boundary)
+        self.assertEqual(canvas.edge_radius, 100000)
+        dialog._add_inside_die()
+        self.assertNotIn((29, 10), canvas.invalid_die)
+
+    def test_edit_map_inside_workspace_cancel_and_escape_keep_map(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        window.show()
+        self.addCleanup(window.hide)
+        page = window.open_wafer_map()
+        page._apply_die_values("wafer_map", 5000, 5000)
+        initial = page.result_state()
+        for action in ("Cancel", "Escape"):
+            with patch.object(window, "open_image_display") as open_camera, patch.object(
+                EditMapDialog, "exec", side_effect=AssertionError("Unexpected popup")
+            ):
+                page.menu_buttons["Edit Map"].click()
+                open_camera.assert_not_called()
+            editor = page.edit_map_page
+            self.assertTrue(editor.isVisible())
+            self.assertFalse(editor.isWindow())
+            self.assertIs(editor.window(), window)
+            self.assertTrue(page.wafer_canvas.isHidden())
+            self.assertTrue(page.left_rail.isHidden())
+            self.assertFalse(editor.undo_button.isEnabled())
+            editor._apply_die_action((28, 28))
+            self.assertEqual(page.result_state(), initial)
+            if action == "Cancel":
+                next(b for b in editor.findChildren(QPushButton) if b.text() == action).click()
+            else:
+                QTest.keyClick(editor.toggle_mode, Qt.Key_Escape)
+            self.assertIsNone(page.edit_map_page)
+            self.assertIs(window.workspace_stack.currentWidget(), page)
+            self.assertTrue(page.wafer_canvas.isVisible())
+            self.assertTrue(page.left_rail.isVisible())
+            self.assertTrue(page.right_panel.isVisible())
+            self.assertEqual(page.result_state(), initial)
+
+    def test_edit_map_finish_preserves_grid_when_changing_origin(self):
+        page = WaferMapSetupDialog()
+        page._apply_die_values("wafer_map", 5000, 5000)
+        page.wafer_canvas.die_corner_stage = (100, 200)
+
+        page.menu_buttons["Edit Map"].click()
+        editor = page.edit_map_page
+        editor._apply_die_action((28, 28))
+        editor.origin_mode.setChecked(True)
+        editor._apply_die_action((31, 32))
+        next(b for b in editor.findChildren(QPushButton) if b.text() == "Finish").click()
+        self.assertIsNone(page.edit_map_page)
+        self.assertFalse(page.wafer_canvas.isHidden())
+        self.assertEqual(page.origin_die, (31, 32))
+        self.assertEqual(page.wafer_canvas.die_corner_stage, (5100, 10200))
+        self.assertEqual(page.invalid_die, {(28, 28)})
+        self.assertTrue(page.left_rail.isEnabled())
+
+    def test_edit_map_rectangle_and_no_op_preserve_redo(self):
+        dialog = EditMapDialog(pitch_width=5000, pitch_height=5000)
+        canvas = dialog.canvas
+        canvas.resize(640, 640)
+        start, end = canvas.rect().center(), canvas.rect().center()
+        start.setX(320)
+        start.setY(320)
+        end.setX(340)
+        end.setY(340)
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, end)
+        self.assertEqual(canvas.invalid_die, {(30, 30), (30, 31), (31, 30), (31, 31)})
+        dialog._undo()
+        dialog.add_mode.setChecked(True)
+        dialog._apply_die_action((30, 30))
+        dialog._redo()
+        self.assertEqual(len(canvas.invalid_die), 4)
+
     def test_edit_map_toggle_and_origin_behaviors(self):
         dialog = EditMapDialog(valid_die_count=100)
         self.assertEqual(dialog.canvas.set_die_valid((10, 10), False), -1)
@@ -1688,8 +1895,12 @@ class WaferSetupTests(unittest.TestCase):
         with patch("puma_ui.modules.wafer_map.dialog.QMessageBox.information") as information:
             dialog._open_scribe_lines()
             dialog._open_edit_map()
-        self.assertEqual(information.call_count, 2)
+        self.assertEqual(information.call_count, 1)
+        self.assertIsNone(dialog.edit_map_page)
+        self.assertIn("Define Die Values", dialog.site_instruction.text())
+        self.assertFalse(dialog.site_instruction.isHidden())
         dialog._apply_die_values("wafer_map", 5000.0, 6000.0)
+        self.assertTrue(dialog.site_instruction.isHidden())
         self.assertTrue(dialog.menu_buttons["Scribe Lines"].isEnabled())
         self.assertTrue(dialog.menu_buttons["Edit Map"].isEnabled())
 
@@ -1731,6 +1942,144 @@ class WaferSetupTests(unittest.TestCase):
         QApplication.processEvents()
         self.assertEqual(window._active_route_key, "setup")
         self.assertIs(window.workspace_stack.currentWidget(), window.overview_scroll)
+
+    def test_corner_adjustment_uses_shared_stage_and_commits_only_after_confirmation(self):
+        from puma_ui.modules import stage_link
+        from puma_ui.modules.wafer_map.dialog import (
+            AdjustDieCornerOptionsDialog, AdjustDieCornerNotificationDialog,
+        )
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        test = {
+            "name": "Test 1", "mode": "Random", "status": "Valid",
+            "care_areas": {"groups": [{"areas": [[0.2, 0.3, 0.4, 0.5]]}]},
+            "light_training": {"noise_box": [0.3, 0.4, 0.2, 0.1]},
+        }
+        layout = {
+            "die_corner_adjustment_required": True, "die_pattern_defined": True,
+            "die_pitch_width": 5000, "die_pitch_height": 10000, "origin_die": [30, 15],
+            "die_corner_stage": [125, 250], "die_value_sites": [[125, 250], [5125, 10250]],
+            "scribe_lines_defined": True, "scribe_x": 100, "scribe_y": 120,
+        }
+        window.current_recipe.update({"tests": [test], "wafer_map": layout, "alignment": {"sites_defined": True}})
+        window._set_current_recipe(window.current_recipe)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as ask, patch.object(
+            AdjustDieCornerOptionsDialog, "exec", return_value=QDialog.Accepted
+        ):
+            page = window.open_tests_setup()
+        ask.assert_called_once()
+        camera = window.image_display_window
+        self.addCleanup(camera.hide)
+        view = page.corner_page
+        self.assertFalse(view.isWindow())
+        self.assertFalse(view.finish_button.isEnabled())
+        self.assertFalse(view.reference_image.pixmap().isNull())
+        self.assertEqual(stage_link.current_stage(), (125, 250))
+        camera.apply_stage(175.25, 190)
+        view.mark_button.click()
+        self.assertEqual(view.offset_um, (50.25, -60))
+        before = deepcopy(window.current_recipe)
+        with patch.object(AdjustDieCornerNotificationDialog, "exec", return_value=QDialog.Accepted), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.Cancel
+        ):
+            view.finish_button.click()
+        self.assertIs(page.corner_page, view)
+        self.assertEqual(window.current_recipe, before)
+        self.assertIn("Light Box", view.adjustment_details)
+        self.assertTrue(page.die_corner_adjustment_required)
+        page.set_stage_position(175, 150)
+        view.mark_button.click()
+        page.set_stage_position(900, 1000)
+        with patch.object(AdjustDieCornerNotificationDialog, "exec", return_value=QDialog.Accepted), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.Ok
+        ):
+            view.finish_button.click()
+        self.assertIsNone(page.corner_page)
+        updated = window.current_recipe
+        saved = updated["wafer_map"]
+        self.assertEqual(saved["die_corner_stage"], [175, 150])
+        self.assertEqual(saved["die_corner_offset_um"], [50, -100])
+        self.assertEqual(saved["die_value_sites"][1], [5175, 10150])
+        self.assertFalse(saved["die_corner_adjustment_required"])
+        self.assertFalse(updated["test_setup_valid"])
+        self.assertFalse(window._run_setup_ready)
+        area = updated["tests"][0]["care_areas"]["groups"][0]["areas"][0]
+        box = updated["tests"][0]["light_training"]["noise_box"]
+        for old, new in (([0.2, 0.3], area), ([0.3, 0.4], box)):
+            self.assertAlmostEqual(125 + old[0]*5000, 175 + new[0]*5000)
+            self.assertAlmostEqual(250 + old[1]*10000, 150 + new[1]*10000)
+        restored = WaferMapSetupDialog(state=saved)
+        self.assertEqual(restored.wafer_canvas.die_corner_stage, (175, 150))
+        self.assertEqual(restored.die_corner_offset_um, (50, -100))
+
+    def test_shift_corner_keeps_relative_geometry_and_changes_grid(self):
+        from puma_ui.modules import stage_link
+        from puma_ui.modules.wafer_map.dialog import (
+            AdjustDieCornerOptionsDialog, AdjustDieCornerNotificationDialog,
+        )
+        from puma_ui.modules.wafer_map.geometry import adjusted_tests
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        page = WaferMapSetupDialog()
+        page._apply_die_values("wafer_map", 5000, 10000)
+        page.wafer_canvas.die_corner_stage = (100, 200)
+        origin = page.origin_die
+        test = {"status": "Valid", "light_training": {"noise_box": [0.2, 0.2, 0.1, 0.1]}}
+        shifted, _ = adjusted_tests([test], [0], "shift", (50, 70), (5000, 10000))
+        self.assertEqual(shifted[0]["light_training"], test["light_training"])
+        self.assertEqual(test["status"], "Valid")
+
+        def shift(options):
+            options.shift_die_corner.setChecked(True)
+            return QDialog.Accepted
+
+        with patch.object(QMessageBox, "warning", return_value=QMessageBox.Yes) as alert, patch.object(
+            AdjustDieCornerOptionsDialog, "exec", shift
+        ):
+            page._open_adjust_die_corner()
+        self.assertIn("40020041H", alert.call_args.args[1])
+        view = page.corner_page
+        view.canvas.move_pad._nudge(1, 0)
+        self.assertGreater(page.stage_position[0], 100)
+        page.set_stage_position(150, 270)
+        view.mark_button.click()
+        with patch.object(AdjustDieCornerNotificationDialog, "exec", return_value=QDialog.Accepted), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.Ok
+        ):
+            view.finish_button.click()
+        self.assertEqual(page.wafer_canvas.die_corner_stage, (150, 270))
+        self.assertEqual(page.origin_die, origin)
+
+    def test_change_corner_requires_scribes_and_cancel_keeps_run_block(self):
+        from puma_ui.modules import stage_link
+        from puma_ui.modules.wafer_map.dialog import AdjustDieCornerOptionsDialog
+        from puma_ui.modules.run_control import validate_run_setup
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        page = WaferMapSetupDialog()
+        page._apply_die_values("wafer_map", 5000, 10000)
+        page.die_corner_adjustment_required = True
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as alert, patch.object(
+            AdjustDieCornerOptionsDialog, "exec", return_value=QDialog.Accepted
+        ), patch.object(QMessageBox, "warning") as warning:
+            page._finish_setup()
+            self.assertIn("scribe lines", warning.call_args.args[2])
+            self.assertIsNone(page.corner_page)
+            self.assertEqual(alert.call_count, 1)
+            page._apply_scribe_lines(100, 90)
+            before = page.result_state()
+            page._finish_setup()
+        view = page.corner_page
+        view.mark_button.click()
+        view.cancel_button.click()
+        self.assertEqual(page.result_state(), before)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            page._finish_setup()
+        self.assertEqual(page.result(), QDialog.Accepted)
+        errors = validate_run_setup({}, {"wafer_map": page.result_state()})
+        self.assertTrue(any("Adjust Die Corner" in error for error in errors))
 
     def test_imported_geometry_requires_die_corner_adjustment(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1920,6 +2269,102 @@ class WaferSetupTests(unittest.TestCase):
         self.assertTrue(window.setup_run_button.isEnabled())
         self.assertFalse(window._run_setup_ready)
         self.assertEqual(window.overview_status_dots["Alignment"].status, "incomplete")
+
+    def test_reticle_inline_definition_validation_and_finish(self):
+        page = WaferMapSetupDialog()
+        self.addCleanup(page.deleteLater)
+        page._apply_die_values("wafer_map", 15000, 30000)
+        page.show()
+        self.addCleanup(page.hide)
+        page.menu_buttons["Reticle Size"].click()
+        editor = page.reticle_page
+        self.assertIs(editor.window(), page)
+        self.assertFalse(editor.reticle_width.isEnabled())
+        self.assertFalse(editor.reticle_height.isEnabled())
+        self.assertEqual((editor.reticle_width.value(), editor.reticle_height.value()), (1, 1))
+        QTest.mouseClick(editor.canvas, Qt.LeftButton)
+        self.assertFalse(editor.reference_selected)
+        editor.reticle_qualification.click()
+        for field, value, limit in ((editor.reticle_width, "21", 20), (editor.reticle_height, "11", 10),
+                                    (editor.reticle_width, "2.5", 20), (editor.reticle_height, "0", 10)):
+            field.setText(value)
+            with patch.object(QMessageBox, "warning") as warning:
+                editor.finish_button.click()
+            self.assertIn(f"1 to {limit}", warning.call_args.args[2])
+            self.assertIs(page.reticle_page, editor)
+            field.setText("1")
+        editor.reticle_width.setText("3")
+        editor.reticle_height.setText("2")
+        self.assertFalse(editor.canvas.reticle_enabled)
+        with patch.object(QMessageBox, "warning") as warning:
+            editor.finish_button.click()
+        self.assertIn("reference die", warning.call_args.args[2])
+        QTest.mouseClick(editor.canvas, Qt.LeftButton)
+        self.assertTrue(editor.canvas.reticle_enabled)
+        col, row = editor.canvas.reference_die
+        self.assertEqual(editor.reference_die_label.text(), f"{row}, {col}")
+        self.assertFalse(page.reticle_qualification)
+        editor.finish_button.click()
+        self.assertIsNone(page.reticle_page)
+        self.assertTrue(page.wafer_canvas.isVisible())
+        self.assertTrue(page.wafer_canvas.reticle_enabled)
+        self.assertEqual(page.reticle_size_value.text(), "3 x 2")
+        restored = WaferMapSetupDialog(state=page.result_state())
+        restored._open_reticle_size()
+        self.assertTrue(restored.reticle_page.canvas.reticle_enabled)
+        self.assertEqual(restored.reticle_page.canvas.reference_die, (col, row))
+        restored.reticle_page.reticle_qualification.click()
+        restored.reticle_page.finish_button.click()
+        self.assertFalse(restored.reticle_qualification)
+        self.assertEqual((restored.reticle_width, restored.reticle_height), (1, 1))
+
+    def test_reticle_cancel_requires_confirmation_and_preserves_previous_layout(self):
+        page = WaferMapSetupDialog()
+        page._apply_die_values("wafer_map", 5000, 5000)
+        page._apply_reticle_size(True, 3, 1, (28, 32))
+        before = page.result_state()
+        page._open_reticle_size()
+        editor = page.reticle_page
+        editor.reticle_width.setText("5")
+        editor.set_reference_die((25, 26))
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.No):
+            editor.cancel_button.click()
+        self.assertIs(page.reticle_page, editor)
+        self.assertEqual(editor.canvas.reference_die, (25, 26))
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.Yes):
+            QTest.keyClick(editor.reticle_height, Qt.Key_Escape)
+        self.assertIsNone(page.reticle_page)
+        self.assertEqual(page.result_state(), before)
+
+    def test_reticle_lower_left_and_partial_die_follow_the_wafer_grid(self):
+        from puma_ui.modules import stage_link
+        from puma_ui.modules.reticle import reticle_boundaries
+
+        self.addCleanup(stage_link.set_wafer_diameter_um, stage_link.wafer_diameter_um())
+        page = WaferMapSetupDialog()
+        page.set_wafer_context(diameter_mm=200)
+        page._apply_die_values("wafer_map", 10000, 20000)
+        page.wafer_canvas.die_corner_stage = (500, -1000)
+        page.invalid_die = {(10, 5)}
+        page._open_reticle_size()
+        editor = page.reticle_page
+        self.assertEqual((editor.max_width, editor.max_height), (20, 10))
+        editor.reticle_qualification.click()
+        editor.reticle_width.setText("3")
+        editor.reticle_height.setText("2")
+        canvas = editor.canvas
+        canvas.resize(636, 636)
+        x, y, side = canvas._wafer_geometry()
+        gx, gy, w, h = canvas._grid_geometry(x, y, side)
+        self.assertAlmostEqual(gx + 10*w, x + side/2 + 1.5)
+        self.assertAlmostEqual(gy + 5*h, y + side/2 - 3)
+        # The top-left corner of this die is outside the circle, but its lower right is inside.
+        self.assertEqual(canvas._die_at_position((gx + 4.9*w, gy + 0.9*h)), (4, 0))
+        editor.set_reference_die((8, 6))
+        vertical, horizontal = reticle_boundaries(20, 10, canvas.reference_die, 3, 2)
+        self.assertEqual(list(vertical), [2, 5, 8, 11, 14, 17, 20])
+        self.assertEqual(list(horizontal), [1, 3, 5, 7, 9])
+        self.assertEqual(canvas.invalid_die, {(10, 5)})
 
     def test_reticle_qualification_requires_reference_selection(self):
         dialog = ReticleSizeDialog(reticle_qualification=False)
@@ -4572,6 +5017,147 @@ EndOfFile;
         for point_x, point_y in geometry["selection_points"]:
             distance_squared = (point_x - center_x) ** 2 + (point_y - center_y) ** 2
             self.assertLess(distance_squared, geometry["radius"] ** 2)
+
+    def test_new_inspection_discards_cached_setup_and_centers_shared_stage(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        self.addCleanup(stage_link.set_wafer_diameter_um, stage_link.wafer_diameter_um())
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        previous = window.current_recipe
+        previous["alignment"] = {"sites_defined": True}
+        previous["lot_plan"] = {"assignments": {"1": [1]}}
+        window.wafer_runtime_state.update(
+            wafer_loaded=True, wafer_aligned=True, required_orientation="90",
+            wafer_source_port=1, wafer_source_slot=2, slot_states={1: {2: "Aligned"}},
+        )
+        window.open_alignment_menu()
+        alignment = window.workspace_pages["alignment"]
+        alignment.alignment_result = {"aligned": True, "sites_defined": True}
+        alignment_camera = alignment._show_image_display_window()
+        page = window.open_wafer_map()
+        page.set_wafer_context(diameter_mm=200)
+        page._apply_die_values("wafer_map", 5000, 8000)
+        page._apply_scribe_lines(90, 120)
+        window.open_image_display()
+        camera = window.image_display_window
+        camera.apply_stage(24000, -45000)
+        camera.set_scribe_view(True)
+        window.focus_offset_spin.setValue(3)
+        self.assertTrue(window._effective_wafer_map_state()["die_pattern_defined"])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(
+            QMessageBox, "exec", return_value=QMessageBox.Ok
+        ):
+            self.assertTrue(window.new_inspection())
+        self.assertNotEqual(previous["id"], window.current_recipe["id"])
+        self.assertNotIn("lot_plan", window.current_recipe)
+        self.assertFalse(window._effective_alignment_state())
+        self.assertFalse(window._effective_wafer_map_state())
+        self.assertFalse(window._tests_setup_ready)
+        self.assertEqual(window._current_toolbar_optics(), window._default_toolbar_optics)
+        self.assertTrue(window.wafer_runtime_state["wafer_loaded"])
+        self.assertFalse(window.wafer_runtime_state["wafer_aligned"])
+        self.assertEqual(window.wafer_runtime_state["slot_states"][1][2], "Loaded")
+        self.assertEqual(window.wafer_runtime_state["required_orientation"], "180")
+        self.assertEqual(stage_link.current_stage(), (0, 0))
+        self.assertEqual(stage_link.wafer_diameter_um(), 300000)
+        self.assertEqual(page.stage_position, (0, 0))
+        self.assertFalse(alignment_camera.isVisible())
+        self.assertEqual(alignment_camera.viewport.stage_x, 0)
+        self.assertEqual(alignment_camera.viewport.stage_y, 0)
+        self.assertEqual(window.image_display_window.x_edit.text(), "0.000")
+        self.assertEqual(window.image_display_window.y_edit.text(), "0.000")
+        self.assertFalse(window.image_display_window.viewport.scribe_view)
+        fresh = window.open_wafer_map()
+        page.accept()
+        self.assertIs(window.workspace_pages["wafer_map"], fresh)
+        self.assertEqual(fresh.stage_position, (0, 0))
+        self.assertFalse(fresh.die_pattern_defined)
+        self.assertFalse(fresh.scribe_lines_defined)
+        self.assertFalse(window.current_recipe.get("wafer_map"))
+        window.image_display_window.hide()
+
+    def test_cancel_new_inspection_preserves_stage_and_live_map(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        page = window.open_wafer_map()
+        page._apply_die_values("wafer_map", 5000, 8000)
+        page.set_stage_position(12000, 32000)
+        previous = window.current_recipe
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.Cancel):
+            self.assertFalse(window.new_inspection())
+        self.assertIs(window.current_recipe, previous)
+        self.assertIs(window.workspace_pages["wafer_map"], page)
+        self.assertTrue(page.die_pattern_defined)
+        self.assertEqual(stage_link.current_stage(), (12000, 32000))
+
+    def test_mark_site_grid_has_no_scribe_streets_until_finish(self):
+        from puma_ui.modules import stage_link
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        page = WaferMapSetupDialog()
+        page._apply_die_values("wafer_map", 10000, 10000)
+        page._apply_scribe_lines(80, 90)
+        page.marked_points = [(1200, 2300), (16200, 17300)] * 3
+        page._finish_site_selection()
+        canvas = page.wafer_canvas
+        self.assertFalse(page.result_state()["scribe_lines_defined"])
+        self.assertEqual((canvas.scribe_x, canvas.scribe_y), (0, 0))
+
+        def edge_color():
+            image = canvas.grab().toImage()
+            x, y, side = canvas._wafer_geometry()
+            w = side * 15000 / canvas.diameter
+            gx, gy = canvas._grid_origin(x, y, side, w, w, 20, 20)
+            return image.pixelColor(round(gx + 12*w), round(gy + 11.5*w)).name()
+
+        self.assertEqual(edge_color(), "#aaaaaa")
+        page._open_scribe_lines()
+        page._mark_scribe_site()
+        page.set_stage_position(16100, 17200)
+        page._mark_scribe_site()
+        with patch.object(canvas, "_draw_scribe_lines") as draw_scribes:
+            canvas.grab()
+            draw_scribes.assert_not_called()
+        page._finish_scribe_lines()
+        self.assertEqual(edge_color(), "#ffffff")
+        restored = WaferMapSetupDialog(state=page.result_state())
+        self.assertTrue(restored.wafer_canvas.scribe_lines_defined)
+        self.assertEqual(restored.wafer_canvas.scribe_x, 100)
+
+    def test_scribe_camera_uses_original_wafer_at_second_mark_after_reopen(self):
+        from puma_ui.modules import stage_link
+        from puma_ui.modules.image_display.wafer_field import wafer_field_pixmap
+
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        page = WaferMapSetupDialog()
+        second = (-17000.0, 32000.0)
+        page.marked_points = [(-11000.0, 24000.0), second, (0, 0)] * 2
+        page._finish_site_selection()
+        restored = WaferMapSetupDialog(state=page.result_state())
+        camera = ImageDisplayWindow()
+        restored.attach_camera(camera)
+        camera.apply_stage(*second)
+        self.assertFalse(wafer_field_pixmap().isNull())
+        original = camera.viewport.grab().toImage()
+        self.assertFalse(original.isNull())
+        camera.apply_stage(45000, -13000)
+        restored._open_scribe_lines()
+        self.assertEqual(restored.stage_position, second)
+        self.assertEqual(camera.viewport._view_stage(), second)
+        self.assertEqual(camera.viewport.grab().toImage(), original)
+        restored._mark_scribe_site()
+        self.assertNotEqual(camera.viewport.grab().toImage(), original)
+        restored._scribe_back()
+        self.assertEqual(camera.viewport.grab().toImage(), original)
+        restored._cancel_scribe_lines()
+        self.assertFalse(camera.viewport.scribe_view)
+        restored._apply_die_values("die_pitch", 4000, 5000)
+        self.assertFalse(restored.die_value_sites)
 
     def test_scribe_lines_require_two_diagonal_sites(self):
         page = WaferMapSetupDialog()
