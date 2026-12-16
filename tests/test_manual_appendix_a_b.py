@@ -376,7 +376,7 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
         self.assertNotEqual(before, view.grab().toImage())
         self.assertEqual(view.toolbar_optics["focus_offset"], 0.125)
         self.assertEqual(view.toolbar_optics["light_level"], 71)
-        self.assertEqual(view._optical_zoom(), 4 * view.zoom_percent)
+        self.assertEqual(view._optical_zoom(), 10 * view.zoom_percent)
         camera._acquire_image()
         captured = view.capture["optics"]["toolbar_optics"]
         window.imaging_mode_combo.setCurrentText("BrightField")
@@ -514,16 +514,16 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
         window.wafer_runtime_state["wafer_loaded"] = True
         inspection = AdvancedOpticsDialog(window)
         inspection.named_settings.setCurrentText("DefaultAlignmentLowMag")
-        inspection.pixel_size.setCurrentText("SL8687")
+        inspection.pixel_size.setCurrentText("sL995")
         inspection.focus_offset.setValue(1.234)
         inspection._save_named_setting()
         window.open_alignment_menu()
         camera = window.workspace_pages["alignment"].image_display
-        self.assertEqual(camera.machine_optics["pixel_size"], "SL8687")
+        self.assertEqual(camera.machine_optics["pixel_size"], "sL995")
         self.assertEqual(camera.machine_optics["focus"], "1.234 um")
         before = window.optics_applied_settings.copy()
         test = default_test(1)
-        test["inspection_optics"]["pixel_size"] = "SL890"
+        test["inspection_optics"]["pixel_size"] = "sL930"
         test["care_areas"]["groups"].append({
             "name": "CA 1", "kind": "Care Area", "enabled": True, "areas": [[0, 0, 1, 1]],
         })
@@ -534,7 +534,7 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
             light.return_value.exec.return_value = QDialog.Rejected
             setup._light_training()
             light.assert_called_once()
-        self.assertEqual(camera.machine_optics["pixel_size"], "SL890")
+        self.assertEqual(camera.machine_optics["pixel_size"], "sL930")
         self.assertEqual(window.optics_applied_settings, before)
 
     def test_wafer_map_optics_change_only_on_definition_mode_transitions(self):

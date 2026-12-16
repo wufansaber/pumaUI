@@ -6,6 +6,7 @@ import math
 import re
 from uuid import NAMESPACE_OID, uuid4, uuid5
 
+from ...machine_profile import DEFAULT_SCAN_LINE
 from ..die_grid import inspection_layout
 from ..klarf_output import KlarfOutput
 from ..run_control.models import apply_wafer_post_processing
@@ -839,7 +840,7 @@ def _klarf_sensitivity_test(name: str, orientation: str) -> dict:
         "light_trained": True,
         "fourier_trained": True,
         "inspection_optics": {
-            "pixel_size": "SL815",
+            "pixel_size": DEFAULT_SCAN_LINE,
             "incidence_angle": "Oblique",
             "incident_polarization": "P-POL",
             "focus_offset": 0,
@@ -1023,11 +1024,13 @@ def import_klarf_text(text: str, matching=None, *, source_path="") -> dict:
         elif name == "SampleOrientationMarkType" and tokens:
             header["orientation_mark_type"] = tokens[0]
         elif name == "Slot" and tokens:
-            header["slot"] = tokens[0]
-            if current is not None:
+            if current is not None and not current["defects"]:
                 current["slot"] = tokens[0]
+            else:
+                header["slot"] = tokens[0]
         elif name == "WaferID" and tokens:
-            current = {"wafer_id": tokens[0], "slot": header.get("slot", ""), "defects": []}
+            current = {"wafer_id": tokens[0], "slot": header["slot"], "defects": []}
+            header["slot"] = ""
             wafers.append(current)
         elif name == "SampleTestPlan" and len(tokens) >= 3:
             pairs = tokens[1:] if tokens[0].lstrip("-").isdigit() and len(tokens) % 2 == 1 else tokens
@@ -1114,7 +1117,8 @@ def import_klarf_text(text: str, matching=None, *, source_path="") -> dict:
         "die_origin_y": header["die_origin_y"],
         "sample_center_x": header["sample_center_x"],
         "sample_center_y": header["sample_center_y"],
-        "slot": header["slot"],
+        "slot": wafers[0]["slot"],
+        "wafer_slots": {item["wafer_id"]: item["slot"] for item in wafers},
         "sample_test_plan": header["sample_test_plan"],
         "class_lookup": header["class_lookup"],
         "review_log": [f"Imported {len(defects)} defect(s) from KLARF"],

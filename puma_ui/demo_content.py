@@ -4,6 +4,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
+from .machine_profile import DEFAULT_SCAN_LINE, UI_VERSION
 from .modules.design_based_binning import normalized_dbb_state
 from .modules.inspection_tests import default_test
 from .modules.lot_plan import default_lot_plan_state
@@ -171,7 +172,7 @@ def demo_recipe() -> dict:
             "recent": True,
             "status": "Valid",
             "approval": "Engineering",
-            "software_version": "9.8.306",
+            "software_version": UI_VERSION,
             "wafer_orientation": "180 deg",
             "auto_learn": "Yes",
             "recipe_filter": "All Recipes",
@@ -186,7 +187,7 @@ def demo_recipe() -> dict:
     )
     primary_test = recipe["tests"][0]
     primary_test["name"] = "Test 1 - Fourier"
-    primary_test["optics_name"] = "DF-SL815 Validation"
+    primary_test["optics_name"] = f"DF-{DEFAULT_SCAN_LINE} Validation"
     primary_test["channels"][0]["use_fourier_filter"] = True
     primary_test["fourier_trained"] = True
     primary_test["fourier"].update(
@@ -223,7 +224,7 @@ def demo_recipe() -> dict:
     direct_light_test.update(
         {
             "name": "Test 2 - Direct Light",
-            "optics_name": "DF-SL815 Direct",
+            "optics_name": f"DF-{DEFAULT_SCAN_LINE} Direct",
             "status": "Valid",
             "light_trained": True,
             "save_image_patches": True,
@@ -326,7 +327,7 @@ def virtual_figure_recipe() -> dict:
     )
     test["inspection_optics"].update(
         {
-            "pixel_size": "SL815",
+            "pixel_size": DEFAULT_SCAN_LINE,
             "focus_offset": 0,
             "incident_polarization": "P-POL",
             "incidence_angle": "Oblique",

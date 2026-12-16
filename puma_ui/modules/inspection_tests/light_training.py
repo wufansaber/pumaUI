@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from math import exp, hypot
 
+from ..die_grid import care_rectangles, wafer_care_area
 from ...qt_compat import (
     QCheckBox,
     QColor,
@@ -117,12 +118,18 @@ def _intersects(first, second) -> bool:
     return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
 
 
+def _training_rectangles(care_areas, group):
+    if care_areas.get("coordinate_space") == "wafer":
+        return care_rectangles({"care_areas": {"coordinate_space": "wafer", "groups": [group]}})[0]
+    return group.get("areas") or []
+
+
 def eligible_light_training_groups(care_areas) -> list[str]:
     return [
         group.get("name", "")
         for group in (care_areas or {}).get("groups", [])
         if group.get("enabled", True)
-        and group.get("areas")
+        and _training_rectangles(care_areas, group)
         and "Page Break" not in group.get("kind", "")
     ]
 
@@ -164,6 +171,14 @@ def validate_light_training_state(
             if x < 0 or y < 0 or x + width > 1 or y + height > 1:
                 errors.append("Light Training Noise Box must remain inside the die")
             if care_areas is not None:
+                if care_areas.get("coordinate_space") == "wafer":
+                    far_x = max(abs(x - 0.5), abs(x + width - 0.5))
+                    far_y = max(abs(y - 0.5), abs(y + height - 0.5))
+                    if hypot(far_x, far_y) > 0.5:
+                        errors.append("PILO Noise Box must remain inside the wafer")
+                    excluded = care_rectangles({"care_areas": care_areas})[1]
+                    if any(_intersects(rect, state["noise_box"]) for rect in excluded):
+                        errors.append("PILO Noise Box overlaps an excluded area")
                 group_name = state.get("noise_box_group", "")
                 eligible = eligible_light_training_groups(care_areas)
                 if not group_name and len(eligible) == 1:
@@ -452,17 +467,27 @@ class LightTrainingDialog(QDialog):
                 if item.get("name") == eligible[0]
             )
             x, y, width, height = max(
-                group["areas"], key=lambda area: float(area[2]) * float(area[3])
+                _training_rectangles(self.care_areas, group),
+                key=wafer_care_area if self.care_areas.get("coordinate_space") == "wafer"
+                else lambda area: float(area[2]) * float(area[3]),
             )[:4]
             box_width = min(float(width) * 0.45, 1800.0 / self.die_size_um[0])
             box_height = min(float(height) * 0.45, 1800.0 / self.die_size_um[1])
             self.state["noise_box_group"] = group["name"]
-            self.state["noise_box"] = [
-                float(x) + (float(width) - box_width) / 2.0,
-                float(y) + (float(height) - box_height) / 2.0,
-                box_width,
-                box_height,
-            ]
+            if self.care_areas.get("coordinate_space") == "wafer":
+                # A drawn rectangle may straddle the rim. Fit the box towards the wafer center.
+                for _ in range(24):
+                    left = min(max(x, 0.5 - box_width / 2), x + width - box_width)
+                    top = min(max(y, 0.5 - box_height / 2), y + height - box_height)
+                    if hypot(abs(left + box_width/2 - 0.5) + box_width/2,
+                             abs(top + box_height/2 - 0.5) + box_height/2) <= 0.5:
+                        break
+                    box_width /= 2
+                    box_height /= 2
+            else:
+                left = float(x) + (float(width) - box_width) / 2
+                top = float(y) + (float(height) - box_height) / 2
+            self.state["noise_box"] = [left, top, box_width, box_height]
             self._sync_noise_controls()
         self._train()
         if self.state.get("trained"):

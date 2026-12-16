@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Optional
 
+from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
 from .simulated_images import pixmap_for_alignment_image
 from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_field_pixmap, wafer_microns_per_pixel
 from ..optics import draw_sizing_ruler, magnification, shade_preview
@@ -423,10 +424,10 @@ class ImageDisplayWindow(QDialog):
         self.optics_controls = {}
         for row, (label, values) in enumerate(
             [
-                ("Pixel Size:", ["SL8685", "SL8686"]),
+                ("Pixel Size:", SCAN_LINES),
                 ("Sample Rate:", ["3.2(Default)", "1.6", "6.4"]),
                 ("Incidence:", ["Oblique", "Normal"]),
-                ("Polarization:", ["P-POL", "S-POL"]),
+                ("Polarization:", ["P-POL", "S-POL", "C-POL"]),
             ]
         ):
             form.addWidget(QLabel(label), row, 0)
@@ -821,9 +822,13 @@ class ImageDisplayWindow(QDialog):
 
     def set_inspection_pixel(self, pixel):
         control = self.optics_controls["Pixel Size"]
-        if control.findText(pixel) < 0:
-            control.addItem(pixel)
-        control.setCurrentText(pixel)
+        line = scan_line(pixel)
+        if line in SCAN_LINES:
+            if self.advanced_optics_state:
+                self.advanced_optics_state.setdefault("current", {})["pixel_size"] = line
+            control.setCurrentText(line)
+        else:
+            self.status_label.setText(f"Unsupported scan line {pixel}. Current optics retained.")
 
     def apply_inspection_profile(self, name, values):
         snapshot = self.optics_snapshot()
@@ -845,10 +850,13 @@ class ImageDisplayWindow(QDialog):
         self.apply_machine_optics(snapshot)
 
     def _open_advanced_optics(self):
-        dialog = AdvancedOpticsDialog(self, state=self.advanced_optics_state)
+        state = deepcopy(self.advanced_optics_state or {})
+        state.setdefault("current", {})["pixel_size"] = self.optics_controls["Pixel Size"].currentText()
+        dialog = AdvancedOpticsDialog(self, state=state)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted and dialog.result_settings:
             self.advanced_optics_state = deepcopy(dialog.result_settings)
+            self.set_inspection_pixel(dialog.result_settings["current"]["pixel_size"])
             self.status_label.setText("Optics settings will be used for the next acquired image.")
 
     def _load_optics_source(self):
@@ -860,15 +868,20 @@ class ImageDisplayWindow(QDialog):
                 self.apply_optics_snapshot(self.machine_optics)
                 self.loaded_optics_source = "Current Machine"
             else:
-                self._apply_named_optics_source(source)
+                if not self._apply_named_optics_source(source):
+                    return
         finally:
             self._optics_notify = notify
         self.status_label.setText(f"Loaded optics from {source}")
 
     def _apply_named_optics_source(self, source: str):
+        owner = self.parentWidget()
+        while owner is not None and not hasattr(owner, "current_recipe"):
+            owner = owner.parentWidget()
+        recipe = getattr(owner, "current_recipe", None) or {}
         if source == "Alignment":
             values = {
-                "Pixel Size": "SL8686",
+                "Pixel Size": DEFAULT_SCAN_LINE,
                 "Sample Rate": "1.6",
                 "Incidence": "Normal",
                 "Polarization": "S-POL",
@@ -878,7 +891,7 @@ class ImageDisplayWindow(QDialog):
         elif source.startswith("Test "):
             test_number = int(source.split()[1])
             values = {
-                "Pixel Size": "SL8685" if test_number == 1 else "SL8686",
+                "Pixel Size": DEFAULT_SCAN_LINE if test_number == 1 else SCAN_LINES[1],
                 "Sample Rate": "3.2(Default)" if test_number == 1 else "1.6",
                 "Incidence": "Oblique",
                 "Polarization": "P-POL",
@@ -887,19 +900,37 @@ class ImageDisplayWindow(QDialog):
             }
         else:
             values = {
-                "Pixel Size": "SL8685",
+                "Pixel Size": DEFAULT_SCAN_LINE,
                 "Sample Rate": "3.2(Default)",
                 "Incidence": "Oblique",
                 "Polarization": "P-POL",
                 "focus": "0.001 um",
                 "lights": ["9.99", "9.99", "9.99"],
             }
+        if source == "Alignment":
+            alignment = recipe.get("alignment") or {}
+            if alignment.get("mode", "DF") == "DF":
+                values["Pixel Size"] = alignment.get("pixel_size") or values["Pixel Size"]
+        elif source.startswith("Test "):
+            tests = recipe.get("tests") or []
+            if test_number <= len(tests):
+                optics = tests[test_number - 1].get("inspection_optics") or {}
+                values["Pixel Size"] = optics.get("pixel_size", DEFAULT_SCAN_LINE)
+                values["Incidence"] = optics.get("incidence_angle", values["Incidence"])
+                values["Polarization"] = optics.get("incident_polarization", values["Polarization"])
+        line = scan_line(values["Pixel Size"])
+        if line not in SCAN_LINES:
+            self.status_label.setText(f"Unsupported scan line {line}. Current optics retained.")
+            return False
+        values["Pixel Size"] = line
+        self.advanced_optics_state = None
         for name, control in self.optics_controls.items():
             control.setCurrentText(values[name])
         self.optics_focus.setText(values["focus"])
         for row, light in enumerate(values["lights"]):
             self.optics_table.item(row, 3).setText(light)
         self.loaded_optics_source = source
+        return True
 
     def _sync_step_controls(self):
         custom = self.custom_step_radio.isChecked()
@@ -919,6 +950,8 @@ class ImageDisplayWindow(QDialog):
         if not getattr(self, "_optics_notify", False) or not hasattr(self, "status_label"):
             return
         self.status_label.setText("Optics settings will be used for the next acquired image.")
+        if self.advanced_optics_state:
+            self.advanced_optics_state.setdefault("current", {})["pixel_size"] = self.optics_controls["Pixel Size"].currentText()
         if self.loaded_optics_source == "Current Machine":
             self.machine_optics = deepcopy(self.optics_snapshot())
             listener = getattr(self, "machine_optics_changed", None)
@@ -1021,7 +1054,11 @@ class ImageDisplayWindow(QDialog):
         )
 
     def apply_machine_optics(self, snapshot: dict):
-        self.machine_optics = deepcopy(snapshot)
+        line = scan_line(snapshot.get("pixel_size"))
+        if line not in SCAN_LINES:
+            self.status_label.setText(f"Unsupported scan line {line}. Current optics retained.")
+            return
+        self.machine_optics = dict(deepcopy(snapshot), pixel_size=line)
         if not hasattr(self, "optics_controls"):
             return
         self.apply_optics_snapshot(self.machine_optics)
@@ -1366,10 +1403,10 @@ class AdvancedOpticsDialog(QDialog):
         form.setColumnMinimumWidth(1, 28)
 
         rows = [
-            ("Pixel Size:", "magnifier", self._combo(["SL8685", "SL8686", "SL8687"], 132)),
+            ("Pixel Size:", "magnifier", self._combo(SCAN_LINES, 132)),
             ("Sample Rate:", "rate", self._combo(["3.2(Default)", "1.6", "6.4"], 132)),
             ("Beam Incidence:", "beam", self._combo(["Oblique", "Normal"], 132)),
-            ("Polarization:", "polar", self._combo(["P-POL", "S-POL"], 132)),
+            ("Polarization:", "polar", self._combo(["P-POL", "S-POL", "C-POL"], 132)),
         ]
         self.pixel_size = rows[0][2]
         self.sample_rate = rows[1][2]
@@ -1542,7 +1579,7 @@ class AdvancedOpticsDialog(QDialog):
             self._apply_snapshot(settings)
         elif name == "Alignment Default":
             self._apply_snapshot({
-                "pixel_size": "SL8685",
+                "pixel_size": DEFAULT_SCAN_LINE,
                 "sample_rate": "3.2(Default)",
                 "beam_incidence": "Oblique",
                 "polarization": "P-POL",
@@ -1580,6 +1617,8 @@ class AdvancedOpticsDialog(QDialog):
         }
         for key, control in controls.items():
             value = settings.get(key)
+            if key == "pixel_size" and value:
+                value = scan_line(value)
             if value and control.findText(str(value)) >= 0:
                 control.setCurrentText(str(value))
         if "focus_offset" in settings:

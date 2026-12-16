@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 
+from ...machine_profile import SCAN_LINES
 from ..die_grid import InspectionGrid, inspection_geometry, inspection_layout
 from ..reticle import reticle_indices
 from ..optics_files import OpticsFiles, validate_name
@@ -2409,22 +2410,27 @@ class KlarfMatchDialog(QDialog):
 
 
 class SelectLotResultsDialog(QDialog):
-    def __init__(self, store, current_recipe=None, parent=None):
+    def __init__(self, store, current_recipe=None, parent=None, *, attach_only=False, save_name=None):
         super().__init__(parent)
         self.store = store
         self.current_recipe = current_recipe
+        self.attach_only = attach_only
+        self.saving_lot = save_name is not None
         self.results = []
         self.selected_result = None
         self.columns = [key for key, _label in LOT_RESULT_COLUMNS[:7]]
-        self.setWindowTitle("Select Lot Results")
+        self.setWindowTitle("Save Lot Results" if self.saving_lot else "Select Lot Results")
         self.resize(1020, 620)
         root = QVBoxLayout(self)
         tools = QHBoxLayout()
-        tools.addWidget(QLabel("Source"))
-        self.source = QComboBox()
+        tools.addWidget(QLabel("Results" if attach_only else "Source"))
+        self.source = QComboBox(self)
         self.source.addItems(["Lot Results", "Recent Items", "Demo Data"])
         self.source.currentTextChanged.connect(self._refresh)
-        tools.addWidget(self.source)
+        if attach_only:
+            self.source.hide()
+        else:
+            tools.addWidget(self.source)
         self.search_button = QPushButton("Search")
         self.search_button.setCheckable(True)
         self.search_button.toggled.connect(self._search_toggled)
@@ -2437,9 +2443,33 @@ class SelectLotResultsDialog(QDialog):
         tools.addWidget(info)
         configure = QPushButton("Configure Columns...")
         configure.clicked.connect(self._configure_columns)
-        tools.addWidget(configure)
+        if not attach_only:
+            tools.addWidget(configure)
         tools.addStretch(1)
         root.addLayout(tools)
+        if attach_only:
+            body = QHBoxLayout()
+            root.addLayout(body, 1)
+            navigation = QVBoxLayout()
+            body.addLayout(navigation)
+            for index, icon in enumerate((QStyle.SP_DirIcon, QStyle.SP_FileDialogContentsView, QStyle.SP_ComputerIcon)):
+                button = QToolButton()
+                button.setText(self.source.itemText(index))
+                button.setIcon(self.style().standardIcon(icon))
+                button.setIconSize(QSize(32, 32))
+                button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+                button.setFixedSize(105, 74)
+                button.setCheckable(True)
+                button.setAutoExclusive(True)
+                button.setChecked(index == 0)
+                button.clicked.connect(lambda checked, i=index: self.source.setCurrentIndex(i))
+                self.source.currentIndexChanged.connect(
+                    lambda current, i=index, widget=button: widget.setChecked(current == i)
+                )
+                navigation.addWidget(button)
+            navigation.addStretch()
+            root = QVBoxLayout()
+            body.addLayout(root, 1)
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("Find"))
         self.search = QLineEdit()
@@ -2453,15 +2483,41 @@ class SelectLotResultsDialog(QDialog):
         self.search_frame.setLayout(search_row)
         self.search_frame.setVisible(False)
         root.addWidget(self.search_frame)
+        if attach_only:
+            self.columns = ["lot_id", "completed", "status"]
         self.table = QTableWidget(0, len(self.columns))
         self._apply_headers()
+        if attach_only:
+            self.table.setHorizontalHeaderLabels(["Name", "Last Modified", "Status"])
+            self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
-        self.table.cellDoubleClicked.connect(lambda _row, _column: self._open())
+        if not self.saving_lot:
+            self.table.cellDoubleClicked.connect(lambda _row, _column: self._open())
         root.addWidget(self.table, 1)
+        if attach_only:
+            self.wafer_table = QTableWidget(0, 5)
+            self.wafer_table.setHorizontalHeaderLabels(["Slot", "Repeat", "Wafer ID", "Status", "Defect Count"])
+            self.wafer_table.verticalHeader().hide()
+            self.wafer_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            self.wafer_table.setSelectionMode(QAbstractItemView.SingleSelection)
+            self.wafer_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.wafer_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            self.wafer_table.setMaximumHeight(155)
+            self.wafer_table.currentCellChanged.connect(self._wafer_changed)
+            self.wafer_table.cellDoubleClicked.connect(lambda *_: self._open())
+            root.addWidget(self.wafer_table)
+            self.wafer_table.setVisible(not self.saving_lot)
+            name_row = QHBoxLayout()
+            name_row.addWidget(QLabel("Lot Result Name"))
+            self.name_edit = QLineEdit(save_name or "")
+            self.name_edit.setReadOnly(not self.saving_lot)
+            name_row.addWidget(self.name_edit, 1)
+            root.addLayout(name_row)
         self.details = QLabel()
         self.details.setWordWrap(True)
         self.details.setFrameStyle(QFrame.Panel | QFrame.Sunken)
@@ -2470,7 +2526,8 @@ class SelectLotResultsDialog(QDialog):
         buttons = QHBoxLayout()
         path_button = QPushButton("Open Path")
         path_button.clicked.connect(self._open_path)
-        open_button = QPushButton("Open")
+        open_button = QPushButton("Save" if self.saving_lot else "Open")
+        open_button.setDefault(True)
         open_button.clicked.connect(self._open)
         delete = QPushButton("Delete")
         delete.clicked.connect(self._delete)
@@ -2478,11 +2535,16 @@ class SelectLotResultsDialog(QDialog):
         self.review_mode.addItems(["Review Only", "Loaded Wafer", "Inspected Wafer"])
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        buttons.addWidget(delete)
+        if not self.saving_lot:
+            if attach_only:
+                tools.insertWidget(tools.count() - 1, delete)
+            else:
+                buttons.addWidget(delete)
         buttons.addWidget(path_button)
         buttons.addStretch(1)
-        buttons.addWidget(QLabel("Wafer Selection"))
-        buttons.addWidget(self.review_mode)
+        if not attach_only:
+            buttons.addWidget(QLabel("Wafer Selection"))
+            buttons.addWidget(self.review_mode)
         buttons.addWidget(open_button)
         buttons.addWidget(cancel)
         root.addLayout(buttons)
@@ -2517,6 +2579,17 @@ class SelectLotResultsDialog(QDialog):
             haystack = " ".join(str(result.get(key, "")) for key in ("lot_id", "wafer_id", "inspection", "device", "step")).lower()
             if not query or query in haystack:
                 self.results.append(result)
+        if self.attach_only:
+            self.lots = {}
+            for item in self.results:
+                self.lots.setdefault(item.get("lot_id") or item["id"], []).append(item)
+            self.results = [items[0] for items in self.lots.values()]
+            for items in self.lots.values():
+                items.sort(key=lambda item: int(item["slot"]) if str(item.get("slot", "")).isdigit() else 10000)
+            self.wafer_table.setRowCount(0)
+            self.details.clear()
+            if not self.saving_lot:
+                self.name_edit.clear()
         self.table.setRowCount(0)
         for result in self.results:
             row = self.table.rowCount()
@@ -2530,11 +2603,31 @@ class SelectLotResultsDialog(QDialog):
     def _selection_changed(self, row, _column, _previous_row, _previous_column):
         if 0 <= row < len(self.results):
             result = self.results[row]
+            if self.attach_only:
+                if not self.saving_lot:
+                    self.name_edit.setText(result.get("lot_id", ""))
+                self.wafer_table.setRowCount(0)
+                for index, wafer in enumerate(self.lots[result.get("lot_id") or result["id"]]):
+                    self.wafer_table.insertRow(index)
+                    for col, key in enumerate(("slot", "repeat_index", "wafer_id", "status", "defect_count")):
+                        self.wafer_table.setItem(index, col, QTableWidgetItem(str(wafer.get(key, ""))))
+                self.wafer_table.selectRow(0)
+                return
             self.details.setText(
                 f"Device: {result.get('device', '')}    Step: {result.get('step', '')}    "
                 f"Tests: {', '.join(result.get('selected_tests', []))}\n"
                 f"Source: {result.get('source_format', 'Puma Lot Result')}    "
                 f"Path: {result.get('path') or self.store.path.parent}"
+            )
+
+    def _wafer_changed(self, *_args):
+        wafer = self._selected()
+        if wafer:
+            orientation = wafer.get("wafer_orientation")
+            self.details.setText(
+                f"Wafer Orientation: {orientation if orientation is not None else '-'}    "
+                f"Tests: {len(wafer.get('selected_tests') or [])}    Inspection: {wafer.get('inspection', '')}\n"
+                f"Path: {self.store.result_path(wafer['id'])}"
             )
 
     def _search_toggled(self, checked):
@@ -2560,7 +2653,14 @@ class SelectLotResultsDialog(QDialog):
 
     def _selected(self):
         row = self.table.currentRow()
-        return self.results[row] if 0 <= row < len(self.results) else None
+        if not 0 <= row < len(self.results):
+            return None
+        item = self.results[row]
+        if self.attach_only:
+            wafers = self.lots[item.get("lot_id") or item["id"]]
+            index = self.wafer_table.currentRow()
+            return wafers[index] if 0 <= index < len(wafers) else None
+        return item
 
     def _show_info(self):
         result = self._selected()
@@ -2579,11 +2679,12 @@ class SelectLotResultsDialog(QDialog):
         result = self._selected()
         if result is None:
             return
-        path = str(result.get("path") or self.store.path.parent)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        path = (self.store.result_path(result["id"]).parent if self.attach_only
+                else result.get("path") or self.store.path.parent)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _context_menu(self, position):
-        if self._selected() is None:
+        if self.attach_only or self._selected() is None:
             return
         menu = QMenu(self)
         for label, mode in (
@@ -2610,6 +2711,13 @@ class SelectLotResultsDialog(QDialog):
                 QMessageBox.warning(self, "Select Lot Results", "The selected Lot Result file could not be read.")
                 return
             result = full
+        if self.attach_only:
+            if not result.get("defects"):
+                QMessageBox.warning(self, "Select Lot Results", "This wafer has no defect data.")
+                return
+            self.selected_result = deepcopy(result)
+            self.accept()
+            return
         selected = deepcopy(result)
         selected["review_mode"] = mode or self.review_mode.currentText()
         selected["review_recent"] = True
@@ -3453,7 +3561,7 @@ class OpticsSelectorDialog(QDialog):
         self.base_test = QComboBox()
         self.base_test.addItems(self.review_result.get("selected_tests", []) or ["Test 1"])
         self.pixel_size = QComboBox()
-        self.pixel_size.addItems(["SL815", "SL610", "SL425", "SL280"])
+        self.pixel_size.addItems(SCAN_LINES)
         self.illumination = QComboBox()
         self.illumination.addItems(["Oblique", "Normal"])
         self.use_filters = QComboBox()
@@ -10997,16 +11105,16 @@ def _review_optics_pixmap(filename: str, height: int = 20) -> QPixmap:
 def default_review_optics_files() -> dict:
     stamp = "2007/03/07 (Wed) 21:19:22"
     presets = {
-        "DefaultAttemptAlignmentHighMag": ("0.250 (40X)", "BrightField", 20, 100, True, 0.0, 1.0),
+        "DefaultAttemptAlignmentHighMag": (PIXEL_SIZES[2], "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultAttemptAlignmentLowMag": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
-        "DefaultCameraRegistrationHighMag": ("0.500 (20X)", "BrightField", 20, 100, True, 0.0, 1.0),
+        "DefaultCameraRegistrationHighMag": (PIXEL_SIZES[2], "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultCameraRegistrationLowMag": ("2.000 (5X)", "DarkField", 100, 100, True, 0.0, 1.0),
         "DefaultReview": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
-        "DefaultScribeLinesDefinitionHighMag": ("0.250 (40X)", "BrightField", 20, 100, True, 0.0, 1.0),
-        "DefaultSetupHighMag": ("0.250 (40X)", "BrightField", 20, 100, True, 0.0, 1.0),
+        "DefaultScribeLinesDefinitionHighMag": (PIXEL_SIZES[2], "BrightField", 20, 100, True, 0.0, 1.0),
+        "DefaultSetupHighMag": (PIXEL_SIZES[2], "BrightField", 20, 100, True, 0.0, 1.0),
         "DefaultSetupLowMag": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
         "PumaDefaultReview": ("1.000 (10X)", "BrightField", 20, 100, True, 0.0, 1.0),
-        "PumaDefaultSetupHighMag": ("0.250 (40X)", "BrightField", 10, 100, True, 0.0, 1.0),
+        "PumaDefaultSetupHighMag": (PIXEL_SIZES[2], "BrightField", 10, 100, True, 0.0, 1.0),
         "PumaDefaultSetupLowMag": ("2.000 (5X)", "BrightField", 20, 100, True, 0.0, 1.0),
     }
     files = {}
@@ -11392,6 +11500,7 @@ class ReviewWorkspace(QDialog):
         current_recipe=None,
         snapshot_mode=False,
         snapshot_update_callback=None,
+        setup_review=False,
         parent=None,
     ):
         super().__init__(parent)
@@ -11410,7 +11519,8 @@ class ReviewWorkspace(QDialog):
                 "selected_tests": [],
             }
         self.result = deepcopy(result)
-        self._review_lot_ready = self.result.get("source_format") == "KLARF"
+        self.setup_review = setup_review
+        self._review_lot_ready = setup_review or self.result.get("source_format") == "KLARF"
         self.store = store
         self.current_recipe = current_recipe
         if (
@@ -13665,7 +13775,14 @@ class ReviewWorkspace(QDialog):
         self._publish_selection()
 
     def _mark_selected(self, marked):
-        targets = self.selected_ids or ({self.selected_id} if self.selected_id is not None else set())
+        if self.setup_review:
+            # Review focuses the first row automatically. Focus alone is not a DOI selection.
+            targets = self.selected_ids.intersection(d.get("id") for d in self.visible_defects)
+            if not targets:
+                self.status.setText("Select defects on the map or in the grid before marking.")
+                return
+        else:
+            targets = self.selected_ids or ({self.selected_id} if self.selected_id is not None else set())
         for defect in self.result.get("defects", []):
             if defect.get("id") in targets:
                 defect["marked"] = marked
@@ -14511,16 +14628,25 @@ class ReviewWorkspace(QDialog):
         self._assign_manual_class(code, targets)
 
     def _grid_id_clicked(self, row, column):
-        if self._loading or "id" not in self.grid_columns or column != self.grid_columns.index("id"):
+        if self._loading or not 0 <= row < len(self.visible_defects):
             return
-        if not (0 <= row < len(self.visible_defects)):
+        id_column = "id" in self.grid_columns and column == self.grid_columns.index("id")
+        if not id_column and not self.setup_review:
             return
+        defect = self.visible_defects[row]
         modifiers = QApplication.keyboardModifiers()
         if modifiers & Qt.ShiftModifier and self._grid_anchor is not None:
             self._select_grid_range(self._grid_anchor, row)
         else:
             self._grid_anchor = row
-        defect = self.visible_defects[row]
+            if self.setup_review:
+                if modifiers & Qt.ControlModifier:
+                    self._toggle_selected_id(defect["id"])
+                else:
+                    self.selected_ids = {defect["id"]}
+                    self._publish_selection()
+        if not id_column:
+            return
         self.review_optics_state["stage_connected"] = True
         self.review_optics_state["stage_x"] = float(defect.get("x", 0.0))
         self.review_optics_state["stage_y"] = float(defect.get("y", 0.0))
@@ -14792,7 +14918,10 @@ class ReviewWorkspace(QDialog):
     def _map_clicked(self, px, py):
         nearest = self.wafer_map._nearest_defect(px, py)
         if nearest is not None:
-            self._select_id(nearest.get("id"))
+            if self.setup_review:
+                self._map_double_clicked(nearest["id"])
+            else:
+                self._select_id(nearest.get("id"))
 
     def _map_double_clicked(self, defect_id):
         mode = self.selection_mode.currentText()
@@ -14801,6 +14930,9 @@ class ReviewWorkspace(QDialog):
             return
         if "Die" in mode or "Reticle" in mode:
             self._apply_feature_selection(self._ids_on_feature(defect, mode))
+            return
+        if self.setup_review:
+            self._apply_feature_selection([defect_id])
             return
         self._select_id(defect_id, select_row=True)
         if mode.startswith("Deselect"):
@@ -14838,7 +14970,8 @@ class ReviewWorkspace(QDialog):
             self.selected_ids.discard(defect.get("id"))
             self._publish_selection()
             return
-        self._toggle_selected_id(defect.get("id"))
+        if not self.setup_review:
+            self._toggle_selected_id(defect.get("id"))
 
     def _apply_feature_selection(self, identifiers):
         deselect = self.selection_mode.currentText().startswith("Deselect")

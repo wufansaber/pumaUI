@@ -1707,7 +1707,7 @@ class LotPlanTests(unittest.TestCase):
                 return QDialog.Accepted
 
         def choose_parameters(dialog):
-            dialog.pixel_size.setCurrentText("SL8685")
+            dialog.pixel_size.setCurrentText("sL945")
             dialog.channel.setCurrentText("1 (Left)")
             return QDialog.Accepted
 
@@ -1756,7 +1756,7 @@ class LotPlanTests(unittest.TestCase):
             self.assertTrue(first._recover_startup_failure())
         question.assert_not_called()
         captured = first.setup["temporary_alignment_captured"]
-        self.assertEqual(captured["pixel_size"], "SL8685")
+        self.assertEqual(captured["pixel_size"], "sL945")
         self.assertEqual(captured["channel"], "1 (Left)")
         self.assertEqual(captured["optics_to_use"], "User defined")
         self.assertTrue(captured["keep_old_wafer_center"])
@@ -1768,7 +1768,7 @@ class LotPlanTests(unittest.TestCase):
         self.assertEqual(recipe["alignment"], stored)
         lot_result = {"status": "Complete", "inspection": "Temporary"}
         first._append_result(lot_result)
-        self.assertEqual(lot_result["temporary_alignment"]["pixel_size"], "SL8685")
+        self.assertEqual(lot_result["temporary_alignment"]["pixel_size"], "sL945")
         self.assertEqual(lot_result["temporary_alignment"]["alignment"]["site_coordinates"], [[1.0, 2.0], [3.0, 4.0]])
 
         second = RunStatusDialog(recipe, deepcopy(setup), auto_start=False)
@@ -1778,7 +1778,7 @@ class LotPlanTests(unittest.TestCase):
         ):
             self.assertTrue(second._recover_startup_failure())
         self.assertTrue(second.setup["manual_recovery"]["temporary_alignment"])
-        self.assertEqual(second.setup["temporary_alignment"]["pixel_size"], "SL8685")
+        self.assertEqual(second.setup["temporary_alignment"]["pixel_size"], "sL945")
         self.assertIn("Temporary alignment applied", second.message.text())
         self.assertEqual(recipe["alignment"], stored)
 

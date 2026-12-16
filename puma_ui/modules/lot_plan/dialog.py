@@ -68,6 +68,25 @@ def normalized_lot_plan_state(state: dict | None, test_names=None) -> dict:
     return result
 
 
+def update_lot_plan_tests(plan, original_names, tests):
+    """Keep wafer assignments and repeat counts attached to their original test slots."""
+    rename = {old: test["name"] for old, test in zip(original_names, tests)
+              if old is not None and test.get("mode") != "No Test"}
+    names = [test["name"] for test in tests if test.get("mode") != "No Test"]
+    result = deepcopy(plan)
+    result["assignments"] = {
+        slot: [rename[name] for name in assigned if name in rename]
+        for slot, assigned in (plan.get("assignments") or {}).items()
+    }
+    counts = {}
+    for key, count in (plan.get("repeat_counts") or {}).items():
+        slot, _, name = key.partition(":")
+        if name in rename:
+            counts[f"{slot}:{rename[name]}"] = count
+    result["repeat_counts"] = counts
+    return normalized_lot_plan_state(result, names)
+
+
 def validate_lot_plan(state: dict) -> list[str]:
     errors = []
     assigned = sum(len(names) for names in state.get("assignments", {}).values())

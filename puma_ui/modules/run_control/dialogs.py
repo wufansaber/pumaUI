@@ -57,6 +57,7 @@ from ..wafer_alignment.dialogs import (
 )
 from ..lot_plan import lot_plan_runtime_permissions
 from .models import (
+    scan_progress,
     apply_high_defect_abort,
     default_job,
     default_run_setup,
@@ -1043,6 +1044,7 @@ class RunStatusDialog(QDialog):
         self.print_jobs = []
         self.print_notices = []
         self._printed_tests = set()
+        self.blank_wafer = (recipe.get("wafer_properties") or {}).get("type") == "Blank"
         self._run_log_printed = False
         self.results = []
         self.progress_value = 0
@@ -1102,9 +1104,9 @@ class RunStatusDialog(QDialog):
         self.test_information.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.test_information.verticalHeader().setVisible(False)
         selected_tests = set(setup.get("selected_tests") or [])
-        for test in recipe.get("tests", []):
-            name = test.get("name", "Test")
-            if selected_tests and name not in selected_tests:
+        for index, test in enumerate(recipe.get("tests", []), 1):
+            name = test.get("name", f"Test {index}")
+            if test.get("mode") == "No Test" or (selected_tests and name not in selected_tests):
                 continue
             chain = (test.get("nef") or {}).get("classifiers") or []
             ido_active = bool(
@@ -1137,7 +1139,7 @@ class RunStatusDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         root.addWidget(self.progress)
-        self.message = QLabel("Preparing wafer and alignment...")
+        self.message = QLabel("Preparing wafer..." if self.blank_wafer else "Preparing wafer and alignment...")
         root.addWidget(self.message)
         self.defects = QLabel("Defects detected: 0")
         root.addWidget(self.defects)
@@ -1302,13 +1304,15 @@ class RunStatusDialog(QDialog):
     def _advance(self):
         if self.paused or self.finished:
             return
-        self.progress_value = min(100, self.progress_value + 4)
+        names = self._inspection_test_names()
+        step = 4 if self.progress_value < 16 else max(1, 4 // max(1, len(names)))
+        self.progress_value = min(100, self.progress_value + step)
         self.progress.setValue(self.progress_value)
         estimated = int((56 + self.current_repeat * 17) * self.progress_value / 100)
         self.defects.setText(f"Defects detected: {estimated}")
         if self.progress_value >= 16 and not self.failure_checked:
             self.failure_checked = True
-            if not self._recover_startup_failure():
+            if not self.blank_wafer and not self._recover_startup_failure():
                 return
         if self.progress_value >= 16 and self.pending_abort:
             if self.pending_complete_tests and self.progress_value < 100:
@@ -1323,13 +1327,14 @@ class RunStatusDialog(QDialog):
             self.pending_pause = False
             self.paused = True
             self.pause_button.setText("Continue")
-            self.message.setText("Alignment completed; run paused by operator.")
+            self.message.setText("Wafer loaded; run paused by operator." if self.blank_wafer else "Alignment completed; run paused by operator.")
             self._append_log(self.message.text())
             return
         if self.progress_value < 16:
-            self.message.setText("Loading and aligning wafer...")
-        elif self.progress_value < 88:
-            self.message.setText("Swathing wafer and collecting defects...")
+            self.message.setText("Loading wafer..." if self.blank_wafer else "Loading and aligning wafer...")
+        elif names and (len(names) > 1 or self.progress_value < 88) and self.progress_value < 100:
+            index, _ = scan_progress(self.progress_value, len(names))
+            self.message.setText(f"Scan {index+1}/{len(names)} - {names[index]}: collecting defects...")
         else:
             self.message.setText("Applying wafer post processing...")
         if self.progress_value in (16, 40, 64, 88):
@@ -1446,7 +1451,7 @@ class RunStatusDialog(QDialog):
             self.pending_pause = not self.pending_pause
             self.pause_button.setText("Pause Pending" if self.pending_pause else "Pause")
             self.message.setText(
-                "Pause requested; alignment will complete first."
+                "Pause requested; loading will complete first." if self.blank_wafer else "Pause requested; alignment will complete first."
                 if self.pending_pause else "Pause request cancelled."
             )
             self._append_log(self.message.text())
@@ -1513,7 +1518,7 @@ class RunStatusDialog(QDialog):
             return
         if self.progress_value < 16:
             self.pending_abort = selection
-            self.message.setText("Cancel requested; alignment will complete first.")
+            self.message.setText("Cancel requested; loading will complete first." if self.blank_wafer else "Cancel requested; alignment will complete first.")
             self._append_log(self.message.text())
             return
         self._apply_abort_selection(selection)

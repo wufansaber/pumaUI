@@ -256,7 +256,7 @@ class ManualChapterTenReviewTests(unittest.TestCase):
         warning.assert_called_once()
         QTest.mouseClick(tab_bar, Qt.LeftButton, Qt.NoModifier, tab_bar.tabRect(1).center())
         process_events()
-        select_combo(dialog.pixel_size, "SL425")
+        select_combo(dialog.pixel_size, "sL945")
         select_combo(dialog.illumination, "Normal")
         click(visible_button(dialog, "Add Optics Mode"))
         self.assertEqual(dialog.mode_table.rowCount(), 1)

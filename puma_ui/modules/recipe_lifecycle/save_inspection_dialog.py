@@ -255,9 +255,10 @@ class SaveInspectionDialog(OpenInspectionRecipeDialog):
         details = [reasons] if isinstance(reasons, str) else list(reasons)
         alignment = recipe.get("alignment") or {}
         layout = recipe.get("wafer_map") or {}
-        if layout.get("die_corner_adjustment_required"):
+        blank = (recipe.get("wafer_properties") or {}).get("type") == "Blank"
+        if not blank and layout.get("die_corner_adjustment_required"):
             details.append("Adjust Die Corner in Wafer Map.")
-        if alignment.get("derivative_origin_reselection_required") and not alignment.get("derivative_origin_reselected"):
+        if not blank and alignment.get("derivative_origin_reselection_required") and not alignment.get("derivative_origin_reselected"):
             details.append("Reselect the alignment site or die origin.")
         if str(recipe.get("status")).lower() == "incomplete":
             if (recipe.get("wafer_properties") or {}).get("type") != "Blank":

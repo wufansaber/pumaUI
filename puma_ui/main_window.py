@@ -7,6 +7,7 @@ import shutil
 import time
 from typing import List, Tuple
 
+from .machine_profile import DEFAULT_SCAN_LINE, UI_VERSION
 from .config import MAIN_WINDOW_FRACTION
 from .demo_content import (
     ensure_demo_recipe,
@@ -27,7 +28,7 @@ from .modules.inspection_tests.fourier import fourier_channel_training_score
 from .modules.inspection_tests.light_training import light_channel_metrics
 from .modules.die_grid import InspectionGrid, inspection_layout
 from .modules.inspection_tests.sample_plan import inspectable_die_count, paint_sample_grid
-from .modules.lot_plan import LotPlanDialog
+from .modules.lot_plan import LotPlanDialog, update_lot_plan_tests, validate_lot_plan
 from .modules.results_review import (
     KlarfMatchDialog,
     ReviewWorkspace,
@@ -56,6 +57,7 @@ from .modules.run_control import (
     temporary_alignment_enabled,
     run_reference_results,
 )
+from .modules.run_control.models import machine_setup_errors, scan_progress
 from .modules.run_control.setup_view import (
     RunCommandPage,
     SetupRunLotSummary,
@@ -697,14 +699,17 @@ class PumaMainWindow(QMainWindow):
         self.window_buttons = WindowCaptionButtons(self, self)
         self.menuBar().setCornerWidget(self.window_buttons, Qt.TopRightCorner)
         self.window_buttons.sync()
+        self._caption_timer = QTimer(self)
+        self._caption_timer.setSingleShot(True)
+        self._caption_timer.timeout.connect(self.window_buttons.sync)
 
     def changeEvent(self, event):  # noqa: N802 - Qt override
         super().changeEvent(event)
-        buttons = getattr(self, "window_buttons", None)
-        if buttons is not None:
+        timer = getattr(self, "_caption_timer", None)
+        if timer is not None:
             # Deferred: resizing the menu bar corner widget while Windows is
             # still dispatching the window-state change aborts the process.
-            QTimer.singleShot(0, buttons.sync)
+            timer.start(0)
 
     def _resize_for_screen(
         self,
@@ -1184,7 +1189,8 @@ class PumaMainWindow(QMainWindow):
             lambda: QMessageBox.information(
                 self,
                 "About Puma 9980 UI Simulator",
-                "Training simulator based on the Puma 9980 v9.8.306 user manual. "
+                f"Puma 9980 training simulator  |  Target UI {UI_VERSION}\n"
+                "Workflow reference: v9.8.306 user manual. "
                 "Equipment motion, optics, inspection, and factory communication are simulated.",
             ),
         )
@@ -2389,7 +2395,7 @@ class PumaMainWindow(QMainWindow):
             toolbar,
             "rotate_wafer",
             "Rotate Wafer: rotate the wafer to the specified test orientation.",
-            self.open_wafer_handling,
+            self._rotate_selected_test,
         )
         self.setup_toolbar_actions = [
             self.run_wafer_button.toolbar_action,
@@ -2975,7 +2981,7 @@ class PumaMainWindow(QMainWindow):
             [
                 ("Creation Time", "2011-03-31 23:49:06"),
                 ("Last Modification", "2011-09-01 09:27:57"),
-                ("Software Version", "9.7.064"),
+                ("Software Version", UI_VERSION),
                 ("History Log", ""),
             ],
         )
@@ -3077,7 +3083,7 @@ class PumaMainWindow(QMainWindow):
             if title == "Alignment":
                 tip += ". Available after a wafer is loaded. Blank wafers skip alignment."
             elif title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
-                tip += ". Available after the wafer is loaded and aligned."
+                tip += ". Patterned wafers must be loaded and aligned."
             label.setToolTip(tip)
             if context is not None:
                 self.overview_action_labels[(title, context["index"])] = label
@@ -3199,7 +3205,7 @@ class PumaMainWindow(QMainWindow):
             1,
             "Inspection Optics",
             [
-                ("Magnification\n(Pixel Size)", "SL815"),
+                ("Magnification\n(Pixel Size)", DEFAULT_SCAN_LINE),
                 ("Focus Offset", "0 um"),
                 ("Polarization", "P-POL"),
                 ("Incidence Angle", "Oblique"),
@@ -3889,6 +3895,12 @@ class PumaMainWindow(QMainWindow):
             "padding: 1px 12px;"
         )
         row.addWidget(self.inspection_status_label, 1)
+        self.attached_lot_label = QLabel()
+        self.attached_lot_label.setTextFormat(Qt.PlainText)
+        self.attached_lot_label.setStyleSheet(self.inspection_status_label.styleSheet())
+        self.attached_lot_label.setMaximumWidth(300)
+        self.attached_lot_label.hide()
+        row.addWidget(self.attached_lot_label)
 
         self.wafer_status_symbol = QLabel()
         self.wafer_status_symbol.setFixedSize(24, 24)
@@ -4599,7 +4611,10 @@ class PumaMainWindow(QMainWindow):
         if result == QDialog.Accepted and dialog.result_recipe:
             if (dialog.result_recipe.get("wafer_map") or {}).get("die_corner_adjustment_required"):
                 self._discard_geometry_pages(include_map=True)
+                self._detach_defect_data_for_geometry_change(dialog.result_recipe)
                 self._store_active_orientation_setup(dialog.result_recipe)
+            elif dialog.result_recipe.get("tests") != self.current_recipe.get("tests"):
+                self._discard_geometry_pages()
             self._set_current_recipe(dialog.result_recipe, message="Recipe components inserted; save required")
 
     def _discard_geometry_pages(self, *, include_map=False):
@@ -4653,6 +4668,7 @@ class PumaMainWindow(QMainWindow):
 
     def _set_current_recipe(self, recipe: dict, *, message: str = ""):
         self.current_recipe = dict(recipe)
+        self._show_attached_lot(self.current_recipe.get("defect_data"))
         self._apply_recipe_to_overview(self.current_recipe)
         self._refresh_home_status()
         inspection_name = self.current_recipe.get("inspection") or "New"
@@ -4718,7 +4734,7 @@ class PumaMainWindow(QMainWindow):
                 and wafer_setup_ready
             )
         )
-        self._run_setup_ready = run_ready and die_corner_ready
+        self._run_setup_ready = run_ready and (wafer_type == "Blank" or die_corner_ready)
         self.setup_run_button.setEnabled(True)
         self.run_wafer_button.setEnabled(True)
         self.review_wafer_button.setEnabled(True)
@@ -4763,6 +4779,8 @@ class PumaMainWindow(QMainWindow):
 
     def _effective_wafer_map_state(self, recipe=None):
         recipe = recipe or self.current_recipe
+        if (recipe.get("wafer_properties") or {}).get("type") == "Blank":
+            return {}
         wafer_map = dict(recipe.get("wafer_map") or {})
         if recipe is not self.current_recipe:
             return wafer_map
@@ -4772,6 +4790,46 @@ class PumaMainWindow(QMainWindow):
             if live_state:
                 wafer_map.update(dict(live_state))
         return wafer_map
+
+    def _test_stage_orientation(self, recipe):
+        runtime = self.wafer_runtime_state
+        if runtime.get("wafer_loaded") and runtime.get("required_orientation") not in (None, ""):
+            return self._orientation_label(runtime["required_orientation"])
+        return self._orientation_label(self._active_orientation_key(recipe))
+
+    def _rotate_selected_test(self):
+        page = self.workspace_stack.currentWidget()
+        if isinstance(page, TestsSetupDialog):
+            page._refresh_external_wafer_context()
+            page.rotate_to_current_test()
+        else:
+            self.open_wafer_handling()
+
+    def _rotate_for_test(self, orientation):
+        target = str(self._orientation_degrees(orientation))
+        recipe = self.current_recipe
+        if target != self._active_orientation_key(recipe):
+            # An open geometry editor belongs to the old orientation. Never apply its
+            # pending edits to the new profile or silently discard them.
+            for key in ("alignment", "wafer_map"):
+                page = self.workspace_pages.get(key)
+                if getattr(page, "changed", False) or getattr(page, "alignment_result", None):
+                    QMessageBox.warning(
+                        self, "Rotate Wafer",
+                        "Finish or cancel pending Alignment or Wafer Map edits before rotating the wafer.",
+                    )
+                    return False
+            for key in ("alignment", "wafer_map"):
+                page = self.workspace_pages.pop(key, None)
+                if page is not None:
+                    self.workspace_stack.removeWidget(page)
+                    page.deleteLater()
+            self._switch_orientation_setup(recipe, target)
+        recipe["active_setup_orientation"] = target
+        self._reset_wafer_alignment(recipe)
+        self._refresh_wafer_status()
+        self._set_current_recipe(recipe, message=f"Wafer rotated to {self._orientation_label(target)}.")
+        return True
 
     def _test_development_context(self, recipe=None):
         recipe = recipe or self.current_recipe
@@ -4800,16 +4858,27 @@ class PumaMainWindow(QMainWindow):
             )
         )
         if wafer.get("type", "Patterned") == "Blank":
-            ready = False
-        elif self._recipe_loaded_from_library:
+            layout = inspection_layout(recipe)
+            return {
+                "stage_orientation": self._test_stage_orientation(recipe),
+                "wafer_loaded": bool(self.wafer_runtime_state.get("wafer_loaded")),
+                "wafer_aligned": False,
+                "wafer_geometry_defined": False,
+                "wafer_map": layout,
+                "die_size_um": (layout["diameter_um"], layout["diameter_um"]),
+                "defect_data": {},
+            }
+        if self._recipe_loaded_from_library:
             ready = configured_in_session and runtime_ready
         else:
             ready = configured_in_session or runtime_ready
         return {
+            "stage_orientation": self._test_stage_orientation(recipe),
             "wafer_loaded": ready,
             "wafer_aligned": ready,
             "wafer_geometry_defined": geometry_ready,
             "wafer_map": inspection_layout({**recipe, "wafer_map": wafer_map}),
+            "defect_data": recipe.get("defect_data") or {},
             "die_size_um": (
                 float(wafer_map.get("die_pitch_width") or 5100.0),
                 float(wafer_map.get("die_pitch_height") or 16600.0),
@@ -4862,17 +4931,28 @@ class PumaMainWindow(QMainWindow):
         self.statusBar().showMessage("Wafer", 3000)
         return self.wafer_drawer
 
+    def _show_attached_lot(self, data):
+        data = data or {}
+        name = data.get("name") or data.get("lot_id") or ""
+        self.attached_lot_label.setText(name)
+        self.attached_lot_label.setToolTip(f"{name}    Wafer: {data.get('wafer_id', '')}")
+        self.attached_lot_label.setVisible(bool(name))
+
     def open_select_defect_data(self):
         dialog = SelectDefectDataDialog(self.current_recipe.get("defect_data"), self)
+        dialog.on_attachment_changed = self._show_attached_lot
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if result != QDialog.Accepted:
+            self._show_attached_lot(self.current_recipe.get("defect_data"))
         if result == QDialog.Accepted and dialog.changed:
-            self.current_recipe["defect_data"] = dict(dialog.attached_data)
+            self._replace_defect_data(self.current_recipe, dialog.attached_data)
             self.current_recipe["dirty"] = True
             attached = dialog.attached_data.get("name", "None") if dialog.attached_data else "None"
             self._set_current_recipe(
                 self.current_recipe,
                 message=f"Attached defect data: {attached}; save required",
             )
+        dialog.deleteLater()
         return False
 
     def open_tests_setup(
@@ -4909,15 +4989,15 @@ class PumaMainWindow(QMainWindow):
         dialog = TestsSetupDialog(
             self.current_recipe.get("tests", []),
             wafer_type=wafer.get("type", "Patterned"),
-            wafer_orientation=self._orientation_label(
-                self._active_orientation_key(self.current_recipe)
-            ),
+            wafer_orientation=self._current_wafer_properties()["orientation"],
+            stage_orientation=development_context["stage_orientation"],
+            rotate_stage=self._rotate_for_test,
             inner_die_defined=bool(wafer_map.get("inner_die_defined", False)),
-            wafer_loaded=development_wafer_ready,
+            wafer_loaded=development_context["wafer_loaded"],
             wafer_aligned=development_wafer_ready,
             wafer_geometry_defined=development_context["wafer_geometry_defined"],
             die_size_um=development_context["die_size_um"],
-            defect_data=self.current_recipe.get("defect_data"),
+            defect_data=development_context["defect_data"],
             wafer_context_provider=self._test_development_context,
             initial_module=initial_module,
             initial_test_index=(
@@ -4970,15 +5050,18 @@ class PumaMainWindow(QMainWindow):
 
     def _apply_tests_setup(self, dialog):
         self.selected_test_index = dialog.current_test
-        if getattr(dialog, "stage_rotation_performed", False):
-            target_orientation = str(self._orientation_degrees(dialog.stage_orientation))
-            self._switch_orientation_setup(self.current_recipe, target_orientation)
-            self.wafer_runtime_state["required_orientation"] = target_orientation
-            self.wafer_runtime_state["wafer_aligned"] = False
+        if getattr(dialog, "stage_rotation_performed", False) and not getattr(dialog, "rotate_stage", None):
+            if not self._rotate_for_test(dialog.stage_orientation):
+                return
         if dialog.result_tests is not None:
             previous_tests = self.current_recipe.get("tests", [])
             self.current_recipe["tests"] = dialog.result_tests
-            if dialog.changed or dialog.result_tests != previous_tests:
+            plan = self.current_recipe.get("lot_plan")
+            if plan and hasattr(dialog, "original_names") and previous_tests != dialog.result_tests:
+                updated = update_lot_plan_tests(plan, dialog.original_names, dialog.result_tests)
+                self.current_recipe["lot_plan"] = updated
+                self.current_recipe["lot_plan_valid"] = not validate_lot_plan(updated)
+            if dialog.changed or dialog.result_tests != previous_tests or not self.current_recipe.get("test_setup_valid"):
                 self.current_recipe["dirty"] = True
                 defined = [test for test in dialog.result_tests if test.get("mode") != "No Test"]
                 invalid = [test for test in defined if test.get("status") != "Valid"]
@@ -5123,6 +5206,8 @@ class PumaMainWindow(QMainWindow):
                 "Switch to Online/Local in Tools > SECS."
             )
         if not getattr(self, "_run_setup_ready", False):
+            if (self.current_recipe.get("wafer_properties") or {}).get("type") == "Blank":
+                return "Complete inspection test validation before running."
             return "Complete wafer alignment, wafer map, and inspection test validation before running."
         return ""
 
@@ -5209,9 +5294,9 @@ class PumaMainWindow(QMainWindow):
                 runtime["selected_port"] = runtime.get("selected_port") or 1
             recipe = shown
         summary = self._setup_run_live_summary(recipe)
-        swath = inspecting_swath(getattr(active, "progress_value", 0)) if running else 0
+        swath = summary.get("scan_swath", 0) if running else 0
         setup = recipe.get("run_setup") or {}
-        plan = self._setup_run_sample_plan(recipe)
+        plan = self._setup_run_sample_plan(recipe, summary.get("scan_test"))
         signature = (
             running,
             bool(getattr(active, "paused", False)) if running else False,
@@ -5275,21 +5360,25 @@ class PumaMainWindow(QMainWindow):
             names = []
             if hasattr(active, "_inspection_test_names"):
                 names = [name for name in active._inspection_test_names() if name]
-            if names and progress >= 16:
-                test_index = min(len(names), max(1, int((progress - 16) * len(names) / 84) + 1))
-            else:
-                test_index = 1 if names else ""
+            index, local_progress = scan_progress(progress, len(names))
+            test_index = index + 1 if names else ""
+            active_name = names[index] if names else None
             job = getattr(self, "_job_scan", None) or {}
             prior = int(job.get("lot_defects") or 0)
             self._active_scan_defects(active)
             scanned = getattr(self, "_scan_result", None) or {}
-            swath = inspecting_swath(progress)
+            swath = inspecting_swath(local_progress)
             minimum_y = 2.0 if swath <= 0 else 1 - 2 * ((min(31, swath) - 0.5) / 31)
+            completed = set(names[:index])
+            visible_defects = [
+                defect for defect in scanned.get("defects") or []
+                if defect.get("test") in completed or (
+                    defect.get("test") == active_name and float(defect.get("y", 0)) >= minimum_y
+                )
+            ]
             stats = lot_wafer_statistics(
-                scanned.get("defects") or [],
-                scanned.get("selected_tests") or names,
+                visible_defects, scanned.get("selected_tests") or names,
                 getattr(active, "recipe", None) or recipe,
-                minimum_y=minimum_y,
             )
             started = getattr(active, "_repeat_started", None)
             elapsed = format_elapsed(time.monotonic() - started) if started is not None else "00:00:00"
@@ -5323,7 +5412,9 @@ class PumaMainWindow(QMainWindow):
             summary.update(
                 lot=prior + visible,
                 wafer=visible,
-                test=visible,
+                test=stats["test_defects"][index] if index < len(stats["test_defects"]) else 0,
+                scan_test=active_name,
+                scan_swath=swath,
                 slot_defects=visible,
                 passed=int(job.get("passed") or 0),
                 failed=int(job.get("failed") or 0),
@@ -5341,7 +5432,10 @@ class PumaMainWindow(QMainWindow):
                 wafer_time=elapsed,
                 wafers=held_rows,
                 scheduled_slots=held_summary.get("scheduled_slots") or [],
-                progress_message=inspecting_status_message(progress),
+                progress_message=(
+                    (f"Scan {index + 1}/{len(names)} - {active_name}   " if len(names) > 1 and swath else "")
+                    + inspecting_status_message(local_progress)
+                ),
             )
             return summary
         held = getattr(self, "_queue_run_summary", None)
@@ -5538,13 +5632,17 @@ class PumaMainWindow(QMainWindow):
                 repeat_index=getattr(active, "current_repeat", 1),
             )
             self._scan_result = result
-            self._scan_defect_points = [
-                (float(defect.get("x", 0.0)), float(defect.get("y", 0.0)))
-                for defect in result.get("defects") or []
-                if isinstance(defect, dict)
-            ]
+            self._scan_points_by_test = {}
+            for defect in result.get("defects") or []:
+                self._scan_points_by_test.setdefault(defect["test"], []).append(
+                    (float(defect.get("x", 0.0)), float(defect.get("y", 0.0)))
+                )
             self._scan_defect_key = key
-        return getattr(self, "_scan_defect_points", [])
+        names = (getattr(self, "_scan_result", None) or {}).get("selected_tests") or []
+        if not names:
+            return getattr(self, "_scan_defect_points", [])
+        index, _ = scan_progress(getattr(active, "progress_value", 0), len(names))
+        return self._scan_points_by_test.get(names[index], [])
 
     def _pause_setup_run(self):
         dialog = getattr(self, "active_run_dialog", None)
@@ -5590,7 +5688,7 @@ class PumaMainWindow(QMainWindow):
         except ValueError:
             return 300.0
 
-    def _setup_run_sample_plan(self, recipe):
+    def _setup_run_sample_plan(self, recipe, test_name=None):
         tests = [
             test for test in (recipe or {}).get("tests") or []
             if isinstance(test, dict) and test.get("mode") != "No Test"
@@ -5598,7 +5696,8 @@ class PumaMainWindow(QMainWindow):
         selected = next(
             (
                 test for test in tests
-                if str(test.get("name") or "").replace(" ", "").lower() == "test1"
+                if (test.get("name") == test_name if test_name else
+                    str(test.get("name") or "").replace(" ", "").lower() == "test1")
             ),
             tests[0] if tests else None,
         )
@@ -5974,10 +6073,11 @@ class PumaMainWindow(QMainWindow):
                 if box.clickedButton() is not retry:
                     return
         wafer_ids = imported.get("wafer_ids") or [imported.get("wafer_id", "ImportedWafer")]
-        wafer_dialog = SelectImportedWaferDialog(wafer_ids, self)
+        wafer_dialog = SelectImportedWaferDialog(wafer_ids, self, result=imported)
         if (wafer_dialog.exec() if hasattr(wafer_dialog, "exec") else wafer_dialog.exec_()) != QDialog.Accepted:
             return
         imported["wafer_id"] = wafer_dialog.selected_wafer
+        imported["slot"] = imported.get("wafer_slots", {}).get(wafer_dialog.selected_wafer, "")
         imported["defects"] = [
             defect for defect in imported.get("defects", [])
             if not defect.get("wafer_id") or defect.get("wafer_id") == wafer_dialog.selected_wafer
@@ -6185,11 +6285,15 @@ class PumaMainWindow(QMainWindow):
             plan = plan[:1]
         for item in plan:
             source = by_id[item["recipe_id"]]
-            pending = (source.get("wafer_map") or {}).get("die_corner_adjustment_required")
+            pending = self._effective_wafer_map_state(source).get("die_corner_adjustment_required")
             if source.get("id") == self.current_recipe.get("id"):
                 pending = pending or self._effective_wafer_map_state().get("die_corner_adjustment_required")
             if pending:
                 QMessageBox.warning(self, "Run", "Adjust Die Corner and save the recipe before running this inspection.")
+                return []
+            issues = machine_setup_errors(source, item["selected_tests"])
+            if issues:
+                QMessageBox.warning(self, "Run", source.get("inspection", "") + "\n" + "\n".join(issues))
                 return []
         self._run_surface = "run_commands"
         self._ensure_run_command_page()
@@ -7359,8 +7463,11 @@ class PumaMainWindow(QMainWindow):
                     saved, event="Save Rotated Inspection",
                     detail=f"Wafer orientation changed to {degrees} degrees",
                 )
+                self._discard_geometry_pages(include_map=True)
                 self._set_current_recipe(saved, message=f"Saved rotated inspection {saved['inspection']}")
                 return False
+            if type_changed:
+                self._discard_geometry_pages(include_map=True)
             self._set_current_recipe(updated, message="Updated wafer properties; save required")
         return False
 
@@ -7766,6 +7873,8 @@ class PumaMainWindow(QMainWindow):
             ready=die_ready,
             invalid=geometry_invalid,
         )
+        if blank_wafer:
+            alignment_status = die_status = map_status = "Valid"
         wafer_status = "valid" if recipe.get("status") == "Valid" and stored_wafer_properties else "incomplete"
         if hasattr(self, "load_save_status_combo"):
             combo_index = self.load_save_status_combo.findText(str(load_save_status or "Incomplete"))
@@ -7805,6 +7914,8 @@ class PumaMainWindow(QMainWindow):
 
     def _guard_loaded_aligned_link(self, title: str, callback):
         def open_link(*_args, title=title, callback=callback):
+            if (self.current_recipe.get("wafer_properties") or {}).get("type") == "Blank":
+                return callback()
             if not self._wafer_is_loaded_and_aligned():
                 self.statusBar().showMessage(
                     f"Load and align the wafer before opening {title}."
@@ -8154,6 +8265,18 @@ class PumaMainWindow(QMainWindow):
         else:
             group_count = "-"
         context["care_area_group_count"].setText(str(group_count))
+        blank = (self.current_recipe.get("wafer_properties") or {}).get("type") == "Blank"
+        if present and blank and not care_areas.get("groups"):
+            context["care_area_border"].setText("-")
+            context["care_area_group_count"].setToolTip("Optional. The entire wafer is used by default.")
+        else:
+            context["care_area_group_count"].setToolTip("")
+        if present and blank and "selected_count" not in sample_plan:
+            context["sample_plan_label"].setText("Entire Wafer")
+            context["sample_plan_dies"].setText("-")
+            context["sample_plan_preview"].grid = None
+            context["sample_plan_preview"].update()
+            return
         context["sample_plan_label"].setText(
             str(sample_plan.get("inspection_type", "-") if present else "-")
         )
@@ -8225,13 +8348,10 @@ class PumaMainWindow(QMainWindow):
     def _active_orientation_key(self, recipe=None):
         recipe = recipe or self.current_recipe
         value = recipe.get("active_setup_orientation")
-        if value is None:
-            value = self.wafer_runtime_state.get(
-                "required_orientation",
-                (recipe.get("wafer_properties") or {}).get(
-                    "orientation", "Down (180 deg.)"
-                ),
-            )
+        if value in (None, ""):
+            value = (recipe.get("wafer_properties") or {}).get("orientation")
+        if value in (None, ""):
+            value = self.wafer_runtime_state.get("required_orientation", "180")
         return str(self._orientation_degrees(value))
 
     def _store_active_orientation_setup(self, recipe, orientation=None):
@@ -8305,6 +8425,15 @@ class PumaMainWindow(QMainWindow):
         return [x, y, width, height] + list(area[4:])
 
     @staticmethod
+    def _replace_defect_data(recipe, attachment):
+        recipe["defect_data"] = dict(attachment)
+        # Defect IDs are local to a wafer. Keep completed areas but never reuse old selections.
+        for test in recipe.get("tests") or []:
+            care = test.get("care_areas") or {}
+            care.pop("setup_review_defects", None)
+            care.pop("setup_review_filtered", None)
+
+    @staticmethod
     def _detach_defect_data_for_geometry_change(recipe, previous_map=None, updated_map=None):
         if not recipe.get("defect_data"):
             return False
@@ -8316,7 +8445,7 @@ class PumaMainWindow(QMainWindow):
             }
             if all(previous_map.get(key) == updated_map.get(key) for key in geometry_keys):
                 return False
-        recipe["defect_data"] = {}
+        PumaMainWindow._replace_defect_data(recipe, {})
         return True
 
     def _apply_wafer_property_dependencies(
@@ -8374,10 +8503,14 @@ class PumaMainWindow(QMainWindow):
                     int(care_areas.get("geometry_rotation_degrees", 0)) + turns * 90
                 ) % 360
         if type_changed:
+            self._detach_defect_data_for_geometry_change(recipe)
             for test in tests:
+                test["light_trained"] = False
+                test.setdefault("light_training", {})["trained"] = False
                 test["status"] = "Incomplete"
                 test["validation_errors"] = ["Wafer type changed; test setup must be reviewed."]
         if orientation_changed or type_changed:
+            recipe["test_setup_valid"] = False
             recipe["status"] = "Incomplete"
             recipe["state"] = "Wafer properties changed; affected setup components require review."
 

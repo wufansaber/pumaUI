@@ -3,6 +3,7 @@ from __future__ import annotations
 from math import floor, hypot
 from typing import Optional
 
+from ...machine_profile import MIN_DIE_UM, MIN_EDGE_UM, die_size_error
 from .. import stage_link
 from ..klarf_output import ORIENTATIONS, basis_pitch, orientation_degrees
 from ..die_grid import InspectionGrid, WAFER_DIAMETER_UM, _die_grid_geometry, centered_die_origin, die_grid_dimensions
@@ -303,11 +304,12 @@ class WaferMapSetupDialog(QDialog):
         if result != QDialog.Accepted:
             return
 
-        if dialog.use_die_pitch.isChecked() and (dialog.x_pitch.value() < 1200.0 or dialog.y_pitch.value() < 1200.0):
+        error = die_size_error(dialog.x_pitch.value(), dialog.y_pitch.value())
+        if dialog.use_die_pitch.isChecked() and error:
             QMessageBox.warning(
                 self,
                 "Specify Die Values",
-                "Die pitch value is out of range.\nThe minimum X and Y die pitch value is 1200 μm.",
+                error,
             )
             return
 
@@ -879,8 +881,12 @@ class WaferMapSetupDialog(QDialog):
             return
         x1, y1 = self.marked_points[0]
         x2, y2 = self.marked_points[1]
+        width, height = abs(x2 - x1), abs(y2 - y1)
+        if error := die_size_error(width, height):
+            self.site_instruction.setText(error + " Use Back to reselect the second site.")
+            return
         self.wafer_canvas.die_corner_stage = (x1, y1)
-        self._apply_die_values("wafer_map", abs(x2 - x1), abs(y2 - y1))
+        self._apply_die_values("wafer_map", width, height)
         self.die_value_sites = [(x1, y1), (x2, y2)]
         self._leave_site_selection()
         self.setWindowTitle("Wafermap View")
@@ -1511,7 +1517,7 @@ class SpecifyDieValuesDialog(QDialog):
         field = QDoubleSpinBox()
         field.setRange(0.001, 100000.0)
         field.setDecimals(3)
-        field.setValue(1200.000)
+        field.setValue(MIN_DIE_UM)
         field.setSuffix(" μm")
         field.setFixedWidth(126)
         return field
@@ -2422,13 +2428,14 @@ class EditMapDialog(QDialog):
         values.addWidget(self.edge_microns, 0, 0)
         layout.addLayout(values)
         self.edge_micron_value = QSpinBox()
-        self.edge_micron_value.setRange(0, int(self.canvas.diameter / 2))
+        self.edge_micron_value.setRange(MIN_EDGE_UM, int(self.canvas.diameter / 2))
         self.edge_micron_value.setValue(3000)
         values.addWidget(self.edge_micron_value, 0, 1)
         self.edge_percent = QRadioButton("As % of radius")
         values.addWidget(self.edge_percent, 1, 0)
-        self.edge_percent_value = QSpinBox()
-        self.edge_percent_value.setRange(0, 100)
+        self.edge_percent_value = QDoubleSpinBox()
+        self.edge_percent_value.setDecimals(3)
+        self.edge_percent_value.setRange(200 * MIN_EDGE_UM / self.canvas.diameter, 100)
         self.edge_percent_value.setValue(2)
         self.edge_percent_value.setSuffix(" %")
         values.addWidget(self.edge_percent_value, 1, 1)
@@ -2979,7 +2986,8 @@ class EditMapCanvas(QWidget):
         if radius_um is None:
             _, _, w, h = self._grid_geometry(0, 0, self.diameter)
             radius_um = self.diameter / 2 - margin_cells * min(w, h)
-        self.edge_radius = max(0, min(self.diameter / 2, radius_um))
+        limit = self.diameter / 2 - (MIN_EDGE_UM if enabled else 0)
+        self.edge_radius = max(0, min(limit, radius_um))
         self.update()
 
     def remove_outside_die(self) -> int:
@@ -3900,7 +3908,7 @@ class WaferMapCanvas(QWidget):
             self._paint_blank_fiducial(painter, wafer_x, wafer_y, wafer_side)
             if self.site_selection:
                 self._draw_marked_sites(painter, wafer_x, wafer_y, wafer_side)
-            else:
+            elif self.grid_defined or self.scribe_mode:
                 paint_shared_stage(
                     painter,
                     wafer_x + wafer_side / 2.0,

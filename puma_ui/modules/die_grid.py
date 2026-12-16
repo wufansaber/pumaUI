@@ -2,6 +2,8 @@
 
 from math import asin, ceil, floor, hypot, sqrt
 
+from ..machine_profile import MIN_EDGE_UM
+
 WAFER_DIAMETER_UM = 300000.0
 PARTIAL_LIMIT_UM = 148500
 
@@ -33,7 +35,7 @@ def _die_grid_geometry(x, y, side, diameter, columns, rows, pitch_width, pitch_h
 
 def inspection_layout(recipe):
     wafer = recipe.get("wafer_properties") or {}
-    layout = recipe.get("wafer_map") or {}
+    layout = {} if wafer.get("type") == "Blank" else recipe.get("wafer_map") or {}
     raw = wafer.get("diameter_mm") or wafer.get("diameter")
     try:
         diameter = float(str(raw).lower().replace("mm", "").strip()) * 1000
@@ -51,21 +53,38 @@ def edge_boundary_fraction(state, wafer_radius_um=150000.0):
         fraction = float(state.get("stage_radius_fraction", 0.78))
     else:
         fraction = 1 - value / wafer_radius_um
-    return max(0.0, min(1.0, fraction))
+    return max(0.0, min(1.0 - MIN_EDGE_UM / wafer_radius_um, fraction))
 
 
 def care_rectangles(test):
     care, excluded = [], []
-    for group in (test.get("care_areas") or {}).get("groups") or []:
-        if not group.get("enabled", True):
+    state = test.get("care_areas") or {}
+    wafer = state.get("coordinate_space") == "wafer"
+    if wafer and not state.get("groups"):
+        return [[0.0, 0.0, 1.0, 1.0]], []
+    for group in state.get("groups") or []:
+        if not group.get("enabled", True) or "Page Break" in group.get("kind", ""):
             continue
-        skip = (group.get("threshold") == "Do Not Inspect" or group.get("care") is False
+        # Legacy patterned recipes also use DCA for their primary Full Die group.
+        skip = ((wafer and group.get("kind") == "DCA") or group.get("threshold") == "Do Not Inspect" or group.get("care") is False
                 or group.get("type") in ("Do Not Care", "DNCA")
                 or "do not" in str(group.get("name", "")).lower())
         for area in group.get("areas") or []:
             if len(area) >= 4 and area[2] > 0 and area[3] > 0:
-                (excluded if skip else care).append(area[:4])
+                if wafer and wafer_care_area(area) <= 0:
+                    continue
+                (excluded if skip or (wafer and "DCA" in area[4:]) else care).append(area[:4])
     return care, excluded
+
+
+def inside_care_area(u, v, rectangles):
+    care, excluded = rectangles
+
+    def contains(rect):
+        x, y, w, h = rect
+        return x <= u < x + w and y <= v < y + h
+
+    return not any(map(contains, excluded)) and (not care or any(map(contains, care)))
 
 
 class InspectionGrid:
@@ -126,12 +145,13 @@ class InspectionGrid:
 
     @property
     def inspection_radius(self):
+        # A zero die-specific boundary is valid. The hardware still excludes 2 mm.
         if not (self.partial or self.inner):
-            return self.radius
+            return max(0.0, self.radius - MIN_EDGE_UM)
         distance = self.boundary_um
         if not 0 <= distance < self.limit:
             return 0.0
-        radius = self.radius - distance
+        radius = max(0.0, self.radius - max(distance, MIN_EDGE_UM))
         if self.plan.get("edge_exclusion_enabled"):
             radius = min(radius, self.radius * edge_boundary_fraction(self.plan, self.radius))
         return radius
@@ -204,7 +224,7 @@ class InspectionGrid:
             return near < self.inspection_radius and any(
                 self.inner_span(col, row, r) for r in range(self.inner_rows)
             )
-        return near < self.inspection_radius if self.partial else far <= self.radius
+        return near < self.inspection_radius if self.partial else far <= self.inspection_radius
 
     def cells(self, *, inspected=False):
         for row in range(self.rows):
@@ -242,13 +262,7 @@ class InspectionGrid:
             defect.update(inner_die_x=ix, inner_die_y=iy)
         if self.partial or self.inner:
             defect["partial_die"] = self.distances(col, row)[1] > self.inspection_radius
-            care, excluded = rectangles
-
-            def contains(rect):
-                x, y, w, h = rect
-                return x <= u < x + w and y <= v < y + h
-
-            if any(map(contains, excluded)) or (care and not any(map(contains, care))):
+            if not inside_care_area(u, v, rectangles):
                 return "Do Not Inspect"
         return self.mode(col, row)
 
@@ -260,20 +274,76 @@ class InspectionGrid:
         if self.inner:
             return self.inner_count(col, row) * self.inner_width * self.inner_height
 
-        def quadrant(x, y):
-            # Signed area from (0,0) to (x,y) inside the disk.
-            w, h = min(abs(x), radius), min(abs(y), radius)
-            flat = min(w, sqrt(radius**2 - h**2))
+        return circle_rectangle_area(radius, *self.corner(col, row), self.width, self.height)
 
-            def integral(t):
-                return (t * sqrt(radius**2 - t**2) + radius**2 * asin(t / radius)) / 2
 
-            area = flat * h + integral(w) - integral(flat)
-            return -area if x * y < 0 else area
+def circle_rectangle_area(radius, x, y, width, height):
+    """Area of an axis-aligned rectangle inside a circle centered at (0, 0)."""
+    if radius <= 0 or width <= 0 or height <= 0:
+        return 0.0
 
-        x, y = self.corner(col, row)
-        r, b = x + self.width, y + self.height
-        return quadrant(r, b) - quadrant(x, b) - quadrant(r, y) + quadrant(x, y)
+    def quadrant(x, y):
+        # Signed area from (0,0) to (x,y) inside the disk.
+        w, h = min(abs(x), radius), min(abs(y), radius)
+        flat = min(w, sqrt(radius**2 - h**2))
+
+        def integral(t):
+            return (t * sqrt(radius**2 - t**2) + radius**2 * asin(t / radius)) / 2
+
+        area = flat * h + integral(w) - integral(flat)
+        return -area if x * y < 0 else area
+
+    r, b = x + width, y + height
+    return quadrant(r, b) - quadrant(x, b) - quadrant(r, y) + quadrant(x, y)
+
+
+def wafer_care_area(rect):
+    x, y, width, height = rect[:4]
+    dx = max(0, x - 0.5, 0.5 - x - width)
+    dy = max(0, y - 0.5, 0.5 - y - height)
+    if dx * dx + dy * dy >= 0.25:
+        return 0.0
+    return circle_rectangle_area(0.5, x - 0.5, y - 0.5, width, height)
+
+
+def wafer_coverage(care, excluded):
+    """Union of wafer rectangles minus exclusions, clipped to the circular wafer."""
+    if not care:
+        return 0.0
+    if len(care) == 1 and not excluded:
+        return wafer_care_area(care[0])
+    return wafer_layers_coverage([(care, excluded)])
+
+
+def wafer_layers_coverage(layers):
+    """Union after applying each test's exclusions only to its own areas."""
+    events = []
+    for index, (care, excluded) in enumerate(layers):
+        for mask, rectangles in enumerate((care, excluded)):
+            for x, y, w, h in rectangles:
+                key = index, mask
+                events.extend(((x, 1, y, y+h, key), (x+w, -1, y, y+h, key)))
+    if not events:
+        return 0.0
+    events.sort()
+    active = {}
+    left = events[0][0]
+    total = 0.0
+    for right, delta, top, bottom, mask in events:
+        if right > left and active:
+            counts = [[0, 0] for _ in layers]
+            previous = 0
+            for (y, (index, excluded_band)), change in sorted(active.items()):
+                if y > previous and any(care and not excluded for care, excluded in counts):
+                    total += wafer_care_area((left, previous, right-left, y-previous))
+                counts[index][excluded_band] += change
+                previous = y
+        for key, step in (((top, mask), delta), ((bottom, mask), -delta)):
+            active[key] = active.get(key, 0) + step
+            if not active[key]:
+                del active[key]
+        left = right
+    return total
 
 
 def inspection_geometry(layout, tests):

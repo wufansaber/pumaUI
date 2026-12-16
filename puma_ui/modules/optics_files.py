@@ -9,13 +9,14 @@ import re
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree as ET
 
+from ..machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
 from .optics import PIXEL_SIZES
 
 
 def default_inspection_optics_files():
     return {
         name: {
-            "pixel_size": "SL8685", "sample_rate": "3.2(Default)",
+            "pixel_size": DEFAULT_SCAN_LINE, "sample_rate": "3.2(Default)",
             "beam_incidence": "Oblique", "polarization": "P-POL", "focus_offset": 0.0,
         }
         for name in ("DefaultAlignmentLowMag", "DefaultInspection")
@@ -59,7 +60,16 @@ class OpticsFiles(dict):
                 if root.tag != kind + "Optics":
                     continue
                 values = {child.tag: json.loads(child.text) for child in root}
+                # Adapt factory profiles from older installations in memory only.
+                pixel = values.get("pixel_size")
+                if kind == "Inspection":
+                    values["pixel_size"] = scan_line(pixel)
+                    if path.stem in defaults and pixel == "SL8685":
+                        values["pixel_size"] = DEFAULT_SCAN_LINE
+                elif path.stem in defaults and pixel in ("0.250 (40X)", "0.500 (20X)"):
+                    values["pixel_size"] = PIXEL_SIZES[2]
                 if not self._valid(values):
+                    logging.warning("Incompatible %s optics profile %s", kind, path.name)
                     continue
                 self[path.stem] = values
             except (ET.ParseError, ValueError, OSError, TypeError, OverflowError) as error:
@@ -81,7 +91,8 @@ class OpticsFiles(dict):
         fields = ("pixel_size", "sample_rate", "beam_incidence", "polarization")
         channels = values.get("channels", [])
         return (
-            all(isinstance(values.get(key), str) for key in fields)
+            values.get("pixel_size") in SCAN_LINES
+            and all(isinstance(values.get(key), str) for key in fields)
             and isinstance(values["focus_offset"], (float, int))
             and isinstance(channels, list)
             and all(

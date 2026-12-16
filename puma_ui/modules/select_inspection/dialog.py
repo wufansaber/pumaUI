@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from typing import Optional
 
+from ...machine_profile import UI_VERSION
 from ...config import DIALOG_HEIGHT_FRACTION, DIALOG_WIDTH_FRACTION
 from ...theme import (
     BUTTON_MIN_WIDTH,
@@ -1475,7 +1476,7 @@ class OpenInspectionRecipeDialog(QDialog):
                 "date_created": recipe.get("date_created") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "status": status,
                 "approval": recipe.get("approval") or "Engineering",
-                "software_version": recipe.get("software_version") or "9.7.064",
+                "software_version": recipe.get("software_version") or UI_VERSION,
                 "wafer_orientation": recipe.get("wafer_orientation") or "180°",
                 "auto_learn": recipe.get("auto_learn") or "No",
                 "state": state,

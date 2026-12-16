@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import pi
 from pathlib import Path
 from typing import Optional
 
+from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_description, scan_error, scan_line
 from ...qt_compat import (
     QAbstractItemView,
     QCheckBox,
@@ -11,6 +13,7 @@ from ...qt_compat import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QEvent,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -32,6 +35,7 @@ from ...qt_compat import (
     QWidget,
 )
 from ...widgets import ClassicButton
+from ..wafer_properties.dialogs import ORIENTATION_CHOICES, canonical_orientation
 from .care_areas import CareAreasDialog, default_care_area_state, normalized_care_area_state
 from .fourier import (
     FourierFilterTrainingDialog,
@@ -62,7 +66,8 @@ from .nanopoint import (
     validate_nanopoint_state,
 )
 from .sample_plan import SamplePlanDialog, default_sample_plan, normalized_sample_plan
-from .segmentation import SegmentationDialog, default_segmentation_state
+from .segmentation import SegmentationDialog, default_segmentation_state, validate_segmentation_regions
+from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, wafer_coverage
 from .sensitivity import (
     SensitivityDialog,
     default_sensitivity_state,
@@ -70,7 +75,7 @@ from .sensitivity import (
 )
 
 
-ORIENTATIONS = ["Up (0 deg.)", "Right (90 deg.)", "Down (180 deg.)", "Left (270 deg.)"]
+ORIENTATIONS = list(ORIENTATION_CHOICES)
 SELECTED_TEST_COLOR = "#FF00FF"
 
 
@@ -118,10 +123,13 @@ def iris_options(
 
 def default_test(number: int, wafer_type: str = "Patterned", orientation: str = "Down (180 deg.)") -> dict:
     mode = "Test" if wafer_type == "Blank" else "Random"
+    care = default_care_area_state()
+    if wafer_type == "Blank":
+        care.update(coordinate_space="wafer", die_size_um=[WAFER_DIAMETER_UM] * 2)
     return {
         "name": f"Test {number}",
         "mode": mode,
-        "orientation": orientation,
+        "orientation": canonical_orientation(str(orientation)),
         "optics_name": "",
         "run_single_die": False,
         "focus_offset": 0.0,
@@ -141,7 +149,7 @@ def default_test(number: int, wafer_type: str = "Patterned", orientation: str = 
         "run_unsupervised_grouping": False,
         "unsupervised_groups": 8,
         "inspection_optics": {
-            "pixel_size": "SL815",
+            "pixel_size": DEFAULT_SCAN_LINE,
             "sample_rate": "2.8 (Default)",
             "speed": "High Throughput Mode",
             "incident_polarization": "P-POL",
@@ -181,7 +189,7 @@ def default_test(number: int, wafer_type: str = "Patterned", orientation: str = 
         "fourier": default_fourier_state(),
         "light_trained": False,
         "light_training": default_light_training_state(),
-        "care_areas": default_care_area_state(),
+        "care_areas": care,
         "segmentation": default_segmentation_state(),
         "sample_plan": default_sample_plan(),
         "sensitivity": default_sensitivity_state(),
@@ -196,6 +204,10 @@ def normalize_test(test: dict, number: int, wafer_type: str, orientation: str) -
     for key, value in test.items():
         if key not in {"inspection_optics", "channels", "nef", "fourier", "nano_point_templates", "ido_classifier", "dbb_classifier"}:
             result[key] = deepcopy(value)
+    if test.get("orientation") not in (None, ""):
+        result["orientation"] = canonical_orientation(str(test["orientation"]))
+    else:
+        result["orientation"] = canonical_orientation(str(orientation))
     result["inspection_optics"].update(deepcopy(test.get("inspection_optics") or {}))
     channels = test.get("channels") or []
     for index, channel in enumerate(channels[:3]):
@@ -209,7 +221,8 @@ def normalize_test(test: dict, number: int, wafer_type: str, orientation: str) -
         result["save_feature_vectors"] = True
     if result.get("run_unsupervised_grouping"):
         result["save_feature_vectors"] = True
-    pixel = result["inspection_optics"].get("pixel_size", "SL815")
+    pixel = scan_line(result["inspection_optics"].get("pixel_size", DEFAULT_SCAN_LINE))
+    result["inspection_optics"]["pixel_size"] = pixel
     incidence_angle = result["inspection_optics"].get("incidence_angle", "Oblique")
     for index, channel in enumerate(result["channels"]):
         if channel.get("iris") not in iris_options(pixel, index, incidence_angle):
@@ -217,15 +230,49 @@ def normalize_test(test: dict, number: int, wafer_type: str, orientation: str) -
     return result
 
 
+def training_care_state(test):
+    """Blank wafers use the whole disk without adding a user-defined group to the recipe."""
+    state = normalized_care_area_state(test.get("care_areas"))
+    if state.get("coordinate_space") == "wafer" and not state["groups"]:
+        state["groups"] = [{
+            "name": "Entire Wafer", "kind": "CA", "enabled": True,
+            "areas": [[0.0, 0.0, 1.0, 1.0]],
+        }]
+    return state
+
+
+def has_inspection_area(test):
+    rectangles = care_rectangles(test)
+    if (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
+        return wafer_coverage(*rectangles) > 0
+    return bool(rectangles[0])
+
+
 def validate_test(test: dict) -> list[str]:
     if test.get("mode") == "No Test":
         return ["test is not defined"]
     errors = []
+    error = scan_error(test.get("inspection_optics"))
+    if error:
+        errors.append(error)
     if not any(channel.get("enabled") for channel in test.get("channels", [])):
         errors.append("no collection channel is enabled")
-    care_state = normalized_care_area_state(test.get("care_areas"))
-    if not any(group.get("enabled", True) for group in care_state["groups"]):
+    care_state = training_care_state(test)
+    if not test.get("mode"):
+        errors.append("test mode is not defined")
+    if not has_inspection_area(test):
         errors.append("no enabled Care Area Group is defined")
+    plan = test.get("sample_plan") or {}
+    if care_state.get("coordinate_space") != "wafer" and not plan:
+        errors.append("Sample Plan is not defined")
+    if plan:
+        if plan.get("inspection_type") not in ("Full Die", "Partial Die", "Inner Die"):
+            errors.append("Select a valid Sample Plan inspection type")
+        if plan.get("selected_count") == 0:
+            errors.append("Sample Plan has no inspectable die")
+        errors.extend(plan.get("validation_errors") or [])
+    if not test.get("sensitivity"):
+        errors.append("Sensitivity parameters are not defined")
     uses_fourier = any(
         channel.get("enabled") and channel.get("use_fourier_filter")
         for channel in test.get("channels", [])
@@ -246,6 +293,7 @@ def validate_test(test: dict) -> list[str]:
                 care_state.get("die_size_um", [5100.0, 16600.0]),
             )
         )
+    errors.extend(validate_segmentation_regions((test.get("segmentation") or {}).get("regions")))
     errors.extend(validate_sensitivity(test.get("sensitivity") or default_sensitivity_state()))
     if test.get("run_single_die") and not test.get("segmentation", {}).get("sdi", {}).get("measured"):
         errors.append("Single Die Inspection cell size is not measured")
@@ -342,20 +390,24 @@ class TestsSetupDialog(QDialog):
         wafer_loaded: bool = False,
         wafer_aligned: bool = False,
         wafer_geometry_defined: bool = True,
-        die_size_um=(5100.0, 16600.0),
+        die_size_um=None,
         defect_data: Optional[dict] = None,
         wafer_context_provider=None,
+        stage_orientation=None,
+        rotate_stage=None,
         initial_module: Optional[str] = None,
         initial_test_index: int = 0,
         parent=None,
     ):
         super().__init__(parent)
         self.wafer_type = wafer_type
-        self.wafer_orientation = wafer_orientation
+        self.wafer_orientation = canonical_orientation(str(wafer_orientation))
         self.inner_die_defined = bool(inner_die_defined)
         self.wafer_loaded = bool(wafer_loaded)
         self.wafer_aligned = bool(wafer_aligned)
         self.wafer_geometry_defined = bool(wafer_geometry_defined)
+        if die_size_um is None:
+            die_size_um = (WAFER_DIAMETER_UM,) * 2 if wafer_type == "Blank" else (5100.0, 16600.0)
         self.die_size_um = [float(value) for value in die_size_um[:2]]
         self.defect_data = deepcopy(defect_data or {})
         self.wafer_context_provider = wafer_context_provider
@@ -364,13 +416,18 @@ class TestsSetupDialog(QDialog):
             normalize_test(item, index + 1, wafer_type, wafer_orientation)
             for index, item in enumerate(tests or [])
         ]
+        # Lot Plan uses names, so retain the source identity even across renames and deletions.
+        self.original_names = [test["name"] if test.get("mode") != "No Test" else None for test in self.tests]
         self.result_tests = None
         self.changed = False
         self.current_test = max(0, min(int(initial_test_index), len(self.tests) - 1)) if self.tests else 0
         self.test_clipboard = None
         self.sample_plan_clipboard = None
         self.sample_plan_page = None
-        self.stage_orientation = wafer_orientation
+        self.stage_orientation = (
+            self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
+        )
+        self.rotate_stage = rotate_stage
         self.stage_rotation_performed = False
         self._loading = False
         self.section_expanded = {
@@ -409,6 +466,16 @@ class TestsSetupDialog(QDialog):
         if handler:
             handler()
 
+    def _wafer_ready(self):
+        return self.wafer_loaded and (self.wafer_type == "Blank" or self.wafer_aligned)
+
+    def _retrain_hint(self):
+        if self._wafer_ready():
+            return ""
+        if self.wafer_type == "Blank":
+            return "Load a wafer before retraining."
+        return "Load and align a wafer before retraining."
+
     def update_wafer_context(
         self,
         *,
@@ -422,7 +489,8 @@ class TestsSetupDialog(QDialog):
         self.wafer_geometry_defined = bool(wafer_geometry_defined)
         if die_size_um is not None:
             self.die_size_um = [float(value) for value in die_size_um[:2]]
-        retrain_ready = self.wafer_loaded and self.wafer_aligned
+            self._sync_blank_dimensions()
+        retrain_ready = self._wafer_ready()
         for widget_name in (
             "test_selection",
             "retrain_light",
@@ -434,16 +502,22 @@ class TestsSetupDialog(QDialog):
             if widget is not None:
                 widget.setEnabled(retrain_ready)
         if hasattr(self, "retrain_button"):
-            self.retrain_button.setToolTip(
-                "" if retrain_ready else "Load and align a wafer before retraining."
-            )
+            self.retrain_button.setToolTip(self._retrain_hint())
         self._refresh_module_buttons()
 
     def _refresh_external_wafer_context(self):
         if self.wafer_context_provider is None:
             return
         context = self.wafer_context_provider() or {}
+        if context.get("stage_orientation") is not None:
+            self.stage_orientation = canonical_orientation(str(context["stage_orientation"]))
         self.wafer_map = context.get("wafer_map") or {}
+        if "defect_data" in context and self.defect_data != context["defect_data"]:
+            self.defect_data = deepcopy(context["defect_data"] or {})
+            for test in self.tests:
+                care = test.get("care_areas") or {}
+                care.pop("setup_review_defects", None)
+                care.pop("setup_review_filtered", None)
         self.inner_die_defined = bool(self.wafer_map.get("inner_die_defined", self.inner_die_defined))
         self.update_wafer_context(
             wafer_loaded=context.get("wafer_loaded", self.wafer_loaded),
@@ -476,15 +550,19 @@ class TestsSetupDialog(QDialog):
         self.matrix = QTableWidget()
         self.matrix.setHorizontalHeader(_TestNameHeader(self.matrix))
         self.matrix.verticalHeader().setVisible(False)
-        self.matrix.setSelectionMode(QAbstractItemView.NoSelection)
+        self.matrix.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.matrix.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.matrix.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.matrix.setContextMenuPolicy(Qt.CustomContextMenu)
         self.matrix.customContextMenuRequested.connect(self._show_test_menu)
         self.matrix.cellClicked.connect(self._matrix_cell_clicked)
-        self.matrix.horizontalHeader().sectionClicked.connect(lambda section: self._select_test(max(0, section - 1)))
+        self.matrix.horizontalHeader().sectionClicked.connect(lambda section: self._select_test(section - 1))
         center.addWidget(self.matrix, 3)
 
         channel_title = QLabel("Collection Channels for Current Test")
         channel_title.setStyleSheet("font-weight: 700;")
+        channel_title.setWordWrap(True)
+        self.channel_title = channel_title
         center.addWidget(channel_title)
         self.channel_table = QTableWidget(6, 4)
         self.channel_table.verticalHeader().setVisible(False)
@@ -535,12 +613,19 @@ class TestsSetupDialog(QDialog):
         self.current_label = QLabel("Current Test:  Test 1")
         self.current_label.setStyleSheet("font-weight: 700;")
         layout.addWidget(self.current_label)
+        self.stage_label = QLabel()
+        self.stage_label.setWordWrap(True)
+        layout.addWidget(self.stage_label)
+        self.rotate_test_button = QPushButton("Rotate Wafer")
+        self.rotate_test_button.clicked.connect(self.rotate_to_current_test)
+        layout.addWidget(self.rotate_test_button)
         layout.addWidget(QLabel("Test Selection"))
         self.test_selection = QComboBox()
         self.test_selection.addItems(["Current Test", "All Tests"])
         layout.addWidget(self.test_selection)
         layout.addWidget(QLabel("Result Test"))
         self.result_test = QComboBox()
+        self.result_test.currentIndexChanged.connect(self._select_test)
         layout.addWidget(self.result_test)
         self.defined_only = QCheckBox("Defined Tests Only")
         self.defined_only.toggled.connect(self._rebuild_matrix)
@@ -555,7 +640,7 @@ class TestsSetupDialog(QDialog):
         self.retrain_button = QPushButton("Retrain")
         self.retrain_button.clicked.connect(self._retrain)
         layout.addWidget(self.retrain_button)
-        retrain_ready = self.wafer_loaded and self.wafer_aligned
+        retrain_ready = self._wafer_ready()
         for widget in (
             self.test_selection,
             self.retrain_light,
@@ -564,13 +649,21 @@ class TestsSetupDialog(QDialog):
             self.retrain_button,
         ):
             widget.setEnabled(retrain_ready)
-        self.retrain_button.setToolTip(
-            "" if retrain_ready else "Load and align a wafer before retraining."
-        )
+        self.retrain_button.setToolTip(self._retrain_hint())
         layout.addSpacing(14)
         hint = QLabel("Right-click the test matrix to copy, paste, or delete the selected test.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        workflow = QLabel(
+            "Blank wafer: select Test and set optics. Train Fourier if enabled, then Light. "
+            "Care Areas and Sample Plan are optional. Review sensitivity and filters."
+            if self.wafer_type == "Blank" else
+            "Patterned wafer: select Random and set optics. Train Fourier if enabled, then "
+            "define Care Areas, train Light and review Segmentation, Sample Plan and Sensitivity."
+        )
+        workflow.setText(workflow.text() + "\nSelect End, then File > Save Inspection.")
+        workflow.setWordWrap(True)
+        layout.addWidget(workflow)
         layout.addStretch(1)
         return panel
 
@@ -580,8 +673,18 @@ class TestsSetupDialog(QDialog):
             placeholder["mode"] = "No Test"
             placeholder["status"] = "Undefined"
             self.tests.append(placeholder)
+            self.original_names.append(None)
+
+    def _sync_blank_dimensions(self):
+        if self.wafer_type == "Blank":
+            for test in self.tests:
+                care = test.get("care_areas") or {}
+                if not care.get("groups"):
+                    care.update(coordinate_space="wafer", die_size_um=list(self.die_size_um))
+                    test["care_areas"] = care
 
     def _rebuild_matrix(self, checked: bool = False):
+        self._sync_blank_dimensions()
         self._loading = True
         visible_indexes = [
             index
@@ -594,7 +697,7 @@ class TestsSetupDialog(QDialog):
         self.matrix.clear()
         self.matrix.setRowCount(len(self.PARAMETER_ROWS))
         self.matrix.setColumnCount(len(visible_indexes) + 1)
-        header_labels = [""] + [self.tests[index].get("name", f"Test {index + 1}") for index in visible_indexes]
+        header_labels = [""] + [f"Test {index + 1}" for index in visible_indexes]
         self.matrix.setHorizontalHeaderLabels(header_labels)
         self.matrix.setColumnWidth(0, 205)
         active_section = None
@@ -611,7 +714,19 @@ class TestsSetupDialog(QDialog):
             self.matrix.setItem(row, 0, parameter)
             self.matrix.setRowHeight(row, 29)
             for visible_column, test_index in enumerate(visible_indexes, start=1):
-                self.matrix.setCellWidget(row, visible_column, self._parameter_widget(test_index, key, kind))
+                widget = self._parameter_widget(test_index, key, kind)
+                if (self.tests[test_index].get("mode") == "No Test" and key != "mode"
+                        or kind in ("section", "test_info")):
+                    widget.setEnabled(False)
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable if widget.isEnabled() else Qt.NoItemFlags)
+                self.matrix.setItem(row, visible_column, item)
+                self.matrix.setCellWidget(row, visible_column, widget)
+                # Embedded Qt editors consume clicks before QTableWidget.cellClicked.
+                if widget.isEnabled():
+                    for child in [widget, *widget.findChildren(QWidget)]:
+                        child.setProperty("testCell", (row, visible_column))
+                        child.installEventFilter(self)
             self.matrix.setRowHidden(
                 row,
                 kind != "section"
@@ -620,10 +735,30 @@ class TestsSetupDialog(QDialog):
             )
         self.matrix.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
         for column in range(1, self.matrix.columnCount()):
-            self.matrix.horizontalHeader().setSectionResizeMode(column, QHeaderView.Stretch)
-        self.current_test = min(self.current_test, len(self.tests) - 1)
+            self.matrix.horizontalHeader().setSectionResizeMode(column, QHeaderView.Interactive)
+            self.matrix.setColumnWidth(column, 172)
+        if self.current_test not in visible_indexes:
+            self.current_test = visible_indexes[0]
         self._loading = False
         self._refresh_current_test()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.MouseButtonPress or (
+            event.type() == QEvent.FocusIn and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        ):
+            cell = watched.property("testCell")
+            if cell and watched.isEnabled() and not self._loading:
+                self._select_cell(*cell)
+        return super().eventFilter(watched, event)
+
+    def _select_cell(self, row, column):
+        editor = self.matrix.cellWidget(row, column)
+        if editor is None or not editor.isEnabled():
+            return False
+        if self.current_test != self.visible_indexes[column - 1]:
+            self._select_test(column - 1)
+        self.matrix.setCurrentCell(row, column)
+        return True
 
     def _matrix_cell_clicked(self, row: int, column: int):
         if column == 0 and 0 <= row < len(self.PARAMETER_ROWS):
@@ -632,7 +767,8 @@ class TestsSetupDialog(QDialog):
                 self.section_expanded[key] = not self.section_expanded.get(key, False)
                 self._rebuild_matrix()
                 return
-        self._select_test(max(0, column - 1))
+        if column > 0:
+            self._select_cell(row, column)
 
     def _parameter_widget(self, test_index: int, key: str, kind: str) -> QWidget:
         test = self.tests[test_index]
@@ -678,11 +814,11 @@ class TestsSetupDialog(QDialog):
         if kind in {"mode", "orientation", "scan", "focus_mode", "pixel", "sample_rate", "speed", "incident", "angle", "feature_version"}:
             combo = QComboBox()
             values = {
-                "mode": ["No Test", "Random"] + (["Test"] if self.wafer_type == "Blank" else []),
+                "mode": (["Test", "Random", "No Test"] if self.wafer_type == "Blank" else ["Random", "No Test"]),
                 "orientation": ORIENTATIONS,
                 "scan": ["OFF", "ON"],
                 "focus_mode": ["Median Die", "Center Die", "Active Die"],
-                "pixel": ["SL610", "SL815", "SL890", "SL1020"],
+                "pixel": SCAN_LINES,
                 "sample_rate": ["2.0", "2.6", "2.8 (Default)", "3.0", "4.0"],
                 "speed": ["High Throughput Mode", "High Sensitivity Mode", "High Sensitivity 4 Mode"],
                 "incident": ["P-POL", "S-POL", "C-POL"],
@@ -690,7 +826,13 @@ class TestsSetupDialog(QDialog):
                 "feature_version": ["3.0A", "2.0", "1.0"],
             }[kind]
             combo.addItems(values)
-            combo.setCurrentText(str(value))
+            if kind == "pixel":
+                # Keep legacy data visible until an operator chooses a supported line.
+                combo.setPlaceholderText(f"{value} (unsupported)")
+                combo.setToolTip(scan_description(optics))
+                combo.setCurrentIndex(combo.findText(str(value)))
+            else:
+                combo.setCurrentText(str(value))
             if kind == "orientation":
                 combo.currentTextChanged.connect(
                     lambda text, index=test_index, widget=combo: self._change_orientation(index, text, widget)
@@ -750,22 +892,21 @@ class TestsSetupDialog(QDialog):
         return QLabel(str(value or ""))
 
     def _test_info_value(self, test: dict, key: str) -> str:
-        groups = [
-            group for group in (test.get("care_areas") or {}).get("groups", [])
-            if group.get("enabled", True) and group.get("kind") != "DCA"
-        ]
-        rectangles = [area for group in groups for area in group.get("areas", [])]
-        normalized_area = sum(
-            max(0.0, float(area[2])) * max(0.0, float(area[3]))
-            for area in rectangles if len(area) >= 4
-        )
+        rectangles, excluded = care_rectangles(test)
+        if self.wafer_type == "Blank":
+            area = wafer_coverage(rectangles, excluded)
+            normalized_area = area / (pi / 4)
+        else:
+            area = normalized_area = sum(w * h for _, _, w, h in rectangles)
         die_width, die_height = self.die_size_um
-        area_cm2 = normalized_area * die_width * die_height / 100_000_000.0
+        area_cm2 = area * die_width * die_height / 100_000_000.0
         sample_plan = test.get("sample_plan") or {}
         selected = sample_plan.get("selected_die") or sample_plan.get("selected_dies") or []
         die_count = int(sample_plan.get("selected_count", len(selected)))
         if die_count <= 0 and test.get("mode") != "No Test":
             die_count = int(sample_plan.get("valid_die_count", 0))
+        if self.wafer_type == "Blank":
+            die_count = 0
         estimated_seconds = max(0, round(area_cm2 * max(1, die_count) * 3.0))
         values = {
             "care_area_count": str(len(rectangles)),
@@ -850,10 +991,14 @@ class TestsSetupDialog(QDialog):
         )
 
     def _set_value(self, index: int, key: str, value):
-        if self._loading:
+        if self._loading or self.tests[index].get("mode") == "No Test":
             return
         target = self.tests[index]["inspection_optics"] if key in self.tests[index]["inspection_optics"] else self.tests[index]
+        if target.get(key) == value:
+            return
         target[key] = value
+        if key == "coverage":
+            self.tests[index].setdefault("sample_plan", {})["coverage"] = value
         if key in {"run_ido", "run_unsupervised_grouping"} and value:
             self.tests[index]["save_feature_vectors"] = True
         elif (
@@ -866,7 +1011,7 @@ class TestsSetupDialog(QDialog):
         ):
             self.tests[index]["save_feature_vectors"] = True
         if key in {"pixel_size", "incidence_angle"}:
-            pixel_size = self.tests[index]["inspection_optics"].get("pixel_size", "SL815")
+            pixel_size = self.tests[index]["inspection_optics"].get("pixel_size", DEFAULT_SCAN_LINE)
             incidence_angle = self.tests[index]["inspection_optics"].get(
                 "incidence_angle",
                 "Oblique",
@@ -902,10 +1047,19 @@ class TestsSetupDialog(QDialog):
             self.tests[index]["light_training"] = state
         self.tests[index]["status"] = "Incomplete"
         self.changed = True
-        if key in {"pixel_size", "incidence_angle"} and index == self.current_test:
-            self._populate_channels()
+        if key in {"pixel_size", "incidence_angle"}:
+            if index == self.current_test:
+                self._populate_channels()
+            if index in self.visible_indexes:
+                row = next(i for i, (_, field, _) in enumerate(self.PARAMETER_ROWS) if field == "pixel_size")
+                combo = self.matrix.cellWidget(row, self.visible_indexes.index(index) + 1)
+                if combo is not None:
+                    combo.setToolTip(scan_description(target))
         if key == "name":
-            self._rebuild_matrix()
+            if index in self.visible_indexes:
+                self.result_test.setItemText(self.visible_indexes.index(index), value)
+            if self.current_test == index:
+                self.current_label.setToolTip(value)
         elif key in {"run_ido", "run_unsupervised_grouping", "save_feature_vectors"}:
             self._rebuild_matrix()
 
@@ -926,6 +1080,12 @@ class TestsSetupDialog(QDialog):
                 combo.blockSignals(False)
                 return
         replacement = default_test(index + 1, self.wafer_type, self.wafer_orientation)
+        if mode == "No Test":
+            self.original_names[index] = None
+        elif self.tests[index]["mode"] != "No Test":
+            replacement["name"] = self.tests[index]["name"]
+        elif any(item.get("mode") != "No Test" and item["name"] == replacement["name"] for item in self.tests):
+            replacement["name"] = f"Test {self._next_test_number()}"
         replacement["mode"] = mode
         replacement["status"] = "Undefined" if mode == "No Test" else "Incomplete"
         self.tests[index] = replacement
@@ -938,37 +1098,75 @@ class TestsSetupDialog(QDialog):
             return
         dialog = ChangeTestOrientationDialog(previous, orientation, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result != QDialog.Accepted:
-            combo.blockSignals(True)
+        if result != QDialog.Accepted or (dialog.rotate_wafer and not self._rotate_to(orientation)):
+            blocked = combo.blockSignals(True)
             combo.setCurrentText(previous)
-            combo.blockSignals(False)
+            combo.blockSignals(blocked)
             return
-        self.tests[index]["orientation"] = orientation
-        self.tests[index]["light_trained"] = False
-        self._invalidate_fourier(index)
+        test = self.tests[index]
+        test["orientation"] = orientation
+        test["light_trained"] = False
+        test["light_training"] = normalized_light_training_state(test.get("light_training"))
+        test["light_training"]["trained"] = False
+        self._invalidate_fourier(index, preserve_channels=True)
         self._invalidate_nanopoint(index, all_data=True)
         self._invalidate_np_image_care_areas(index, delete=True)
-        self.tests[index]["rotate_wafer"] = dialog.rotate_wafer
-        if dialog.rotate_wafer:
-            self.stage_orientation = orientation
-            self.stage_rotation_performed = True
-        self.tests[index]["status"] = "Incomplete"
+        test["rotate_wafer"] = dialog.rotate_wafer
+        test["status"] = "Incomplete"
+        test["validation_errors"] = validate_test(test)
         self.changed = True
+        self.current_test = index
+        self._refresh_current_test()
+
+    def _rotate_to(self, orientation):
+        if self.stage_orientation == orientation:
+            return True
+        if self.rotate_stage is not None and self.rotate_stage(orientation) is False:
+            return False
+        self.stage_orientation = orientation
+        self.stage_rotation_performed = True
+        self._refresh_external_wafer_context()
+        return True
+
+    def rotate_to_current_test(self):
+        test = self.tests[self.current_test]
+        if test.get("mode") == "No Test":
+            return
+        if self._rotate_to(test["orientation"]):
+            self._refresh_module_buttons()
+
+    def _orientation_matches(self, index):
+        return self.tests[index]["orientation"] == self.stage_orientation
+
+    def _require_test_orientation(self, title, index):
+        if self._orientation_matches(index):
+            return True
+        test = self.tests[index]
+        QMessageBox.warning(
+            self, title,
+            f"{test['name']} requires {test['orientation']}. The wafer is at {self.stage_orientation}. "
+            "Select this test and click Rotate Wafer before continuing.",
+        )
+        return False
 
     def _select_test(self, visible_index: int):
         if not getattr(self, "visible_indexes", None):
             return
-        visible_index = min(visible_index, len(self.visible_indexes) - 1)
+        if not 0 <= visible_index < len(self.visible_indexes):
+            return
+        self.matrix.clearSelection()
         self.current_test = self.visible_indexes[visible_index]
         self._refresh_current_test()
 
     def _refresh_current_test(self):
         test = self.tests[self.current_test]
-        self.current_label.setText(f"Current Test:  {test.get('name', f'Test {self.current_test + 1}')}")
+        self.current_label.setText(f"Current Test:  Test {self.current_test + 1}")
+        self.current_label.setToolTip(test.get("name", ""))
+        self.channel_table.setEnabled(test.get("mode") != "No Test")
         self.result_test.blockSignals(True)
         self.result_test.clear()
-        self.result_test.addItems([item.get("name", f"Test {index + 1}") for index, item in enumerate(self.tests)])
-        self.result_test.setCurrentIndex(self.current_test)
+        self.result_test.addItems([self.tests[i].get("name", f"Test {i+1}") for i in self.visible_indexes])
+        self.result_test.setCurrentIndex(self.visible_indexes.index(self.current_test) if self.current_test in self.visible_indexes else -1)
         self.result_test.blockSignals(False)
         self._apply_selected_test_color()
         self._populate_channels()
@@ -989,18 +1187,26 @@ class TestsSetupDialog(QDialog):
             return
         test = self.tests[self.current_test]
         test_defined = test.get("mode") != "No Test"
-        care_ready = (
-            test_defined
-            and self.wafer_type != "Blank"
-            and self.wafer_loaded
-            and self.wafer_aligned
-            and self.wafer_geometry_defined
+        for button in self.module_buttons.values():
+            button.setEnabled(test_defined)
+        mismatch = test_defined and not self._orientation_matches(self.current_test)
+        self.stage_label.setText(
+            f"Wafer: {self.stage_orientation}" + (f"\nTest: {test['orientation']}" if mismatch else "")
         )
-        care_button = self.module_buttons["Care Areas"]
-        care_button.setEnabled(True)
-        care_button.setToolTip(
-            "" if care_ready else "Load and align a patterned wafer with defined die geometry first."
+        self.rotate_test_button.setVisible(mismatch)
+        self.rotate_test_button.setToolTip(f"Rotate wafer to {test['orientation']}")
+        for label in ("Fourier Filter\nTraining", "Light Training", "Care Areas"):
+            button = self.module_buttons[label]
+            button.setEnabled(test_defined and not mismatch)
+            button.setToolTip("Rotate the wafer to the Test Orientation first." if mismatch else "")
+        care_ready = test_defined and (
+            self.wafer_type == "Blank" or (self._wafer_ready() and self.wafer_geometry_defined)
         )
+        if not mismatch and not care_ready:
+            self.module_buttons["Care Areas"].setToolTip(
+                "Define a test first." if not test_defined
+                else "Load and align a patterned wafer with defined die geometry first."
+            )
         nanopoint_ready = (
             test_defined
             and self.wafer_type != "Blank"
@@ -1010,7 +1216,6 @@ class TestsSetupDialog(QDialog):
             and bool(test.get("light_trained"))
         )
         nanopoint_button = self.module_buttons["NP Image\nTemplates"]
-        nanopoint_button.setEnabled(True)
         nanopoint_button.setToolTip(
             "" if nanopoint_ready else "Define the test, load and align a patterned wafer, define Premap, and complete Light Training first."
         )
@@ -1018,6 +1223,10 @@ class TestsSetupDialog(QDialog):
     def _populate_channels(self):
         self._loading = True
         labels = ["Enabled", "Polarization", "Light Level", "IRIS", "Imaging Mode", "Use Fourier Filter"]
+        optics = self.tests[self.current_test]["inspection_optics"]
+        description = scan_description(optics)
+        self.channel_title.setText("Collection Channels for Current Test    |    " + description.splitlines()[0])
+        self.channel_title.setToolTip(description)
         self.channel_table.clear()
         self.channel_table.setHorizontalHeaderLabels([""] + [channel["name"] for channel in self.tests[self.current_test]["channels"]])
         for row, label in enumerate(labels):
@@ -1033,7 +1242,7 @@ class TestsSetupDialog(QDialog):
             light.setValue(float(channel["light_level"]))
             light.valueChanged.connect(lambda value, idx=column - 1: self._set_channel(idx, "light_level", value))
             self.channel_table.setCellWidget(2, column, light)
-            pixel = self.tests[self.current_test]["inspection_optics"].get("pixel_size", "SL815")
+            pixel = self.tests[self.current_test]["inspection_optics"].get("pixel_size", DEFAULT_SCAN_LINE)
             angle = self.tests[self.current_test]["inspection_optics"].get(
                 "incidence_angle",
                 "Oblique",
@@ -1070,7 +1279,7 @@ class TestsSetupDialog(QDialog):
         return combo
 
     def _set_channel(self, channel_index: int, key: str, value):
-        if self._loading:
+        if self._loading or self.tests[self.current_test].get("mode") == "No Test":
             return
         channel = self.tests[self.current_test]["channels"][channel_index]
         previous = channel.get(key)
@@ -1176,6 +1385,7 @@ class TestsSetupDialog(QDialog):
         else:
             number = self._next_test_number()
             self.tests.append(default_test(number, self.wafer_type, self.wafer_orientation))
+            self.original_names.append(None)
             self.tests[-1]["sample_plan"]["master_plans"] = (
                 self._shared_master_plans()
             )
@@ -1198,16 +1408,21 @@ class TestsSetupDialog(QDialog):
     def _show_test_menu(self, position):
         index = self.matrix.indexAt(position)
         if index.isValid() and index.column() > 0:
-            self._select_test(index.column() - 1)
+            if not self._select_cell(index.row(), index.column()):
+                return
         menu = QMenu(self)
+        defined = self.tests[self.current_test].get("mode") != "No Test"
         copy_action = menu.addAction("Copy Test")
+        copy_action.setEnabled(defined)
         paste_action = menu.addAction("Paste Test")
         paste_action.setEnabled(self.test_clipboard is not None)
         menu.addSeparator()
         copy_plan_action = menu.addAction("Copy Sample Plan")
         paste_plan_action = menu.addAction("Paste Sample Plan")
-        paste_plan_action.setEnabled(self.sample_plan_clipboard is not None)
+        copy_plan_action.setEnabled(defined)
+        paste_plan_action.setEnabled(defined and self.sample_plan_clipboard is not None)
         delete_action = menu.addAction("Delete Test")
+        delete_action.setEnabled(defined)
         action = menu.exec(self.matrix.viewport().mapToGlobal(position)) if hasattr(menu, "exec") else menu.exec_(self.matrix.viewport().mapToGlobal(position))
         if action == copy_action:
             self.copy_current_test()
@@ -1221,6 +1436,8 @@ class TestsSetupDialog(QDialog):
             self._delete_test()
 
     def copy_current_test(self):
+        if self.tests[self.current_test].get("mode") == "No Test":
+            return False
         self.test_clipboard = deepcopy(self.tests[self.current_test])
         return True
 
@@ -1245,12 +1462,16 @@ class TestsSetupDialog(QDialog):
         return True
 
     def copy_current_sample_plan(self):
+        if self.tests[self.current_test].get("mode") == "No Test":
+            return False
         self.sample_plan_clipboard = deepcopy(
             self.tests[self.current_test].get("sample_plan") or default_sample_plan()
         )
         return True
 
     def paste_current_sample_plan(self):
+        if self.tests[self.current_test].get("mode") == "No Test":
+            return False
         if self.sample_plan_clipboard is None:
             QMessageBox.information(
                 self, "Paste Sample Plan", "Copy a sample plan before pasting."
@@ -1272,9 +1493,11 @@ class TestsSetupDialog(QDialog):
             return
         if len(self.tests) == 1:
             self.tests[0] = default_test(1, self.wafer_type, self.wafer_orientation)
+            self.original_names[0] = None
             self.tests[0]["mode"] = "No Test"
             self.tests[0]["status"] = "Undefined"
         else:
+            self.original_names.pop(self.current_test)
             self.tests.pop(self.current_test)
             self.current_test = min(self.current_test, len(self.tests) - 1)
         self.changed = True
@@ -1282,11 +1505,11 @@ class TestsSetupDialog(QDialog):
 
     def _retrain(self):
         self._refresh_external_wafer_context()
-        if not (self.wafer_loaded and self.wafer_aligned):
+        if not self._wafer_ready():
             QMessageBox.warning(
                 self,
                 "Retrain",
-                "Load and align a wafer before retraining tests.",
+                self.retrain_button.toolTip(),
             )
             return
         candidates = (
@@ -1305,6 +1528,9 @@ class TestsSetupDialog(QDialog):
         ]
         if not indexes:
             QMessageBox.information(self, "Retrain", "No defined tests require retraining.")
+            return
+        # Preflight the entire selection before changing any trained flags.
+        if any(not self._require_test_orientation("Retrain", index) for index in indexes):
             return
         if self.retrain_fourier.isChecked():
             setup_errors = []
@@ -1325,7 +1551,7 @@ class TestsSetupDialog(QDialog):
             test = self.tests[index]
             if self.retrain_light.isChecked():
                 light = normalized_light_training_state(test.get("light_training"))
-                care_state = normalized_care_area_state(test.get("care_areas"))
+                care_state = training_care_state(test)
                 errors = validate_light_training_state(
                     light,
                     test.get("focus_mode", "Median Die"),
@@ -1357,6 +1583,9 @@ class TestsSetupDialog(QDialog):
         )
 
     def _fourier_training(self):
+        self._refresh_external_wafer_context()
+        if not self._require_test_orientation("Fourier Filter Training", self.current_test):
+            return
         test = self.tests[self.current_test]
         if test.get("mode") == "No Test":
             QMessageBox.warning(self, "Fourier Filter Training", "Define the current test before training the Fourier Filter.")
@@ -1375,14 +1604,15 @@ class TestsSetupDialog(QDialog):
             self.changed = True
             self._populate_channels()
 
-    def _invalidate_fourier(self, index: int):
+    def _invalidate_fourier(self, index: int, *, preserve_channels=False):
         test = self.tests[index]
         test["fourier_trained"] = False
         test["fourier"] = normalize_fourier_state(test.get("fourier"))
         test["fourier"]["trained"] = False
         test["fourier"]["analysis_valid"] = False
-        for channel in test.get("channels", []):
-            channel["use_fourier_filter"] = False
+        if not preserve_channels:
+            for channel in test.get("channels", []):
+                channel["use_fourier_filter"] = False
 
     def _invalidate_nanopoint(self, index: int, *, all_data: bool):
         state = normalize_nanopoint_state(
@@ -1471,13 +1701,10 @@ class TestsSetupDialog(QDialog):
 
     def _care_areas(self):
         self._refresh_external_wafer_context()
+        if not self._require_test_orientation("Care Areas", self.current_test):
+            return
         test = self.tests[self.current_test]
-        if (
-            self.wafer_type == "Blank"
-            or not self.wafer_loaded
-            or not self.wafer_aligned
-            or not self.wafer_geometry_defined
-        ):
+        if self.wafer_type != "Blank" and not (self._wafer_ready() and self.wafer_geometry_defined):
             QMessageBox.warning(
                 self,
                 "Care Areas",
@@ -1494,10 +1721,12 @@ class TestsSetupDialog(QDialog):
         ]
         care_area_state = normalized_care_area_state(test.get("care_areas"))
         care_area_state["die_size_um"] = list(self.die_size_um)
+        care_area_state["coordinate_space"] = "wafer" if self.wafer_type == "Blank" else "die"
         dialog = CareAreasDialog(
             care_area_state,
             can_overwrite=len(same_orientation) > 1,
             test_mode=test.get("mode", "Random"),
+            wafer_map=self.wafer_map,
             defect_data=self.defect_data,
             wafer_aligned=self.wafer_aligned,
             test_name=test.get("name", "Test 1"),
@@ -1506,7 +1735,7 @@ class TestsSetupDialog(QDialog):
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted or dialog.result_state is None:
             return
-        test["care_areas"] = deepcopy(dialog.result_state)
+        self._update_care_areas(test, dialog.result_state)
         if dialog.overwrite_all:
             for other in self.tests:
                 if other is test or other.get("orientation") != test.get("orientation"):
@@ -1519,15 +1748,37 @@ class TestsSetupDialog(QDialog):
                     deepcopy(previous.get(item["name"], item))
                     for item in source["thresholds"]
                 ]
-                other["care_areas"] = target
+                target["coordinate_space"] = source["coordinate_space"]
+                target["die_size_um"] = list(self.die_size_um)
+                self._update_care_areas(other, target)
                 other["status"] = "Incomplete"
         test["status"] = "Incomplete"
         self.changed = True
+        self._rebuild_matrix()
+
+    @staticmethod
+    def _update_care_areas(test, state):
+        previous = test.get("care_areas") or {}
+        if (care_rectangles(test) != care_rectangles({"care_areas": state})
+                or previous.get("die_size_um") != state.get("die_size_um")
+                or previous.get("coordinate_space", "die") != state.get("coordinate_space", "die")):
+            test["light_trained"] = False
+            test.setdefault("light_training", {})["trained"] = False
+        test["care_areas"] = deepcopy(state)
 
     def _light_training(self):
+        self._refresh_external_wafer_context()
+        if not self._require_test_orientation("Light Training", self.current_test):
+            return
         test = self.tests[self.current_test]
-        care_state = normalized_care_area_state(test.get("care_areas"))
-        if not care_state["groups"]:
+        if test.get("mode") == "No Test":
+            QMessageBox.warning(self, "Light Training", "Define the test mode before Light Training.")
+            return
+        care_state = training_care_state(test)
+        if care_state["groups"] and not self._care_geometry_matches(care_state):
+            QMessageBox.warning(self, "Light Training", "Review Care Areas for the current wafer first.")
+            return
+        if not has_inspection_area(test):
             QMessageBox.warning(
                 self,
                 "Light Training",
@@ -1547,6 +1798,9 @@ class TestsSetupDialog(QDialog):
             return
         pixel = (test.get("inspection_optics") or {}).get("pixel_size")
         host = self.window()
+        if error := scan_error(test.get("inspection_optics")):
+            QMessageBox.warning(self, "Inspection Pixel Size", error)
+            return
         if pixel and hasattr(host, "set_test_optics_pixel"):
             host.set_test_optics_pixel(pixel)
         dialog = LightTrainingDialog(
@@ -1575,8 +1829,8 @@ class TestsSetupDialog(QDialog):
     def _segmentation(self):
         self._refresh_external_wafer_context()
         test = self.tests[self.current_test]
-        care_state = normalized_care_area_state(test.get("care_areas"))
-        if not care_state["groups"]:
+        care_state = training_care_state(test)
+        if not has_inspection_area(test):
             QMessageBox.warning(self, "Segmentation", "Define Care Areas before Segmentation.")
             return
         if not test.get("light_trained"):
@@ -1606,7 +1860,7 @@ class TestsSetupDialog(QDialog):
         dialog = SegmentationDialog(
             test.get("segmentation"),
             care_groups=eligible_groups,
-            wafer_ready=self.wafer_loaded and self.wafer_aligned,
+            wafer_ready=self._wafer_ready(),
             parent=self,
         )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
@@ -1619,7 +1873,7 @@ class TestsSetupDialog(QDialog):
 
     def _sensitivity_setup(self):
         test = self.tests[self.current_test]
-        care_state = normalized_care_area_state(test.get("care_areas"))
+        care_state = training_care_state(test)
         region_names = [item["name"] for item in care_state["thresholds"]]
         dialog = SensitivityDialog(
             test.get("sensitivity"),
@@ -1639,9 +1893,28 @@ class TestsSetupDialog(QDialog):
         self.changed = True
         self._rebuild_matrix()
 
+    def _care_geometry_matches(self, care):
+        if self.wafer_type == "Blank":
+            return (care.get("coordinate_space") == "wafer"
+                    and list(care.get("die_size_um") or []) == self.die_size_um)
+        return care.get("coordinate_space", "die") == "die"
+
     def _finish(self):
+        names = set()
+        for test in self.tests:
+            if test.get("mode") == "No Test":
+                continue
+            name = test.get("name", "").strip()
+            if not name or name.casefold() in names:
+                QMessageBox.warning(self, "Tests", "Enter a unique, non-empty Test Name for each defined test.")
+                return
+            names.add(name.casefold())
+            test["name"] = name
         for test in self.tests:
             errors = validate_test(test)
+            care = test.get("care_areas") or {}
+            if care.get("groups") and not self._care_geometry_matches(care):
+                errors.append("Review Care Areas for the current wafer type and size")
             test["validation_errors"] = errors
             test["status"] = "Valid" if not errors else "Incomplete"
         self.result_tests = deepcopy(self.tests)
@@ -1653,21 +1926,26 @@ class ChangeTestOrientationDialog(QDialog):
         super().__init__(parent)
         self.rotate_wafer = False
         self.setWindowTitle("Change Test Orientation")
-        self.setFixedSize(500, 240)
+        self.setMinimumWidth(610)
         self.setStyleSheet(
-            "QDialog { background: #efede2; font-family: Arial; font-size: 10px; }"
-            "QPushButton { min-height: 26px; padding: 2px 10px; }"
+            "QDialog { background: #efede2; font-family: Arial; font-size: 12px; }"
+            "QPushButton { min-height: 32px; padding: 2px 10px; }"
         )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 22, 26, 18)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(18)
         message = QLabel(
-            f"Change test orientation from {previous} to {requested}?\n"
-            "Light and Fourier Filter data for this test must be retrained."
+            f"Test Orientation: {previous} to {requested}\n\n"
+            "Retrain Light and any enabled Fourier Filter after changing orientation. "
+            "Care Areas, Light Training and Fourier Filter Training require the wafer "
+            "to be at the test orientation.\n\n"
+            "Don't Rotate keeps the wafer in place and sets the new Test Orientation."
         )
         message.setWordWrap(True)
-        layout.addWidget(message)
-        layout.addStretch(1)
-        buttons = QHBoxLayout()
+        message.setMinimumWidth(290)
+        layout.addWidget(message, 1)
+        buttons = QVBoxLayout()
+        buttons.setSpacing(10)
         rotate = QPushButton("Rotate Wafer & Continue")
         rotate.clicked.connect(lambda: self._accept(True))
         keep = QPushButton("Don't Rotate Wafer & Continue")

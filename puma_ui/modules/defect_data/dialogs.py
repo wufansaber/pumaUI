@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime
+import os
 from pathlib import Path
 
 from ...qt_compat import (
     QAbstractItemView,
-    QComboBox,
+    QApplication,
     QDialog,
+    QEventLoop,
     QFileDialog,
-    QHBoxLayout,
+    QGridLayout,
     QHeaderView,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -19,24 +25,36 @@ from ...qt_compat import (
     Qt,
     QVBoxLayout,
 )
+from ...recipe_store import RecipeStore
 from ...widgets import ClassicButton
+from ..run_control.models import lot_result_name_limit
+from ..results_review.dialogs import SelectLotResultsDialog
 from ..results_review.models import import_klarf_text
 
 
-LOT_RESULTS = [
-    ("Lot_300_180_001", "Deep", "Wafer 01", "Valid", "2026-08-31 14:25:10"),
-    ("Lot_300_180_002", "Deep", "Wafer 12", "Valid", "2026-09-01 09:18:42"),
-    ("Engineering_DOI", "Layer1", "Wafer 03", "Complete", "2026-09-02 17:03:21"),
-]
+def wafer_results(parsed):
+    """Split the converted lot before saving. Defect IDs can repeat across wafers."""
+    records = {wafer: [] for wafer in parsed["wafer_ids"]}
+    for defect in parsed["defects"]:
+        records[defect["wafer_id"]].append(defect)
+    for wafer, defects in records.items():
+        yield dict(
+            parsed, wafer_id=wafer, wafer_ids=[wafer], slot=parsed["wafer_slots"].get(wafer, ""),
+            source_lot_id=parsed["lot_id"], defects=defects, defect_count=len(defects),
+            selected_tests=list(dict.fromkeys(d["test"] for d in defects if d.get("test"))),
+            review_log=[f"Converted {len(defects)} defects from KLARF for wafer {wafer}."],
+        )
 
 
 class SelectDefectDataDialog(QDialog):
-    def __init__(self, attached_data=None, parent=None):
+    def __init__(self, attached_data=None, parent=None, *, store=None):
         super().__init__(parent)
+        self.store = store or getattr(parent, "recipe_store", None) or RecipeStore()
+        self.on_attachment_changed = None
         self.attached_data = dict(attached_data or {})
         self.changed = False
         self.setWindowTitle("Select Defect Data")
-        self.setFixedSize(280, 330)
+        self.resize(330, 355)
         self.setStyleSheet(
             "QDialog { background: #d7d4c9; font-family: Arial; font-size: 10px; }"
             "QPushButton { min-height: 30px; }"
@@ -65,60 +83,80 @@ class SelectDefectDataDialog(QDialog):
         end = ClassicButton("End")
         end.clicked.connect(self.accept)
         layout.addWidget(end)
+        self.commands = (select_lot, import_klarf, self.detach_button, end)
         self._refresh_status()
 
-    def _select_lot(self):
-        dialog = SelectLotResultsDialog(self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted and dialog.selected_result:
-            self.attached_data = dialog.selected_result
-            self.changed = True
+    @contextmanager
+    def _busy(self, message):
+        for button in self.commands:
+            button.setEnabled(False)
+        try:
+            self.status.setText(message)
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+            yield
+        finally:
+            for button in self.commands:
+                button.setEnabled(True)
             self._refresh_status()
 
+    def _select_lot(self):
+        dialog = SelectLotResultsDialog(
+            self.store, getattr(self.parentWidget(), "current_recipe", None), self, attach_only=True
+        )
+        if dialog.exec() == QDialog.Accepted and dialog.selected_result:
+            self._attach(dialog.selected_result)
+
+    def _attach(self, lot):
+        if not lot.get("defects"):
+            QMessageBox.warning(self, "Select Wafer", "The selected wafer has no defects.")
+            return
+        with self._busy("Attaching Lot Result..."):
+            self.attached_data = {
+                key: deepcopy(lot[key]) for key in (
+                    "lot_id", "wafer_id", "step", "device", "inspection", "status", "source_format",
+                    "inspection_geometry", "selected_tests", "defects", "die_pitch_x", "die_pitch_y",
+                    "wafer_diameter_mm", "sample_center_x", "sample_center_y", "die_origin_x", "die_origin_y",
+                    "source_path", "source_lot_id", "slot", "wafer_orientation", "defect_record_spec",
+                    "source_defect_columns", "class_lookup", "sample_test_plan",
+                ) if key in lot
+            }
+            self.attached_data.update(
+                type="Lot Result", name=lot.get("lot_id") or lot.get("inspection", ""),
+                source=lot.get("id"), wafer=lot.get("wafer_id", ""), coordinate_space="wafer",
+                defect_count=len(lot["defects"]), attached=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            self.changed = True
+
     def _import_klarf(self):
+        configured = os.environ.get("PUMA_KLARF_DIR") or self.store.get_preferences().get("klarf_dir")
+        directory = Path(configured) if configured else self.store.path.parent / "KlarfDir"
+        if not configured:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.warning(self, "Open KLARF", str(exc))
+                return
         filename, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open KLARF",
-            str(Path.home()),
-            "KLARF Files (*.klarf *.001 *.txt);;All Files (*)",
+            self, "Open KLARF", str(directory), "KLARF Files (*.klarf *.001 *.txt);;All Files (*)",
         )
         if not filename:
             return
         save_dialog = SaveImportedLotResultDialog(Path(filename).stem, self)
-        result = save_dialog.exec() if hasattr(save_dialog, "exec") else save_dialog.exec_()
-        if result != QDialog.Accepted:
+        if save_dialog.exec() != QDialog.Accepted:
             return
+        name = save_dialog.name_edit.text().strip()
         try:
-            text = Path(filename).read_text(encoding="utf-8", errors="replace")
-            parsed = import_klarf_text(text, source_path=filename)
-        except (OSError, ValueError) as exc:
+            with self._busy(f"Converting KLARF to {name}..."):
+                text = Path(filename).read_text(encoding="utf-8", errors="replace")
+                parsed = import_klarf_text(text, source_path=filename)
+                saved = self.store.save_imported_lot(name, list(wafer_results(parsed)))
+        except (OSError, ValueError, OverflowError) as exc:
             QMessageBox.warning(self, "Import KLARF", str(exc))
             return
-        wafer_ids = parsed.get("wafer_ids") or [parsed.get("wafer_id", "ImportedWafer")]
-        wafer_dialog = SelectImportedWaferDialog(wafer_ids, self)
-        wafer_result = wafer_dialog.exec() if hasattr(wafer_dialog, "exec") else wafer_dialog.exec_()
-        if wafer_result != QDialog.Accepted:
-            return
-        selected_wafer = wafer_dialog.selected_wafer
-        parsed["defects"] = [
-            defect for defect in parsed.get("defects", [])
-            if not defect.get("wafer_id") or defect.get("wafer_id") == selected_wafer
-        ]
-        parsed["defect_count"] = len(parsed["defects"])
-        parsed.update(
-            {
-                "type": "Lot Result",
-                "name": save_dialog.name_edit.text().strip(),
-                "source": filename,
-                "wafer": selected_wafer,
-                "wafer_id": selected_wafer,
-                "attached": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "status": "Converted from KLARF",
-            }
-        )
-        self.attached_data = parsed
-        self.changed = True
-        self._refresh_status()
+        by_wafer = {record["wafer_id"]: record for record in saved}
+        wafer_dialog = SelectImportedWaferDialog(list(by_wafer), self, result=parsed)
+        if wafer_dialog.exec() == QDialog.Accepted:
+            self._attach(by_wafer[wafer_dialog.selected_wafer])
 
     def _detach(self):
         if not self.attached_data:
@@ -139,151 +177,111 @@ class SelectDefectDataDialog(QDialog):
         if self.attached_data:
             self.status.setText(
                 f"Attached: {self.attached_data.get('name', '')}\n"
-                f"Type: {self.attached_data.get('type', 'Lot Result')}"
+                f"Wafer: {self.attached_data.get('wafer_id', '')}    "
+                f"Defects: {len(self.attached_data.get('defects', []))}"
             )
         else:
             self.status.setText("No defect data attached.")
         self.detach_button.setEnabled(bool(self.attached_data))
-
-    @staticmethod
-    def _simulated_defects(seed: str):
-        shift = sum(ord(character) for character in seed) % 9 / 100.0
-        return [
-            {"id": 1, "x": 0.22 + shift, "y": 0.28, "class_code": 0},
-            {"id": 2, "x": 0.51, "y": 0.46 + shift, "class_code": 0},
-            {"id": 3, "x": 0.72 - shift, "y": 0.68, "class_code": 0},
-        ]
+        if self.on_attachment_changed:
+            self.on_attachment_changed(self.attached_data)
 
 
-class SelectLotResultsDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.selected_result = None
-        self.setWindowTitle("Select Lot Results")
-        self.resize(760, 490)
-        self.setStyleSheet(
-            "QDialog { background: #efede2; font-family: Arial; font-size: 10px; }"
-            "QLineEdit, QTableWidget { background: white; min-height: 24px; }"
-            "QPushButton { min-width: 86px; min-height: 24px; }"
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        search_row = QHBoxLayout()
-        search_row.addWidget(QLabel("Find"))
-        self.find_edit = QLineEdit()
-        self.find_edit.textChanged.connect(self._populate)
-        search_row.addWidget(self.find_edit, 1)
-        clear = QPushButton("Clear")
-        clear.clicked.connect(self.find_edit.clear)
-        search_row.addWidget(clear)
-        layout.addLayout(search_row)
-
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Name", "Process Step", "Wafer", "Status", "Inspection Time"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.doubleClicked.connect(self._open)
-        layout.addWidget(self.table, 1)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        open_button = QPushButton("Open")
-        open_button.clicked.connect(self._open)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(open_button)
-        buttons.addWidget(cancel)
-        layout.addLayout(buttons)
-        self._populate()
-
-    def _populate(self, text: str = ""):
-        needle = text.strip().lower()
-        rows = [row for row in LOT_RESULTS if not needle or needle in " ".join(row).lower()]
-        self.table.setRowCount(0)
-        for values in rows:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            for column, value in enumerate(values):
-                self.table.setItem(row, column, QTableWidgetItem(value))
-        if rows:
-            self.table.selectRow(0)
-
-    def _open(self):
-        row = self.table.currentRow()
-        if row < 0:
-            return
-        self.selected_result = {
-            "type": "Lot Result",
-            "name": self.table.item(row, 0).text(),
-            "step": self.table.item(row, 1).text(),
-            "wafer": self.table.item(row, 2).text(),
-            "status": self.table.item(row, 3).text(),
-            "attached": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "defects": SelectDefectDataDialog._simulated_defects(
-                self.table.item(row, 0).text()
-            ),
-        }
-        self.accept()
-
-
-class SaveImportedLotResultDialog(QDialog):
+class SaveImportedLotResultDialog(SelectLotResultsDialog):
     def __init__(self, default_name: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Save Lot Results")
-        self.setFixedSize(420, 180)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 18)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Lot Result Name:"))
-        self.name_edit = QLineEdit(default_name)
-        row.addWidget(self.name_edit, 1)
-        layout.addLayout(row)
-        layout.addStretch(1)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        save = QPushButton("Save")
-        save.clicked.connect(self._accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(save)
-        buttons.addWidget(cancel)
-        layout.addLayout(buttons)
+        store = getattr(parent, "store", None) or RecipeStore()
+        super().__init__(store, parent=parent, attach_only=True, save_name=default_name)
+        self.name_edit.selectAll()
+        self.name_edit.setFocus()
+
+    def _open(self, *_args):
+        self._accept()
 
     def _accept(self):
-        if not self.name_edit.text().strip():
-            QMessageBox.warning(self, "Save Lot Results", "Lot Result Name is required.")
+        name = self.name_edit.text().strip()
+        limit = lot_result_name_limit(self.store.get_preferences())
+        if not name:
+            error = "Lot Result Name is required."
+        elif len(name) > limit:
+            error = f"Lot result names can contain at most {limit} characters."
+        elif any(str(item.get("lot_id", "")).casefold() == name.casefold()
+                 for item in self.store.result_summaries()):
+            error = "This Lot Result Name is already in use. Enter a new name."
+        else:
+            self.accept()
             return
-        self.accept()
+        QMessageBox.warning(self, "Save Lot Results", error)
+        self.name_edit.setFocus()
 
 
 class SelectImportedWaferDialog(QDialog):
-    def __init__(self, wafer_ids, parent=None):
+    def __init__(self, wafer_ids, parent=None, *, result=None):
         super().__init__(parent)
         self.setWindowTitle("Select Wafer")
-        self.setFixedSize(360, 180)
+        self.resize(820, 480)
+        result = result or {}
+        self.wafer_ids = list(dict.fromkeys(str(item) for item in wafer_ids if str(item).strip()))
         self.selected_wafer = ""
+        self.slots = result.get("wafer_slots") or {}
+        self.has_counts = "defects" in result
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 18)
-        layout.addWidget(QLabel("Select the Wafer ID to attach to the inspection recipe."))
-        self.wafer_combo = QComboBox()
-        self.wafer_combo.addItems([str(item) for item in wafer_ids if str(item).strip()])
-        self.selected_wafer = self.wafer_combo.currentText()
-        layout.addWidget(self.wafer_combo)
-        layout.addStretch(1)
+        fields = QGridLayout()
+        for row, (title, key) in enumerate((
+            ("Inspection Name", "inspection"), ("Device ID", "device"), ("Step ID", "step"), ("Slot ID", "slot")
+        )):
+            fields.addWidget(QLabel(title), row, 0)
+            field = QLineEdit(str(result.get(key, "")))
+            field.setReadOnly(True)
+            fields.addWidget(field, row, 1)
+            if key == "slot":
+                self.slot_edit = field
+        layout.addLayout(fields)
+        counts = {wafer: Counter() for wafer in self.wafer_ids}
+        for defect in result.get("defects") or []:
+            wafer = defect.get("wafer_id") or result.get("wafer_id")
+            if wafer in counts:
+                counts[wafer][str(defect.get("test") or "")] += 1
+        tests = [str(test) for test in result.get("selected_tests", []) if test]
+        labels = [f"Test {key}" if key.isdigit() else key for key in tests]
+        self.table = QTableWidget(len(self.wafer_ids), 3 + len(tests))
+        self.table.setHorizontalHeaderLabels(["Slot No.", "Total", "Wafer ID", *labels])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setMinimumSectionSize(78)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for row, wafer in enumerate(self.wafer_ids):
+            bins = counts[wafer]
+            values = [self.slots.get(wafer, ""), sum(bins.values()), wafer, *(bins[key] for key in tests)]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, column, item)
+        self.table.currentCellChanged.connect(self._select_row)
+        self.table.cellDoubleClicked.connect(lambda *_: self._accept())
+        layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
+        buttons.addStretch()
         ok = QPushButton("OK")
         ok.clicked.connect(self._accept)
+        ok.setEnabled(bool(self.wafer_ids))
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(ok)
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
+        if self.wafer_ids:
+            self.table.selectRow(next((i for i, key in enumerate(self.wafer_ids) if counts[key]), 0))
+
+    def _select_row(self, row, *_args):
+        self.selected_wafer = self.wafer_ids[row] if row >= 0 else ""
+        self.slot_edit.setText(str(self.slots.get(self.selected_wafer, "")))
 
     def _accept(self):
-        self.selected_wafer = self.wafer_combo.currentText().strip()
         if not self.selected_wafer:
-            QMessageBox.warning(self, "Select Wafer", "Select a Wafer ID before continuing.")
+            return
+        if self.has_counts and self.table.item(self.table.currentRow(), 1).text() == "0":
+            QMessageBox.warning(self, "Select Wafer", "Select a wafer with defect data.")
             return
         self.accept()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +20,7 @@ from puma_ui.modules.run_control import (
     RunOneWaferDialog,
     generate_inspection_result,
 )
-from puma_ui.qt_compat import QApplication, QDialog, QMessageBox
+from puma_ui.qt_compat import QApplication, QDialog, QMessageBox, QTimer
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import click, process_events, replace_text, select_combo, visible_button
@@ -274,6 +275,95 @@ class ManualRecipeOrientationWorkflowTests(unittest.TestCase):
                 set(ORIENTATIONS),
             )
             window.close()
+
+    def choose_orientation(self, page, orientation, choice):
+        def respond():
+            dialog = self.app.activeModalWidget()
+            visible_button(dialog, choice).click()
+
+        QTimer.singleShot(0, respond)
+        page.matrix.cellWidget(1, 1).setCurrentText(orientation)
+
+    def test_cancel_orientation_keeps_both_training_states_and_selection(self):
+        page = self.show_dialog(TestsSetupDialog([valid_test(1, ORIENTATIONS[2])]))
+        self.addCleanup(page.deleteLater)
+        before = deepcopy(page.tests)
+        self.choose_orientation(page, ORIENTATIONS[1], "Cancel")
+        self.assertEqual(page.matrix.cellWidget(1, 1).currentText(), ORIENTATIONS[2])
+        self.assertEqual(page.tests, before)
+        self.assertFalse(page.changed)
+        self.assertFalse(page.stage_rotation_performed)
+
+    def test_deferred_rotation_gates_training_and_keeps_filter_selection(self):
+        first = valid_test(1, ORIENTATIONS[2])
+        first["channels"][0]["use_fourier_filter"] = True
+        page = self.show_dialog(TestsSetupDialog(
+            [first, valid_test(2, ORIENTATIONS[2])], wafer_loaded=True, wafer_aligned=True,
+        ))
+        self.addCleanup(page.deleteLater)
+        other = deepcopy(page.tests[1])
+        self.choose_orientation(page, ORIENTATIONS[1], "Don't Rotate Wafer & Continue")
+        test = page.tests[0]
+        self.assertEqual(page.stage_orientation, ORIENTATIONS[2])
+        self.assertEqual(test["orientation"], ORIENTATIONS[1])
+        self.assertEqual(page.tests[1], other)
+        self.assertFalse(test["light_training"]["trained"])
+        self.assertFalse(test["fourier"]["trained"])
+        self.assertFalse(test["fourier"]["analysis_valid"])
+        self.assertTrue(test["channels"][0]["use_fourier_filter"])
+        self.assertTrue(any("Fourier" in message for message in validate_test(test)))
+        gated = ["Care Areas", "Light Training", "Fourier Filter\nTraining"]
+        self.assertTrue(all(not page.module_buttons[key].isEnabled() for key in gated))
+        self.assertTrue(page.module_buttons["Sample Plan"].isEnabled())
+        with patch.object(QMessageBox, "warning") as warning:
+            page._care_areas()
+            page._light_training()
+            page._fourier_training()
+            self.assertEqual(warning.call_count, 3)
+        page.rotate_test_button.click()
+        self.assertEqual(page.stage_orientation, ORIENTATIONS[1])
+        self.assertTrue(all(page.module_buttons[key].isEnabled() for key in gated))
+        page.test_selection.setCurrentText("All Tests")
+        page.retrain_light.setChecked(True)
+        page.do_not_retrain_valid.setChecked(False)
+        with patch.object(QMessageBox, "warning") as warning:
+            page._retrain()
+            warning.assert_called_once()
+        self.assertFalse(test["light_trained"])
+        self.assertEqual(page.tests[1], other)
+        page._select_test(1)
+        self.assertFalse(page.module_buttons["Care Areas"].isEnabled())
+
+    def test_rotate_now_switches_live_profile_but_new_tests_use_wafer_properties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = RecipeStore(Path(directory) / "recipes.json")
+            recipe = dict(store.new_recipe(), **orientation_profile("180"))
+            recipe.update(
+                wafer_properties={"type": "Patterned", "orientation": ORIENTATIONS[2]},
+                active_setup_orientation="180", tests=[valid_test(1, ORIENTATIONS[2])],
+                orientation_setups={"90": orientation_profile("90")},
+            )
+            with patch("puma_ui.main_window.RecipeStore", return_value=store):
+                window = PumaMainWindow()
+            self.addCleanup(window.deleteLater)
+            window._set_current_recipe(recipe)
+            window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True, required_orientation="180")
+            page = window.open_tests_setup()
+            self.choose_orientation(page, ORIENTATIONS[1], "Rotate Wafer & Continue")
+            self.assertEqual(window.wafer_runtime_state["required_orientation"], "90")
+            self.assertFalse(window.wafer_runtime_state["wafer_aligned"])
+            self.assertEqual(page.wafer_map["profile_marker"], "90")
+            self.assertEqual(window.current_recipe["wafer_properties"]["orientation"], ORIENTATIONS[2])
+            page._finish()
+            page = window.open_tests_setup()
+            page._add_test()
+            self.assertEqual(page.stage_orientation, ORIENTATIONS[1])
+            self.assertEqual(page.tests[1]["orientation"], ORIENTATIONS[2])
+            page._select_test(1)
+            window.rotate_wafer_button.click()
+            self.assertEqual(page.stage_orientation, ORIENTATIONS[2])
+            self.assertEqual(page.wafer_map["profile_marker"], "180")
+            self.assertEqual(window.current_recipe["orientation_setups"]["90"]["alignment"]["profile_marker"], "90")
 
     def test_rotate_wafer_choice_switches_to_an_independent_setup_profile(self):
         with tempfile.TemporaryDirectory() as directory:

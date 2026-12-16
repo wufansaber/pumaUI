@@ -7,6 +7,7 @@ import re
 import tempfile
 from typing import Optional
 
+from ...machine_profile import UI_VERSION
 from ...qt_compat import (
     QAbstractItemView,
     QCheckBox,
@@ -352,7 +353,7 @@ class InspectionPropertiesDialog(QDialog):
         for row, (label, value) in enumerate([
             ("Creation Time:", recipe.get("date_created", "-")),
             ("Last Modification:", recipe.get("last_modified", "-")),
-            ("Software Version:", recipe.get("software_version", "9.8.306")),
+            ("Software Version:", recipe.get("software_version", UI_VERSION)),
             ("Load/Save Status:", recipe.get("status", "Incomplete")),
         ]):
             details.addWidget(QLabel(label), row, 0, alignment=Qt.AlignRight)
@@ -776,7 +777,7 @@ class ExtractComponentDialog(QDialog):
                 value if value is not None
                 else source_components.get(name, {"source": self.recipe.get("inspection", "")})
             )
-        self.store.save_component_bundle(filename, self.recipe, components)
+        bundle = self.store.save_component_bundle(filename, self.recipe, components)
         self.extracted_filename = filename
         if filename not in [
             self.filename_combo.itemText(index) for index in range(self.filename_combo.count())
@@ -786,6 +787,7 @@ class ExtractComponentDialog(QDialog):
             if box.isChecked() and box.isEnabled():
                 status_item = self.table.item(row, 2)
                 status_item.setText("Extraction succeeded")
+                status_item.setToolTip(f"{filename} v{bundle['version']}")
                 status_item.setBackground(QColor("#ffffff"))
         if any(name in ("Alignment", "Wafer Layout") for name in selected):
             QMessageBox.information(
@@ -841,8 +843,6 @@ class OpenRecipeComponentDialog(QDialog):
         self.device_id = QLineEdit(str(recipe.get("device", "")))
         self.step_id = QLineEdit(str(recipe.get("step", "")))
         self.recipe_component = QLineEdit("*")
-        self.device_id.textChanged.connect(self._update_path)
-        self.step_id.textChanged.connect(self._update_path)
         form.addWidget(QLabel("Device ID:"), 0, 0, alignment=Qt.AlignRight)
         form.addWidget(self.device_id, 0, 1)
         form.addWidget(QLabel("Step ID:"), 0, 2, alignment=Qt.AlignRight)
@@ -852,9 +852,10 @@ class OpenRecipeComponentDialog(QDialog):
         layout.addLayout(form)
 
         diameter = (recipe.get("wafer_properties") or {}).get("diameter") or "300 mm"
-        self.meta = QLabel(f"Wafer Diameter: {diameter}      Version: Latest")
+        self.diameter_label = f"Wafer Diameter: {diameter}"
+        self.meta = QLabel(self.diameter_label)
         layout.addWidget(self.meta)
-        self.path_label = QLabel("")
+        self.path_label = QLabel(f"Component library: {self.store.path}")
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.path_label)
 
@@ -870,7 +871,6 @@ class OpenRecipeComponentDialog(QDialog):
         layout.addLayout(buttons)
         self._bundles = []
         self._fill_tree()
-        self._update_path()
 
     def _matching_bundles(self):
         bundles = [
@@ -908,6 +908,7 @@ class OpenRecipeComponentDialog(QDialog):
             self.tree.setCurrentItem(local.child(0))
 
     def _tree_changed(self, current, _previous):
+        self.meta.setText(self.diameter_label)
         self.files.clear()
         self.recipe_component.setText("*")
         if current is None:
@@ -915,29 +916,17 @@ class OpenRecipeComponentDialog(QDialog):
         filenames = current.data(0, Qt.UserRole) or []
         for filename in filenames:
             self.files.addItem(str(filename))
-        self._update_path()
 
     def _file_changed(self, row: int):
         if row < 0:
             return
         filename = self.files.item(row).text()
         self.recipe_component.setText(filename)
-        self._update_path()
-
-    def _component_folder(self) -> Path:
-        folder = (
-            Path(self.store.path).parent
-            / "RecipeComponents"
-            / safe_component_part(component_display_name(self.component_name))
-            / safe_component_part(self.device_id.text() or "Device")
+        bundle = next(item for item in self._bundles if item["filename"] == filename)
+        self.meta.setText(
+            f"{self.diameter_label}      Version: {bundle.get('version', 1)}"
+            f"      Source: {bundle.get('source_recipe', '')}"
         )
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder
-
-    def _update_path(self):
-        if not hasattr(self, "path_label"):
-            return
-        self.path_label.setText(f"Path: {self._component_folder()}")
 
     def _accept(self):
         filename = self.recipe_component.text().strip()
@@ -945,19 +934,8 @@ class OpenRecipeComponentDialog(QDialog):
         if bundle is None:
             QMessageBox.warning(self, self.windowTitle(), "Select a component file.")
             return
-        target = self._component_folder() / f"{safe_component_part(filename)}.json"
-        if not target.exists():
-            target.write_text(
-                f"{self.component_name}\n{filename}\n",
-                encoding="utf-8",
-            )
         self.selected_bundle = bundle
         self.accept()
-
-
-def safe_component_part(value: str) -> str:
-    cleaned = "".join("_" if character in '<>:"/\\|?*' else character for character in str(value or "").strip())
-    return cleaned.strip(" .") or "Component"
 
 
 class _ComponentFilenameField(QWidget):
@@ -988,13 +966,13 @@ class _ComponentFilenameField(QWidget):
         bundle = self.combo.currentData()
         if not bundle:
             self.display.clear()
+            self.setToolTip("")
             return
         device = bundle.get("device") or ""
         step = bundle.get("step") or ""
-        if device or step:
-            self.display.setText(f"[L] {device}\\{step}")
-        else:
-            self.display.setText(f"[L] {bundle.get('filename', '')}")
+        location = f"{device}\\{step}\\" if device or step else ""
+        self.display.setText(f"[L] {location}{bundle['filename']} (v{bundle.get('version', 1)})")
+        self.setToolTip(self.display.text())
 
     def set_arrow_visible(self, visible: bool):
         self.arrow.setVisible(bool(visible))
@@ -1181,12 +1159,11 @@ class InsertComponentDialog(QDialog):
             self.filename_fields[row].sync_display()
 
     def _insert(self):
-        updated = deepcopy(self.recipe)
+        updated = deepcopy(self.result_recipe or self.recipe)
         components = deepcopy(updated.get("components", {}))
+        versions = updated.setdefault("component_versions", {})
+        blank = (updated.get("wafer_properties") or {}).get("type") == "Blank"
         tests = list(updated.get("tests", []))
-        highest_test = max(self._listed_tests, default=0)
-        while len(tests) < highest_test:
-            tests.append({"name": f"Test {len(tests) + 1}", "status": "Incomplete"})
         selected_count = 0
         geometry_changed = False
         for row, combo in enumerate(self.component_combos):
@@ -1199,7 +1176,6 @@ class InsertComponentDialog(QDialog):
                 self.table.item(row, 2).setText("Component is not compatible")
                 continue
             value = deepcopy(value)
-            components[component_name] = value
             direct_keys = {
                 "Wafer Layout": "wafer_map",
                 "Alignment": "alignment",
@@ -1219,14 +1195,38 @@ class InsertComponentDialog(QDialog):
                     self.table.item(row, 2).setText("Component is not compatible")
                     continue
                 index, key = parts
+                care = value if key == "care_areas" else value.get("care_areas") if key == "test" else None
+                if care:
+                    if care.get("groups") and care.get("coordinate_space", "die") != ("wafer" if blank else "die"):
+                        self.table.item(row, 2).setText("Care Area wafer type mismatch")
+                        continue
+                    care.pop("setup_review_defects", None)
+                    care.pop("setup_review_filtered", None)
                 while len(tests) <= index:
                     tests.append({"name": f"Test {len(tests) + 1}", "status": "Incomplete"})
                 if key == "test":
                     tests[index] = value
+                    for suffix in ("Care Area", "Sensitivity", "Sample Plan"):
+                        versions.pop(f"{index+1}-{suffix}", None)
+                        components.pop(f"{index+1}-{suffix}", None)
                 else:
                     tests[index][key] = value
+                    tests[index]["status"] = "Incomplete"
+                    if key == "care_areas":
+                        tests[index]["light_trained"] = False
+                        tests[index].setdefault("light_training", {})["trained"] = False
+                updated["test_setup_valid"] = False
+            components[component_name] = deepcopy(value)
+            versions[component_name] = {
+                "id": bundle.get("id", ""),
+                "filename": bundle["filename"],
+                "version": bundle.get("version", 1),
+                "source_recipe": bundle.get("source_recipe", ""),
+                "created": bundle.get("created", ""),
+            }
             status_item = self.table.item(row, 2)
             status_item.setText("Insertion succeeded")
+            status_item.setToolTip(f"{bundle['filename']} v{bundle.get('version', 1)}")
             status_item.setBackground(QColor("#d0d0d0"))
             selected_count += 1
         if selected_count == 0:
@@ -1237,7 +1237,7 @@ class InsertComponentDialog(QDialog):
             return
         updated["components"] = components
         updated["tests"] = tests
-        if geometry_changed:
+        if geometry_changed and not blank:
             wafer_map = dict(updated.get("wafer_map", {}))
             wafer_map["die_corner_adjustment_required"] = True
             updated["wafer_map"] = wafer_map
@@ -1246,7 +1246,7 @@ class InsertComponentDialog(QDialog):
         updated["state"] = (
             "Inserted Alignment/Wafer Layout components. The die grid and Care Areas can shift. "
             "Adjust Die Corner before running. Review Load/Save Status and save the recipe."
-            if geometry_changed
+            if geometry_changed and not blank
             else "Recipe components inserted. Review Load/Save Status and save the recipe."
         )
         self.result_recipe = updated

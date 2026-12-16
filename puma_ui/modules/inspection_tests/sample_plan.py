@@ -6,6 +6,7 @@ from math import hypot
 from pathlib import Path
 import re
 
+from ...machine_profile import MIN_EDGE_UM
 from .. import stage_link
 from ..die_grid import InspectionGrid, edge_boundary_fraction
 from ...qt_compat import (
@@ -515,15 +516,15 @@ class SamplePlanDialog(QDialog):
         layout.addWidget(self.edge_method)
         values = QHBoxLayout()
         self.edge_percent = QDoubleSpinBox()
-        self.edge_percent.setRange(0, 100)
         self.edge_percent.setDecimals(3)
+        self.edge_percent.setRange(100 * MIN_EDGE_UM / self.grid.radius, 100)
         self.edge_percent.setSuffix(" %")
         self.edge_percent.valueChanged.connect(self._edge_percent_changed)
         values.addWidget(self.edge_percent)
         values.addWidget(QLabel("of radius ="))
         self.edge_value = QDoubleSpinBox()
         self.edge_value.setDecimals(0)
-        self.edge_value.setRange(0, self.grid.radius)
+        self.edge_value.setRange(MIN_EDGE_UM, self.grid.radius)
         self.edge_value.setSuffix(" \u00b5m")
         self.edge_value.valueChanged.connect(self._edge_value_changed)
         values.addWidget(self.edge_value)
@@ -628,6 +629,7 @@ class SamplePlanDialog(QDialog):
         self._update_edge_controls()
 
     def _sync_boundary(self):
+        self.partial_boundary.setToolTip(f"The wafer edge exclusion is always at least {MIN_EDGE_UM} um.")
         self.partial_boundary.setEnabled(self.grid.partial or self.grid.inner)
         self.partial_boundary.setValue(self.grid.boundary_um)
 
@@ -668,7 +670,9 @@ class SamplePlanDialog(QDialog):
     def _edge_method_changed(self, method):
         distance = 1 - edge_boundary_fraction(self.state, self.grid.radius)
         if method == "To current stage position":
-            self.state["stage_radius_fraction"] = min(1, hypot(*stage_link.current_stage()) / self.grid.radius)
+            self.state["stage_radius_fraction"] = min(
+                1 - MIN_EDGE_UM / self.grid.radius, hypot(*stage_link.current_stage()) / self.grid.radius
+            )
         self.state.update(edge_exclusion_method=method,
                           edge_exclusion_value=distance * (100 if method == "As % of radius" else self.grid.radius))
         self._update_edge_controls()

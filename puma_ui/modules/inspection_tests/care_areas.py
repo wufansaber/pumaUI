@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from ..die_grid import InspectionGrid, wafer_care_area
 from ...qt_compat import (
     QAbstractItemView,
     QApplication,
@@ -25,6 +26,8 @@ from ...qt_compat import (
     QMenuBar,
     QMessageBox,
     QPainter,
+    QPainterPath,
+    QRectF,
     QPen,
     QPixmap,
     QPushButton,
@@ -619,6 +622,67 @@ class SetupReviewDefectsDialog(QDialog):
         self.accept()
 
 
+def setup_review_positions(attachment, wafer_map, die_size):
+    """Keep Review in wafer coordinates and project each DOI onto the Die View."""
+    width, height = die_size
+    if width <= 0 or height <= 0:
+        return [], {}
+    layout = (attachment.get("inspection_geometry") or {}).get("layout") or wafer_map or {}
+    grid = InspectionGrid({}, dict(layout, die_pitch_width=width, die_pitch_height=height))
+    rows, positions = [], {}
+    for source in attachment.get("defects") or []:
+        defect = dict(source)
+        try:
+            key = defect["id"]
+            if "xrel" in defect and "yrel" in defect:
+                # KLARF measures microns from the lower-left, the canvas from the upper-left.
+                u, v = float(defect["xrel"]) / width, 1 - float(defect["yrel"]) / height
+                if not (attachment.get("die_pitch_x") and attachment.get("die_pitch_y")
+                        and attachment.get("wafer_diameter_mm")):
+                    left, top = grid.corner(grid.origin[0] + int(defect.get("die_x", 0)),
+                                            grid.origin[1] - int(defect.get("die_y", 0)))
+                    defect.update(x=(left + u * width) / grid.radius, y=-(top + v * height) / grid.radius)
+            elif attachment.get("coordinate_space") == "wafer" or attachment.get("inspection_geometry"):
+                _, _, u, v = grid.recipe_position(float(defect["x"]), float(defect["y"]))
+            else:
+                # Older Setup attachments stored fractions in the Die View itself.
+                u, v = float(defect["x"]), float(defect["y"])
+            if not (0 <= u <= 1 and 0 <= v <= 1):
+                continue
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        positions[key] = {"id": key, "x": u, "y": v}
+        rows.append(defect)
+    return rows, positions
+
+
+class HotSpotInstructionsDialog(QDialog):
+    def __init__(self, die_size, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Instructions")
+        layout = QGridLayout(self)
+        layout.addWidget(QLabel("Specify size of CA to be drawn around hot spots"), 0, 0, 1, 4)
+        self.width_um, self.height_um = QDoubleSpinBox(), QDoubleSpinBox()
+        for column, label, field, limit, initial in (
+            (0, "CA - Width", self.width_um, die_size[0], 9.750),
+            (2, "Height", self.height_um, die_size[1], 7.280),
+        ):
+            field.setDecimals(3)
+            field.setRange(0.001, limit)
+            field.setSingleStep(0.001)
+            field.setSuffix(" µm")
+            field.setValue(initial)
+            layout.addWidget(QLabel(label), 1, column)
+            layout.addWidget(field, 1, column + 1)
+        done = QPushButton("Done")
+        done.setDefault(True)
+        done.clicked.connect(self.accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        layout.addWidget(done, 0, 4)
+        layout.addWidget(cancel, 1, 4)
+
+
 class CareAreasDialog(QDialog):
     def __init__(
         self,
@@ -627,15 +691,26 @@ class CareAreasDialog(QDialog):
         can_overwrite=False,
         test_mode="Random",
         defect_data=None,
+        wafer_map=None,
         wafer_aligned=False,
         test_name="Test 1",
         parent=None,
     ):
         super().__init__(parent)
         self.state = normalized_care_area_state(state)
+        self.blank_wafer = self.state.get("coordinate_space") == "wafer"
+        self.view_name = "Wafer View" if self.blank_wafer else "Die View"
         self.test_mode = test_mode
         self.defect_data = deepcopy(defect_data or {})
         self.wafer_aligned = bool(wafer_aligned)
+        self.wafer_map = wafer_map or {}
+        self.review_rows, self.defect_positions = setup_review_positions(
+            self.defect_data, self.wafer_map, self.state["die_size_um"]
+        )
+        self.state["setup_review_defects"] = [
+            {**self.defect_positions[d["id"]], "marked": bool(d.get("marked")), "selected": bool(d.get("selected"))}
+            for d in self.state["setup_review_defects"] if d.get("id") in self.defect_positions
+        ]
         self.test_name = str(test_name or "Test 1")
         self.result_state = None
         self.overwrite_all = False
@@ -686,7 +761,12 @@ class CareAreasDialog(QDialog):
         self.panes.setSizes([820, 580])
         root.addWidget(self.panes, 1)
         footer = QHBoxLayout()
-        self.info = QLabel("Select a Care Area type, then drag over the Die View.")
+        self.info = QLabel(f"Select a Care Area type, then drag over the {self.view_name}.")
+        skipped = len(self.defect_data.get("defects") or []) - len(self.review_rows)
+        if skipped:
+            self.info.setText(f"Skipped {skipped} defects with missing or out-of-die coordinates.")
+        elif self.review_rows:
+            self.info.setText("Use Review to mark defects. Scroll over a defect to zoom.")
         footer.addWidget(self.review_button)
         footer.addWidget(self.info, 1)
         self.overwrite_finish_button = QPushButton("Finish && Overwrite All Tests")
@@ -708,19 +788,22 @@ class CareAreasDialog(QDialog):
         layout = QVBoxLayout(pane)
         self.die_view_layout = layout
         toolbar = QHBoxLayout()
-        toolbar.addWidget(QLabel("Die View"))
+        toolbar.addWidget(QLabel(self.view_name))
         self.zoom_out_button = QPushButton("-")
         self.zoom_out_button.setAccessibleName("Zoom out")
         self.zoom_out_button.setToolTip("Zoom Out")
         toolbar.addWidget(self.zoom_out_button)
         self.zoom = QSlider(Qt.Horizontal)
-        self.zoom.setRange(25, 300)
+        self.zoom.setRange(25, 3200)
         self.zoom.setValue(100)
         toolbar.addWidget(self.zoom, 1)
         self.zoom_value = QComboBox()
-        self.zoom_value.addItems(["25%", "50%", "75%", "100%", "150%", "200%", "300%"])
+        self.zoom_value.addItems(["25%", "50%", "75%", "100%", "150%", "200%", "300%",
+                                  "400%", "800%", "1600%", "3200%"])
+        self.zoom_value.setEditable(True)
+        self.zoom_value.lineEdit().setReadOnly(True)
         self.zoom_value.setCurrentText("100%")
-        self.zoom_value.setToolTip("Die View zoom")
+        self.zoom_value.setToolTip("Use the mouse wheel over a defect to zoom at its position.")
         self.zoom_value.setFixedWidth(66)
         toolbar.addWidget(self.zoom_value)
         self.zoom_in_button = QPushButton("+")
@@ -758,6 +841,7 @@ class CareAreasDialog(QDialog):
         macro_menu.addAction(self.acquire_macro_action)
         macro_menu.addAction(self.macro_view_action)
         self.macro_view_button.setMenu(macro_menu)
+        self.macro_view_button.setVisible(not self.blank_wafer)
         toolbar.addWidget(self.macro_view_button)
         self.measure_button = QPushButton("Measure")
         self.measure_button.setCheckable(True)
@@ -776,6 +860,8 @@ class CareAreasDialog(QDialog):
         self.show_info_action.setCheckable(True)
         self.show_info_action.setChecked(True)
         self.show_image_action = show_menu.addAction("Show Die Image")
+        self.show_image_action.setVisible(not self.blank_wafer)
+        self.acquire_macro_action.setEnabled(not self.blank_wafer)
         self.show_image_action.setCheckable(True)
         self.show_image_action.setChecked(True)
         self.show_care_areas_action = show_menu.addAction("Show Care Areas")
@@ -783,7 +869,7 @@ class CareAreasDialog(QDialog):
         self.show_care_areas_action.setChecked(True)
         self.show_defects_action = show_menu.addAction("Show Defects")
         self.show_defects_action.setCheckable(True)
-        self.show_defects_action.setChecked(True)
+        self.show_defects_action.setChecked(self.state.get("show_defects", True))
         show_menu.addSeparator()
         self.opacity_controls_action = show_menu.addAction("Layer Opacity Controls")
         self.opacity_controls_action.setCheckable(True)
@@ -807,9 +893,11 @@ class CareAreasDialog(QDialog):
         self.show_button.setMenu(show_menu)
         toolbar.addWidget(self.show_button)
         self.review_button = QPushButton("Review")
-        self.review_button.setEnabled(bool(self.defect_data) and self.wafer_aligned)
+        self.review_button.setEnabled(bool(self.review_rows) and self.wafer_aligned)
         if not self.defect_data:
             self.review_button.setToolTip("Attach defect data before opening Setup-Review.")
+        elif not self.review_rows:
+            self.review_button.setToolTip("No attached defects have usable die coordinates.")
         elif not self.wafer_aligned:
             self.review_button.setToolTip("Align the wafer before opening Setup-Review.")
         self.review_button.clicked.connect(self._open_setup_review)
@@ -823,7 +911,8 @@ class CareAreasDialog(QDialog):
             self._area_added,
             self._area_selected,
             self._measurement_completed,
-            defects=self.defect_data.get("defects", []),
+            defects=self._display_defects(),
+            on_zoom=self.zoom.setValue,
             on_stage_moved=self._stage_moved,
             on_position_inspected=self._position_inspected,
         )
@@ -935,7 +1024,6 @@ class CareAreasDialog(QDialog):
         self.more_button = QPushButton("More...")
         more_menu = QMenu(self.more_button)
         more_actions = [
-            ("Create Hot Spots from Review", self._hot_spots),
             ("Setup Care Area Border", self._more),
             ("Select Die", self._more),
             ("Re-Register", self._register_group),
@@ -949,6 +1037,8 @@ class CareAreasDialog(QDialog):
             ("Die, Border, and Display Options...", self._more),
         ]
         for label, handler in more_actions:
+            if self.blank_wafer and label == "Image Display Window":
+                continue
             more_menu.addAction(label, handler)
         self.more_button.setMenu(more_menu)
         self.group_header = QHBoxLayout()
@@ -965,14 +1055,22 @@ class CareAreasDialog(QDialog):
             ("DCA", lambda: self._new_group("DCA")),
             ("ACA", self._new_auto_group),
             ("Derived", self._derived_group),
-            ("Entire Die", self._entire_die),
+            ("Entire Wafer" if self.blank_wafer else "Entire Die", self._entire_die),
         ]
         for column, (label, handler) in enumerate(primary_actions):
             button = QPushButton(label)
             button.setIcon(care_area_group_icon(label))
             button.setIconSize(QSize(24, 24))
             button.setMinimumHeight(38)
-            button.clicked.connect(handler)
+            if label == "Derived":
+                menu = QMenu(button)
+                self.grow_action = menu.addAction("Grow / Shrink", handler)
+                self.intersect_action = menu.addAction("Intersect", handler)
+                self.hot_spots_action = menu.addAction("Hot Spots", self._hot_spots)
+                menu.aboutToShow.connect(self._update_derived_actions)
+                button.setMenu(menu)
+            else:
+                button.clicked.connect(handler)
             self.group_buttons[label] = button
             self.group_command_grid.addWidget(button, 0, column)
 
@@ -1124,7 +1222,7 @@ class CareAreasDialog(QDialog):
         if enabled:
             self.canvas.drawing_enabled = False
             self.canvas.last_measurement = None
-            self.info.setText("Measuring Tape active. Drag across the Die View to measure.")
+            self.info.setText(f"Measuring Tape active. Drag across the {self.view_name} to measure.")
         elif self.area_started:
             self.canvas.drawing_enabled = True
         self.canvas.update()
@@ -1160,11 +1258,16 @@ class CareAreasDialog(QDialog):
         self.macro_view_action.setChecked(not self.macro_view_action.isChecked())
 
     def _stage_moved(self, position):
+        if self.blank_wafer:
+            position = (position[0] - 0.5, 0.5 - position[1])
         x_um = position[0] * self.state["die_size_um"][0]
         y_um = position[1] * self.state["die_size_um"][1]
         self.info.setText(f"Stage position: X {x_um:.2f} um, Y {y_um:.2f} um")
 
     def _position_inspected(self, position):
+        if self.blank_wafer:
+            self._stage_moved(position)
+            return
         die_x, die_y = self.state.get("selected_die", [0, 0])
         x_um = position[0] * self.state["die_size_um"][0]
         y_um = position[1] * self.state["die_size_um"][1]
@@ -1182,7 +1285,7 @@ class CareAreasDialog(QDialog):
 
     def _fit_die_view(self):
         self.zoom.setValue(100)
-        self.info.setText("Die View fitted to the current pane.")
+        self.info.setText(f"{self.view_name} fitted to the current pane.")
 
     def _set_care_area_visibility(self, visible):
         for group in self.state["groups"]:
@@ -1190,6 +1293,7 @@ class CareAreasDialog(QDialog):
         self._refresh()
 
     def _set_defect_visibility(self, visible):
+        self.state["show_defects"] = bool(visible)
         self.canvas.show_defects = bool(visible)
         self.canvas.update()
 
@@ -1216,53 +1320,97 @@ class CareAreasDialog(QDialog):
             slider.setValue(int(value))
         self.canvas.update()
 
+    def _display_defects(self):
+        returned = self.state["setup_review_defects"]
+        if returned or self.state.get("setup_review_filtered"):
+            return returned
+        return list(self.defect_positions.values())
+
     def _open_setup_review(self):
-        defects = self.defect_data.get("defects") or [
-            {"id": 1, "x": 0.25, "y": 0.25, "class_code": 0},
-            {"id": 2, "x": 0.50, "y": 0.50, "class_code": 0},
-            {"id": 3, "x": 0.75, "y": 0.65, "class_code": 0},
-        ]
-        dialog = SetupReviewDefectsDialog(
-            defects,
-            self.state.get("setup_review_defects"),
-            self,
+        if not self.review_rows or not self.wafer_aligned:
+            return
+        from ..results_review.dialogs import ReviewWorkspace
+
+        previous = self.state["setup_review_defects"]
+        marks = {d["id"] for d in previous if d.get("marked")}
+        rows = [dict(d, marked=d["id"] in marks) for d in self.review_rows]
+        dialog = ReviewWorkspace(
+            dict(self.defect_data, defects=rows, defect_count=len(rows)),
+            current_recipe={"wafer_map": self.wafer_map}, setup_review=True, parent=self,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.state["setup_review_defects"] = deepcopy(dialog.result_defects)
-            marked = sum(1 for defect in dialog.result_defects if defect.get("marked"))
-            self.info.setText(
-                f"Setup-Review returned {marked} marked DOI(s). Use Derived > Hot Spots to create Care Areas."
-            )
-            self.changed = True
+        dialog.selected_ids = {d["id"] for d in previous if d.get("selected")}
+        if self.state.get("setup_review_filtered"):
+            dialog.filters["include_ids"] = [d["id"] for d in previous] or [-1]
+            dialog._refresh_defects()
+        dialog._publish_selection()
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            selected = dialog.selected_ids
+            visible = dialog.visible_defects
+            filtered = len(visible) != len(rows)
+            returned = [
+                {**self.defect_positions[d["id"]], "marked": bool(d.get("marked")),
+                 "selected": d["id"] in selected}
+                for d in visible if d["id"] in self.defect_positions
+                and (d.get("marked") or d["id"] in selected or filtered)
+            ]
+        finally:
+            dialog.deleteLater()
+        self.state["setup_review_filtered"] = filtered
+        self.state["setup_review_defects"] = returned
+        self.canvas.defects = self._display_defects()
+        self.canvas.update()
+        self._update_derived_actions()
+        count = sum(d["marked"] for d in returned)
+        self.info.setText(f"{count} marked DOI(s). Use Derived > Hot Spots to create Care Areas."
+                          if count else "Mark defects in Review to enable Derived > Hot Spots.")
+        self.changed = True
+
+    def _marked_defects(self):
+        if not self.wafer_aligned or not self.review_rows:
+            return []
+        return [d for d in self.state["setup_review_defects"] if d.get("marked")]
+
+    def _update_derived_actions(self):
+        count = len(self._selected_group_indexes())
+        self.grow_action.setEnabled(count == 1)
+        self.intersect_action.setEnabled(count == 2)
+        self.hot_spots_action.setEnabled(bool(self._marked_defects()))
 
     def _hot_spots(self):
-        defects = [
-            defect for defect in self.state.get("setup_review_defects", [])
-            if defect.get("marked")
-        ]
+        defects = self._marked_defects()
         if not defects:
-            QMessageBox.information(
-                self,
-                "Derived Hot Spots",
-                "Mark one or more defects in Setup-Review before creating Hot Spots.",
-            )
             return
-        size = 0.04
+        die_width, die_height = self.state["die_size_um"]
+        dialog = HotSpotInstructionsDialog((die_width, die_height), self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        width = dialog.width_um.value() / die_width
+        height = dialog.height_um.value() / die_height
         areas = []
         for defect in defects:
-            x = min(1.0 - size, max(0.0, float(defect.get("x", 0.5)) - size / 2))
-            y = min(1.0 - size, max(0.0, float(defect.get("y", 0.5)) - size / 2))
-            areas.append([x, y, size, size, int(defect.get("id", 0))])
-        self._new_group("Derived")
-        group = self.state["groups"][self.active_group]
-        group["name"] = f"Hot Spots {self.active_group + 1}"
-        group["areas"] = areas
-        group["source"] = "Setup-Review marked defects"
-        self.canvas.update()
-        self._refresh()
-        self.info.setText(f"Created {len(areas)} Hot Spot Care Area(s) from marked DOI(s).")
-        self.changed = True
+            x = min(1 - width, max(0, defect["x"] - width / 2))
+            y = min(1 - height, max(0, defect["y"] - height / 2))
+            areas.append([x, y, width, height, defect["id"]])
+        groups = self.state["groups"]
+        existing = {group["name"] for group in groups}
+        name = "Hot Spot"
+        suffix = 1
+        while name in existing:
+            name = f"Hot Spot{suffix}"
+            suffix += 1
+        self._finish_area()
+        self.canvas.history.append(deepcopy(groups))
+        self.canvas.redo_stack.clear()
+        self.active_group = len(groups)
+        groups.append({
+            "name": name, "kind": "Derived", "source": "Setup-Review marked defects",
+            "threshold": self.state["thresholds"][0]["name"], "cag_code": len(groups) + 1,
+            "enabled": True, "show": True, "registered": True, "verified": True,
+            "status": "OK", "areas": areas,
+        })
+        self._changed(f"Created {len(areas)} Hot Spot Care Area(s) from marked DOI(s).")
 
     def _edit_group(self):
         row = self.groups.currentRow()
@@ -1590,12 +1738,21 @@ class CareAreasDialog(QDialog):
     def _entire_die(self):
         self._new_group("CA")
         group = self.state["groups"][self.active_group]
+        if self.blank_wafer:
+            group["name"] = "Entire Wafer"
+            group["areas"] = [[0.0, 0.0, 1.0, 1.0]]
+            self._finish_area()
+            self._changed("Entire wafer assigned to the current Care Area group.")
+            return
         group["name"] = "Entire Die"
         group["areas"] = [[0.02, 0.02, 0.96, 0.96]]
         self.canvas.drawing_enabled = False
         self._changed("Entire die assigned to the current Care Area group.")
 
     def _area_added(self, rect):
+        if self.blank_wafer and wafer_care_area(rect) <= 0:
+            self.info.setText("Draw a rectangle that intersects the wafer.")
+            return
         if self.active_group < 0:
             self._new_group("CA")
         die_width, die_height = self.state.get("die_size_um", [5100.0, 16600.0])
@@ -1700,6 +1857,7 @@ class CareAreasDialog(QDialog):
 
     def _undo(self):
         if self.canvas.undo():
+            self.active_group = min(self.active_group, len(self.state["groups"]) - 1)
             self.changed = True
             self.info.setText("Previous Care Area edit restored.")
             self._refresh()
@@ -2291,6 +2449,7 @@ class CareAreasDialog(QDialog):
         self.canvas.active_group = self.active_group
         self.canvas.update()
         self._update_edit_controls()
+        self._update_derived_actions()
 
     def _set_group_pda(self, index, value):
         if 0 <= index < len(self.state["groups"]):
@@ -2329,6 +2488,7 @@ class CareAreaCanvas(QWidget):
         *,
         defects=None,
         on_stage_moved=None,
+        on_zoom=None,
         on_position_inspected=None,
         parent=None,
     ):
@@ -2338,13 +2498,15 @@ class CareAreaCanvas(QWidget):
         self.on_selected = on_selected
         self.on_measured = on_measured
         self.on_stage_moved = on_stage_moved
+        self.on_zoom = on_zoom
+        self.view_center = (0.5, 0.5)
         self.on_position_inspected = on_position_inspected
         self.active_group = -1
         self.drawing_enabled = False
         self.image_acquired = False
         self.macro_image_visible = False
         self.show_image = True
-        self.show_defects = True
+        self.show_defects = self.state.get("show_defects", True)
         self.show_rulers = True
         self.show_position_tooltips = True
         self.defects = deepcopy(defects or [])
@@ -2466,14 +2628,35 @@ class CareAreaCanvas(QWidget):
 
     def set_zoom(self, value):
         self.zoom = value / 100.0
+        if self.zoom <= 1.0:
+            self.view_center = (0.5, 0.5)
         self.update()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if not delta or not self.on_zoom or self.start is not None:
+            return super().wheelEvent(event)
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        anchor = self._from_view(pos.x(), pos.y())
+        self.on_zoom(round(self.zoom * (125 if delta > 0 else 80)))
+        if self.zoom > 1:
+            after = self._from_view(pos.x(), pos.y())
+            edge = 0.5 / self.zoom
+            self.view_center = tuple(
+                min(1 - edge, max(edge, center + before - now))
+                for center, before, now in zip(self.view_center, anchor, after)
+            )
+            self.update()
+        event.accept()
 
     def _view_geometry(self):
         width = max(1.0, self.width() * self.zoom)
         height = max(1.0, self.height() * self.zoom)
+        if self.state.get("coordinate_space") == "wafer":
+            width = height = min(width, height)
         return (
-            (self.width() - width) / 2.0,
-            (self.height() - height) / 2.0,
+            self.width() / 2 - self.view_center[0] * width,
+            self.height() / 2 - self.view_center[1] * height,
             width,
             height,
         )
@@ -2603,39 +2786,45 @@ class CareAreaCanvas(QWidget):
             )
             painter.fillRect(self.rect(), QColor("#71848b"))
             view_left, view_top, view_width, view_height = self._view_geometry()
-            if self.show_image:
-                image_opacity = max(
-                    0,
-                    min(100, int(self.state.get("die_image_opacity", 65))),
-                )
-                painter.save()
-                painter.setOpacity(image_opacity / 100.0)
-                painter.drawPixmap(
+            if self.state.get("coordinate_space") == "wafer":
+                outline = QPainterPath()
+                outline.addEllipse(QRectF(view_left, view_top, view_width, view_height))
+                painter.fillPath(outline, QColor("#d8dedc"))
+                painter.setClipPath(outline)
+            else:
+                if self.show_image:
+                    image_opacity = max(
+                        0,
+                        min(100, int(self.state.get("die_image_opacity", 65))),
+                    )
+                    painter.save()
+                    painter.setOpacity(image_opacity / 100.0)
+                    painter.drawPixmap(
+                        int(view_left),
+                        int(view_top),
+                        int(view_width),
+                        int(view_height),
+                        self.macro_image if macro_visible else self.die_image,
+                    )
+                    painter.restore()
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#d8dedc"), 1))
+                painter.drawRect(
                     int(view_left),
                     int(view_top),
                     int(view_width),
                     int(view_height),
-                    self.macro_image if macro_visible else self.die_image,
                 )
-                painter.restore()
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#d8dedc"), 1))
-            painter.drawRect(
-                int(view_left),
-                int(view_top),
-                int(view_width),
-                int(view_height),
-            )
-            grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
-            grid_color.setAlpha(100 if self.show_image else 255)
-            painter.setPen(QPen(grid_color, 1))
-            spacing = max(12, int(28 * self.zoom))
-            first_x = int(view_left) % spacing
-            first_y = int(view_top) % spacing
-            for x in range(first_x, self.width(), spacing):
-                painter.drawLine(x, 0, x, self.height())
-            for y in range(first_y, self.height(), spacing):
-                painter.drawLine(0, y, self.width(), y)
+                grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
+                grid_color.setAlpha(100 if self.show_image else 255)
+                painter.setPen(QPen(grid_color, 1))
+                spacing = max(12, int(28 * self.zoom))
+                first_x = int(view_left) % spacing
+                first_y = int(view_top) % spacing
+                for x in range(first_x, self.width(), spacing):
+                    painter.drawLine(x, 0, x, self.height())
+                for y in range(first_y, self.height(), spacing):
+                    painter.drawLine(0, y, self.width(), y)
             for index, group in enumerate(self.state["groups"]):
                 if not group.get("show", True):
                     continue
@@ -2656,8 +2845,8 @@ class CareAreaCanvas(QWidget):
                     painter.drawRect(
                         int(left),
                         int(top),
-                        int(right - left),
-                        int(bottom - top),
+                        max(1, int(right - left)),
+                        max(1, int(bottom - top)),
                     )
             for area in self.derived_preview:
                 x, y, width, height = [float(value) for value in area[:4]]
@@ -2684,12 +2873,12 @@ class CareAreaCanvas(QWidget):
                     )
                 painter.restore()
             if self.show_defects:
-                defect_color = QColor("#ef3e36")
+                defect_color = QColor("#ff00d4")
                 defect_color.setAlpha(
                     int(255 * max(0, min(100, int(self.state.get("defect_opacity", 100)))) / 100)
                 )
-                painter.setBrush(defect_color)
-                painter.setPen(QPen(QColor("#8f1714"), 1))
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(defect_color, 2))
                 for defect in self.defects:
                     try:
                         x = float(defect.get("x", defect.get("x_rel", -1)))
@@ -2699,12 +2888,12 @@ class CareAreaCanvas(QWidget):
                     if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
                         continue
                     view_x, view_y = self._to_view(x, y)
-                    painter.drawEllipse(
-                        int(view_x) - 3,
-                        int(view_y) - 3,
-                        7,
-                        7,
-                    )
+                    cx, cy = round(view_x), round(view_y)
+                    if defect.get("marked"):
+                        painter.drawRect(cx - 4, cy - 4, 8, 8)
+                    else:
+                        painter.drawLine(cx - 5, cy, cx + 5, cy)
+                        painter.drawLine(cx, cy - 5, cx, cy + 5)
             if self.stage_position is not None:
                 x, y = self._to_view(*self.stage_position)
                 x = int(x)

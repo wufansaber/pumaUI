@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 from uuid import uuid4
 
+from .machine_profile import UI_VERSION
 from .config import DEFAULT_OPERATOR
 
 
@@ -375,7 +376,10 @@ class RecipeStore:
             "recipe_id": item.get("recipe_id", ""),
             "scribe_id": item.get("scribe_id", ""),
             "status": item.get("status", ""),
-            "defect_count": item.get("defect_count", 0),
+            "defect_count": item.get("defect_count", len(item.get("defects") or [])),
+            "slot": item.get("slot", ""),
+            "repeat_index": item.get("repeat_index", ""),
+            "wafer_orientation": item.get("wafer_orientation"),
             "created": item.get("created", ""),
             "completed": item.get("completed", ""),
             "is_demo": bool(item.get("is_demo", False)),
@@ -391,6 +395,10 @@ class RecipeStore:
 
     def _result_shard_path(self, result_id: str) -> Path:
         return self.path.parent / "results" / f"{result_id}.json"
+
+    def result_path(self, result_id: str) -> Path:
+        shard = self._result_shard_path(result_id)
+        return shard if shard.is_file() else self._results_path()
 
     def _read_result_shard(self, result_id: str) -> Optional[dict]:
         path = self._result_shard_path(result_id)
@@ -452,7 +460,8 @@ class RecipeStore:
             return
         self._results = []
         self._result_backups = []
-        self._results_loaded = True
+        # A large first lot may be stored entirely in per-wafer shards.
+        self._results_loaded = not bool(self._data.get("result_index"))
 
     def _ensure_results(self):
         if self._results_loaded:
@@ -572,7 +581,7 @@ class RecipeStore:
         result.setdefault("last_modified", result["date_created"])
         result.setdefault("status", "Incomplete")
         result.setdefault("approval", "Engineering")
-        result.setdefault("software_version", "9.8.306")
+        result.setdefault("software_version", UI_VERSION)
         result.setdefault("wafer_orientation", "180 deg")
         result.setdefault("auto_learn", "No")
         result.setdefault("state", "Recipe setup is incomplete.")
@@ -742,9 +751,11 @@ class RecipeStore:
         if previous is None:
             self._data["components"].append(bundle)
         else:
+            bundle["id"] = previous.get("id") or bundle["id"]
+            bundle["version"] = int(previous.get("version") or 1) + 1
             previous.clear()
             previous.update(bundle)
-        self.record_history("Extract Components", source_recipe, filename, persist=False)
+        self.record_history("Extract Components", source_recipe, f"{filename} v{bundle['version']}", persist=False)
         self.flush()
         return deepcopy(bundle)
 
@@ -840,6 +851,34 @@ class RecipeStore:
             None,
         )
         return deepcopy(result) if result else None
+
+    def save_imported_lot(self, name: str, wafers: list[dict]) -> list[dict]:
+        """Publish all wafers of a new lot in one result-index update."""
+        name = name.strip()
+        if not name or not wafers:
+            raise ValueError("A lot name and wafer results are required.")
+        if any(str(item.get("lot_id", "")).casefold() == name.casefold()
+               for item in self.result_summaries()):
+            raise ValueError("This Lot Result Name is already in use. Enter a new name.")
+        created = _now()
+        saved = [dict(wafer, lot_id=name, id=uuid4().hex, created=created, completed=created)
+                 for wafer in wafers]
+        previous = self._data.get("result_index") or []
+        try:
+            if self._results_loaded:
+                self._results.extend(saved)
+                self._persist_results(changed_ids={item["id"] for item in saved})
+            else:
+                for item in saved:
+                    self._write_result_shard(item)
+                self._data["result_index"] = previous + [self._result_summary(item) for item in saved]
+                self.flush()
+        except (OSError, TypeError, ValueError):
+            self._data["result_index"] = previous
+            if self._results_loaded:
+                del self._results[-len(saved):]
+            raise
+        return saved
 
     def save_result(self, result: dict) -> dict:
         saved = deepcopy(result)

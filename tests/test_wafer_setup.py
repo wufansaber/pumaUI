@@ -73,6 +73,8 @@ from puma_ui.modules.inspection_tests.fourier import (
 )
 from puma_ui.modules.inspection_tests.care_areas import (
     ApplyOffsetDialog,
+    HotSpotInstructionsDialog,
+    setup_review_positions,
     CareAreaImportDialog,
     CopyFillDialog,
     RegisterCareAreaGroupDialog,
@@ -206,8 +208,8 @@ class WaferSetupTests(unittest.TestCase):
         self.assertFalse(specify.use_die_pitch.isChecked())
         self.assertFalse(specify.x_pitch.isEnabled())
         self.assertFalse(specify.y_pitch.isEnabled())
-        self.assertEqual(specify.x_pitch.value(), 1200.0)
-        self.assertEqual(specify.y_pitch.value(), 1200.0)
+        self.assertEqual(specify.x_pitch.value(), 1500.0)
+        self.assertEqual(specify.y_pitch.value(), 1500.0)
         self.assertIn("μm", specify.x_pitch.suffix())
         specify.use_die_pitch.setChecked(True)
         self.assertTrue(specify.x_pitch.isEnabled())
@@ -274,7 +276,7 @@ class WaferSetupTests(unittest.TestCase):
             "puma_ui.modules.wafer_map.dialog.WaferMapSiteSelectionDialog", FakeSites,
         ):
             small._open_die_values()
-        self.assertIn("1200", warning.call_args.args[2])
+        self.assertIn("1500", warning.call_args.args[2])
         self.assertEqual(created, [])
         self.assertFalse(small.die_pattern_defined)
 
@@ -947,7 +949,7 @@ class WaferSetupTests(unittest.TestCase):
         first = default_test(1)
         second = default_test(2)
         second["name"] = "Edge Scan"
-        second["inspection_optics"]["pixel_size"] = "SL1020"
+        second["inspection_optics"]["pixel_size"] = "sL990"
         recipe["tests"] = [first, second]
         window.selected_test_index = 1
         window.wafer_runtime_state["wafer_loaded"] = True
@@ -967,7 +969,7 @@ class WaferSetupTests(unittest.TestCase):
             window._test_overview_values(
                 "Inspection Optics", "Magnification\n(Pixel Size)", 1
             )[0].text(),
-            "SL1020",
+            "sL990",
         )
         with patch.object(window, "open_tests_setup") as open_tests:
             window.overview_action_labels[("Care Areas", 1)].activate()
@@ -1293,7 +1295,7 @@ class WaferSetupTests(unittest.TestCase):
         }
         test = default_test(1)
         test["name"] = "Production Test"
-        test["inspection_optics"]["pixel_size"] = "SL8686"
+        test["inspection_optics"]["pixel_size"] = "sL925"
         test["channels"][0]["use_fourier_filter"] = True
         test["care_areas"]["border"] = {"x": 3.25, "y": 4.5}
         test["sample_plan"]["inspection_type"] = "Partial Die"
@@ -1331,7 +1333,7 @@ class WaferSetupTests(unittest.TestCase):
         )
         self.assertEqual(
             window._test_overview_values("Inspection Optics", "Magnification\n(Pixel Size)")[0].text(),
-            "SL8686",
+            "sL925",
         )
         self.assertEqual(window._test_overview_values("Fourier Filter", "1 (Left)")[0].text(), "On")
         self.assertEqual(
@@ -2521,7 +2523,8 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(recipe["wafer_map"]["geometry_rotation_degrees"], 270)
 
     def test_geometry_changes_detach_attached_defect_data(self):
-        recipe = {"defect_data": {"name": "Lot_1"}}
+        care = {"setup_review_defects": [{"id": 7, "marked": True}], "groups": [{"name": "Hot Spot"}]}
+        recipe = {"defect_data": {"name": "Lot_1"}, "tests": [{"care_areas": care}]}
         unchanged = {"die_pitch_width": 5000.0, "origin_die": [10, 10]}
         self.assertFalse(PumaMainWindow._detach_defect_data_for_geometry_change(
             recipe, unchanged, dict(unchanged),
@@ -2533,6 +2536,8 @@ class WaferSetupTests(unittest.TestCase):
             recipe, unchanged, changed,
         ))
         self.assertEqual(recipe["defect_data"], {})
+        self.assertFalse(care.get("setup_review_defects"))
+        self.assertEqual(care["groups"], [{"name": "Hot Spot"}])
 
     def test_advanced_review_optics_named_settings_and_apply(self):
         dialog = AdvancedOpticsDialog()
@@ -2543,14 +2548,14 @@ class WaferSetupTests(unittest.TestCase):
             dialog.named_settings_title.geometry().bottom(),
             dialog.named_settings.geometry().top(),
         )
-        dialog.pixel_size.setCurrentText("SL8687")
+        dialog.pixel_size.setCurrentText("sL995")
         dialog.focus_offset.setValue(1.234)
         dialog.named_settings.setCurrentText("Review High Mag")
         dialog._save_named_setting()
-        dialog.pixel_size.setCurrentText("SL8685")
+        dialog.pixel_size.setCurrentText("sL915")
         dialog.focus_offset.setValue(0.0)
         dialog._load_named_setting()
-        self.assertEqual(dialog.pixel_size.currentText(), "SL8687")
+        self.assertEqual(dialog.pixel_size.currentText(), "sL995")
         self.assertAlmostEqual(dialog.focus_offset.value(), 1.234)
         dialog._accept()
         self.assertEqual(dialog.result(), QDialog.Accepted)
@@ -2618,7 +2623,7 @@ class WaferSetupTests(unittest.TestCase):
         dialog.optics_source.setCurrentText("Alignment")
         dialog._load_optics_source()
         self.assertEqual(dialog.loaded_optics_source, "Alignment")
-        self.assertEqual(dialog.optics_controls["Pixel Size"].currentText(), "SL8686")
+        self.assertEqual(dialog.optics_controls["Pixel Size"].currentText(), "sL915")
         self.assertEqual(dialog.optics_focus.text(), "0.125 um")
         self.assertEqual(dialog.optics_table.item(2, 3).text(), "2.30")
         self.assertEqual(dialog.optics_table.item(0, 6).checkState(), Qt.Checked)
@@ -2635,18 +2640,18 @@ class WaferSetupTests(unittest.TestCase):
         dialog._acquire_image()
         first = dialog.current_image.currentText()
         self.assertEqual(first, "1 (Left)")
-        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
+        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "sL915")
         self.assertEqual(dialog.viewport.capture["x"], 1200.0)
-        dialog.optics_controls["Pixel Size"].setCurrentText("SL8686")
+        dialog.optics_controls["Pixel Size"].setCurrentText("sL925")
         dialog.optics_controls["Incidence"].setCurrentText("Normal")
-        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "SL8685")
+        self.assertEqual(dialog.captured_images[first]["optics"]["pixel_size"], "sL915")
         self.assertEqual(dialog.viewport.capture["optics"]["incidence"], "Oblique")
         self.assertIn("next acquired", dialog.status_label.text())
         dialog._acquire_image()
         self.assertEqual(dialog.current_image.currentText(), "1 (Left)")
-        self.assertEqual(dialog.captured_images["1 (Left)"]["optics"]["pixel_size"], "SL8686")
+        self.assertEqual(dialog.captured_images["1 (Left)"]["optics"]["pixel_size"], "sL925")
         self.assertEqual(dialog.captured_images["1 (Left)"]["optics"]["incidence"], "Normal")
-        self.assertEqual(dialog.viewport.capture["optics"]["pixel_size"], "SL8686")
+        self.assertEqual(dialog.viewport.capture["optics"]["pixel_size"], "sL925")
 
     def test_stage_motion_pans_a_real_wafer_photograph(self):
         from puma_ui.modules.image_display.wafer_field import (
@@ -3055,17 +3060,192 @@ class WaferSetupTests(unittest.TestCase):
         self.assertTrue(ready.review_button.isEnabled())
 
     def test_setup_review_hot_spots_use_only_marked_defects(self):
-        dialog = CareAreasDialog(state={
-            "setup_review_defects": [
-                {"id": 1, "x": 0.25, "y": 0.25, "marked": True},
-                {"id": 2, "x": 0.75, "y": 0.75, "marked": False},
-            ],
-        })
-        dialog._hot_spots()
+        from puma_ui.modules.results_review.dialogs import ReviewWorkspace
+
+        lot = {"defects": [
+            {"id": 1, "x": 0.25, "y": 0.25, "class_code": 12},
+            {"id": 2, "x": 0.75, "y": 0.75, "class_code": 5},
+        ]}
+        dialog = CareAreasDialog({"die_size_um": [5000, 10000]}, defect_data=lot, wafer_aligned=True)
+        self.assertIn(dialog.hot_spots_action, dialog.group_buttons["Derived"].menu().actions())
+        self.assertFalse(dialog.hot_spots_action.isEnabled())
+
+        def select_only(review):
+            review._mark_selected(True)
+            self.assertFalse(any(d.get("marked") for d in review.visible_defects))
+            review._grid_id_clicked(1, review.grid_columns.index("id"))
+            return QDialog.Accepted
+
+        with patch.object(ReviewWorkspace, "exec", select_only):
+            dialog._open_setup_review()
+        self.assertFalse(dialog.hot_spots_action.isEnabled())
+        self.assertEqual([d["id"] for d in dialog.canvas.defects], [2])
+        self.assertTrue(dialog.canvas.defects[0]["selected"])
+        self.assertFalse(dialog.canvas.defects[0]["marked"])
+
+        def mark(review):
+            review._clear_selection()
+            review._toggle_selected_id(1)
+            edit = next(a.menu() for a in review.access_menu_bar.actions() if a.text() == "Edit")
+            next(a for a in edit.actions() if a.text() == "Mark Selected Defects").trigger()
+            review._toggle_selected_id(2)
+            return QDialog.Accepted
+
+        with patch.object(ReviewWorkspace, "exec", mark):
+            dialog._open_setup_review()
+        self.assertTrue(dialog.hot_spots_action.isEnabled())
+        self.assertEqual([d["marked"] for d in dialog.canvas.defects], [True, False])
+        self.assertNotIn("marked", lot["defects"][0])
+        with patch.object(HotSpotInstructionsDialog, "exec", return_value=QDialog.Rejected):
+            dialog._hot_spots()
+        self.assertFalse(dialog.state["groups"])
+
+        def size(instructions):
+            instructions.width_um.setValue(10.125)
+            instructions.height_um.setValue(20.250)
+            return QDialog.Accepted
+
+        with patch.object(HotSpotInstructionsDialog, "exec", size):
+            dialog.hot_spots_action.trigger()
         group = dialog.state["groups"][-1]
         self.assertEqual(group["kind"], "Derived")
+        self.assertEqual(group["status"], "OK")
         self.assertEqual(len(group["areas"]), 1)
-        self.assertEqual(group["areas"][0][-1], 1)
+        x, y, w, h, key = group["areas"][0]
+        self.assertEqual(key, 1)
+        self.assertAlmostEqual(w * 5000, 10.125)
+        self.assertAlmostEqual(h * 10000, 20.250)
+        self.assertAlmostEqual(x + w / 2, 0.25)
+        self.assertAlmostEqual(y + h / 2, 0.25)
+        self.assertFalse(dialog.canvas.drawing_enabled)
+        dialog.show_defects_action.setChecked(False)
+        dialog._finish(False)
+        restored = CareAreasDialog(dialog.result_state, defect_data=lot, wafer_aligned=True)
+        self.assertFalse(restored.canvas.show_defects)
+        self.assertTrue(restored.hot_spots_action.isEnabled())
+        self.assertEqual(restored.canvas.defects, dialog.canvas.defects)
+        stale = CareAreasDialog(dialog.result_state, wafer_aligned=True)
+        self.assertFalse(stale.hot_spots_action.isEnabled())
+        self.assertFalse(stale.canvas.defects)
+
+    def test_setup_review_filter_cancel_and_empty_data(self):
+        from puma_ui.modules.results_review.dialogs import ReviewWorkspace
+
+        empty = CareAreasDialog(defect_data={"name": "no defects"}, wafer_aligned=True)
+        self.assertFalse(empty.review_button.isEnabled())
+        lot = {"defects": [{"id": i, "x": 0.3, "y": 0.2} for i in (1, 2, 3)]}
+        dialog = CareAreasDialog(defect_data=lot, wafer_aligned=True)
+
+        def filtered(review):
+            review._select_all_visible()
+            review._mark_selected(True)
+            review._clear_selection()
+            review._toggle_selected_id(3)
+            review._filter_out()
+            return QDialog.Accepted
+
+        with patch.object(ReviewWorkspace, "exec", filtered):
+            dialog._open_setup_review()
+        with patch.object(ReviewWorkspace, "exec", return_value=QDialog.Rejected):
+            dialog._open_setup_review()
+        self.assertEqual([d["id"] for d in dialog.canvas.defects], [1, 2])
+        with patch.object(HotSpotInstructionsDialog, "exec", return_value=QDialog.Accepted):
+            dialog._hot_spots()
+        self.assertEqual([area[4] for area in dialog.state["groups"][0]["areas"]], [1, 2])
+        dialog._undo()
+        self.assertFalse(dialog.state["groups"])
+        dialog._redo()
+        self.assertEqual(len(dialog.state["groups"]), 1)
+
+    def test_setup_review_attaches_saved_lot_to_current_test_and_segmentation(self):
+        from puma_ui.modules.results_review.dialogs import ReviewWorkspace, SelectLotResultsDialog
+        from puma_ui.modules.inspection_tests.dialog import default_test, SegmentationDialog
+        from puma_ui.recipe_store import RecipeStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = RecipeStore(Path(folder) / "recipes.json")
+            result = store.save_result({
+                "lot_id": "LOT-A", "wafer_id": "W02", "inspection": "Inspection",
+                "defects": [{"id": 53, "x": -0.33, "y": 0.4, "class_code": 22}],
+            })
+            store.save_result({"lot_id": "Other", "wafer_id": "W03", "defects": []})
+            host = QDialog()
+            host.recipe_store = store
+            attachment = SelectDefectDataDialog(parent=host)
+
+            def pick(picker):
+                picker.search.setText("LOT-A")
+                picker._open()
+                return picker.result()
+
+            with patch.object(SelectLotResultsDialog, "exec", pick):
+                attachment._select_lot()
+            self.assertEqual(attachment.attached_data["defects"][0]["id"], 53)
+            self.assertFalse(store.get_result(result["id"]).get("review_recent"))
+
+        tests = TestsSetupDialog([default_test(1), default_test(2)], wafer_loaded=True,
+                                 wafer_aligned=True, initial_test_index=1, defect_data=attachment.attached_data)
+
+        def mark(review):
+            self.assertEqual(review.visible_defects[0]["class_code"], 22)
+            review._select_all_visible()
+            review._mark_selected(True)
+            return QDialog.Accepted
+
+        def edit(care):
+            care._open_setup_review()
+            care._hot_spots()
+            care._finish(False)
+            return care.result()
+
+        with patch.object(CareAreasDialog, "exec", edit), patch.object(ReviewWorkspace, "exec", mark), \
+                patch.object(HotSpotInstructionsDialog, "exec", return_value=QDialog.Accepted):
+            tests._care_areas()
+        tests.tests[1]["light_trained"] = True
+        tests.tests[1]["fourier_trained"] = True
+
+        def check_segmentation(segmentation):
+            self.assertEqual(segmentation.care_groups[0]["areas"][0][-1], 53)
+            return QDialog.Rejected
+
+        with patch.object(SegmentationDialog, "exec", check_segmentation):
+            tests._segmentation()
+        tests._finish()
+        self.assertFalse(tests.result_tests[0]["care_areas"]["groups"])
+        self.assertEqual(tests.result_tests[1]["care_areas"]["groups"][0]["areas"][0][-1], 53)
+
+    def test_setup_review_zoom_preserves_defect_position_and_fit(self):
+        from unittest.mock import MagicMock
+
+        dialog = CareAreasDialog()
+        canvas = dialog.canvas
+        px, py = canvas._to_view(0.25, 0.75)
+        event = MagicMock()
+        event.angleDelta.return_value.y.return_value = 120
+        event.position.return_value.x.return_value = px
+        event.position.return_value.y.return_value = py
+        for _ in range(16):
+            canvas.wheelEvent(event)
+        self.assertEqual(dialog.zoom_value.currentText(), "3200%")
+        self.assertAlmostEqual(canvas._from_view(px, py)[0], 0.25)
+        self.assertAlmostEqual(canvas._from_view(px, py)[1], 0.75)
+        dialog._fit_die_view()
+        self.assertEqual(canvas.view_center, (0.5, 0.5))
+        self.assertEqual(canvas.zoom, 1.0)
+
+    def test_setup_review_lot_and_klarf_map_to_same_die_position(self):
+        layout = {"die_pitch_width": 5000, "die_pitch_height": 10000,
+                  "diameter_um": 300000, "die_corner_stage": [0, 0]}
+        lot = {"inspection_geometry": {"layout": layout}, "defects": [
+            {"id": 1, "x": -3750 / 150000, "y": -2500 / 150000},
+        ]}
+        klarf = {"defects": [{"id": 1, "xrel": 1250, "yrel": 7500, "die_x": -1, "die_y": 0}]}
+        expected = {1: {"id": 1, "x": 0.25, "y": 0.25}}
+        for attachment in (lot, klarf):
+            rows, positions = setup_review_positions(attachment, layout, [5000, 10000])
+            self.assertEqual(positions, expected)
+            self.assertAlmostEqual(rows[0]["x"], -3750 / 150000)
+            self.assertAlmostEqual(rows[0]["y"], -2500 / 150000)
 
     def test_apply_offset_requires_mark_before_done_and_uses_microns(self):
         groups = [{"name": "CA", "areas": [[0.1, 0.2, 0.3, 0.2]]}]
@@ -3187,7 +3367,8 @@ class WaferSetupTests(unittest.TestCase):
         active_regions.assert_called_once()
 
     def test_sample_plan_screen_buttons_change_state_and_report_actions(self):
-        dialog = SamplePlanDialog()
+        # Choose a band containing complete dies inside the hardware exclusion.
+        dialog = SamplePlanDialog({"edge_exclusion_value": 10000})
         self.assertTrue(all(button.isEnabled() for button in dialog.command_buttons.values()))
 
         secondary = next(
@@ -4045,7 +4226,8 @@ EndOfFile;
             path = Path(temp_dir) / "input.klarf"
             path.write_text(klarf, encoding="utf-8")
 
-            dialog = SelectDefectDataDialog()
+            from puma_ui.recipe_store import RecipeStore
+            dialog = SelectDefectDataDialog(store=RecipeStore(Path(temp_dir) / "recipes.json"))
             with patch(
                 "puma_ui.modules.defect_data.dialogs.QFileDialog.getOpenFileName",
                 return_value=(str(path), "KLARF Files"),
@@ -4096,7 +4278,7 @@ EndOfFile;
     def test_alignment_parameters_dialog_matches_auto_site_figure(self):
         dialog = AutoSiteAlignmentParametersDialog(test_optics_defined=False)
         self.assertEqual(dialog.windowTitle(), "Alignment Parameters")
-        self.assertEqual(dialog.pixel_size.currentText(), "SL610")
+        self.assertEqual(dialog.pixel_size.currentText(), "sL915")
         self.assertEqual(dialog.channel.currentText(), "3 (Center)")
         self.assertTrue(dialog.user_defined.isChecked())
         self.assertFalse(dialog.production_optics.isEnabled())
@@ -4189,7 +4371,7 @@ EndOfFile;
     def test_df_and_bf_alignment_parameter_dialogs_match_the_manual(self):
         darkfield = AlignmentParametersDialog(test_optics_defined=False)
         self.assertEqual(darkfield.windowTitle(), "Alignment Parameters")
-        self.assertEqual(darkfield.pixel_size.currentText(), "SL610")
+        self.assertEqual(darkfield.pixel_size.currentText(), "sL915")
         self.assertEqual(darkfield.channel.currentText(), "3 (Center)")
         self.assertTrue(darkfield.user_defined.isChecked())
         self.assertFalse(darkfield.production_optics.isEnabled())
@@ -4237,7 +4419,7 @@ EndOfFile;
         self.assertIn("keep the new alignment data", question.call_args.args[2])
         self.assertTrue(menu.alignment_result["relearn"])
         self.assertTrue(menu.alignment_result["qualified"])
-        self.assertEqual(menu.alignment_result["pixel_size"], "SL610")
+        self.assertEqual(menu.alignment_result["pixel_size"], "sL915")
         self.assertEqual(menu.alignment_result["alignment_channel"], "3 (Center)")
         self.assertEqual(menu.alignment_result["primary_production_test"], "1")
         self.assertEqual(menu.result(), QDialog.Accepted)
@@ -4394,7 +4576,7 @@ EndOfFile;
     def test_derivative_reselection_returns_to_the_old_die_origin(self):
         parameters = AlignmentParametersDialog(reselection=True)
         self.assertEqual(parameters.windowTitle(), "Alignment Parameters")
-        self.assertEqual(parameters.pixel_size.currentText(), "SL510")
+        self.assertEqual(parameters.pixel_size.currentText(), "sL915")
         self.assertEqual(parameters.channel.currentText(), "3 (Center)")
         self.assertFalse(parameters.user_defined.isChecked())
         self.assertTrue(parameters.production_optics.isChecked())
@@ -4471,7 +4653,7 @@ EndOfFile;
         self.assertTrue(menu.alignment_result["derivative_origin_reselected"])
         self.assertEqual(menu.alignment_result["derivative_reference"], "Select Die Origin")
         self.assertEqual(menu.alignment_result["die_origin"], [-2370.0, 800.0])
-        self.assertEqual(menu.alignment_result["pixel_size"], "SL510")
+        self.assertEqual(menu.alignment_result["pixel_size"], "sL915")
         self.assertEqual(menu.alignment_result["primary_production_test"], "1")
         self.assertFalse(menu.alignment_result["relearn"])
         self.assertEqual(menu.result(), QDialog.Accepted)
@@ -4670,7 +4852,7 @@ EndOfFile;
         self.assertIn("Temporary Manual Alignment", seen["text"])
         self.assertIn("next wafer in the lot", seen["text"])
         self.assertIn("20 seconds", seen["countdown"])
-        self.assertEqual(stored.alignment_result["pixel_size"], "SL610")
+        self.assertEqual(stored.alignment_result["pixel_size"], "sL915")
         self.assertEqual(stored.alignment_result["alignment_channel"], "3 (Center)")
         self.assertEqual(stored.alignment_result["optics_to_use"], "User defined")
         self.assertTrue(stored.alignment_result["keep_old_wafer_center"])
@@ -4681,7 +4863,7 @@ EndOfFile;
         self.assertNotIn("temporary_alignment", saved)
         self.assertEqual(saved["site_coordinates"], [[-1800.0, 1200.0], [-800.0, 1200.0]])
         runtime = current_temporary_alignment()
-        self.assertEqual(runtime["pixel_size"], "SL610")
+        self.assertEqual(runtime["pixel_size"], "sL915")
         self.assertEqual(runtime["channel"], "3 (Center)")
         self.assertEqual(runtime["source"], "temporary_manual_alignment")
         self.assertTrue(runtime["alignment_image_saved"])

@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Optional
 
+from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
+from ..optics import PIXEL_SIZES
 from ..image_display.dialog import AdvancedOpticsDialog, ImageDisplayWindow, SIMULATED_ALIGNMENT_IMAGES
 from ...qt_compat import (
     QCheckBox,
@@ -301,6 +303,8 @@ class AlignmentMenuDialog(QDialog):
     def apply_alignment_optics_override(self, snapshot):
         state = dict(self.alignment_result or self.alignment_state)
         state["alignment_optics"] = deepcopy(snapshot)
+        if scan_line(snapshot.get("pixel_size")) in SCAN_LINES:
+            state["pixel_size"] = scan_line(snapshot["pixel_size"])
         state["optics_source"] = "Current inspection optics"
         self.alignment_result = state
 
@@ -415,7 +419,7 @@ class AlignmentMenuDialog(QDialog):
     def _apply_die_corner_result(self, dialog):
         parameters = getattr(self, "_alignment_parameters", None)
         if parameters is None:
-            pixel_size = "SL610"
+            pixel_size = DEFAULT_SCAN_LINE
             channel = "3 (Center)"
             use_primary = False
             production_test = ""
@@ -854,11 +858,21 @@ class AlignmentMenuDialog(QDialog):
                 "Define alignment sites before changing and retraining alignment optics.",
             )
             return
-        dialog = AlignmentParametersDialog(self.alignment_state.get("mode", "DF"), self)
+        state = self.alignment_result or self.alignment_state
+        dialog = AlignmentParametersDialog(state.get("mode", "DF"), self)
+        dialog.pixel_size.setCurrentText(scan_line(state.get("pixel_size", DEFAULT_SCAN_LINE)))
+        dialog.channel.setCurrentText(state.get("alignment_channel") or "3 (Center)")
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
-            self.alignment_result = dict(self.alignment_result or self.alignment_state)
-            self.alignment_result.update({"optics_retrained": True, "sites_defined": True})
+            self.alignment_result = dict(state)
+            pixel = dialog.pixel_size.currentText()
+            self.alignment_result.update(
+                optics_retrained=True, sites_defined=True, pixel_size=pixel,
+                alignment_channel=dialog.channel.currentText(),
+            )
+            if state.get("alignment_optics"):
+                self.alignment_result["alignment_optics"] = dict(state["alignment_optics"], pixel_size=pixel)
+            self.image_display.set_inspection_pixel(pixel)
             self._refresh_action_states()
             self._set_alignment_status("Optics updated and retrained")
 
@@ -1002,7 +1016,7 @@ class AlignmentImagingModeDialog(QDialog):
         self.setFixedSize(560, 248)
         self.selected_mode = "DF"
         self.bf_dual_magnification = True
-        self.df_pixel_size = "SL610"
+        self.df_pixel_size = DEFAULT_SCAN_LINE
         self.df_channel = "3 (Center)"
         self.df_user_defined = True
         self.bf_low_pixel_size = "1.000 (10X)"
@@ -1096,6 +1110,41 @@ class AlignmentImagingModeDialog(QDialog):
             self.accept()
 
 
+def _link_production_scan_line(page):
+    """Show the saved scan line when the operator chooses production optics."""
+    owner = page.parentWidget()
+    while owner is not None and not hasattr(owner, "current_recipe"):
+        owner = owner.parentWidget()
+    tests = (getattr(owner, "current_recipe", None) or {}).get("tests") or []
+    if not tests:
+        return
+    selector = getattr(page, "production_test", None)
+
+    def refresh():
+        index = selector.currentIndex() if selector is not None else 0
+        if page.production_optics.isChecked() and 0 <= index < len(tests):
+            optics = tests[index].get("inspection_optics") or {}
+            line = scan_line(optics.get("pixel_size", DEFAULT_SCAN_LINE))
+            if line in SCAN_LINES:
+                page.pixel_size.setCurrentText(line)
+
+    page.production_optics.toggled.connect(refresh)
+    if selector is not None:
+        selector.currentIndexChanged.connect(refresh)
+    refresh()
+
+
+def _edit_alignment_scan_line(page):
+    state = deepcopy(getattr(page, "advanced_optics_state", None) or {})
+    state.setdefault("current", {})["pixel_size"] = page.pixel_size.currentText()
+    dialog = AdvancedOpticsDialog(page, state=state)
+    result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+    if result == QDialog.Accepted and dialog.result_settings:
+        page.advanced_optics_state = deepcopy(dialog.result_settings)
+        page.user_defined.setChecked(True)
+        page.pixel_size.setCurrentText(dialog.result_settings["current"]["pixel_size"])
+
+
 class AlignmentParametersDialog(QDialog):
     def __init__(
         self,
@@ -1111,6 +1160,7 @@ class AlignmentParametersDialog(QDialog):
         self.setWindowTitle("Alignment Parameters")
         self.setFixedSize(520, 430) if self.reselection else self.setFixedSize(460, 360)
         self._build_ui()
+        _link_production_scan_line(self)
 
     def _build_ui(self):
         self.setStyleSheet(
@@ -1161,8 +1211,6 @@ class AlignmentParametersDialog(QDialog):
         row.addWidget(self._optics_used_group(), 0, Qt.AlignTop)
         root.addLayout(row)
         if self.reselection:
-            self.pixel_size.insertItem(0, "SL510")
-            self.pixel_size.setCurrentText("SL510")
             self.production_optics.setEnabled(True)
             self.production_optics.setChecked(True)
             production_row = QHBoxLayout()
@@ -1201,7 +1249,7 @@ class AlignmentParametersDialog(QDialog):
         layout.setSpacing(6)
         layout.addWidget(QLabel("Pixel Size"))
         self.pixel_size = QComboBox()
-        self.pixel_size.addItems(["SL610", "SL8685", "SL8686"])
+        self.pixel_size.addItems(SCAN_LINES)
         layout.addWidget(self.pixel_size)
         layout.addSpacing(8)
         layout.addWidget(QLabel("Channel Used\nfor Alignment:"))
@@ -1243,8 +1291,7 @@ class AlignmentParametersDialog(QDialog):
         self.production_test.setEnabled(self.production_optics.isChecked())
 
     def _open_advanced_optics(self):
-        dialog = AdvancedOpticsDialog(self)
-        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        _edit_alignment_scan_line(self)
 
 
 class AutoSiteAlignmentParametersDialog(QDialog):
@@ -1260,6 +1307,7 @@ class AutoSiteAlignmentParametersDialog(QDialog):
         self.keep_old_wafer_center = True
         self.use_primary_production_test = False
         self._build_ui()
+        _link_production_scan_line(self)
         self._update_production_enabled()
 
     def _build_ui(self):
@@ -1364,7 +1412,7 @@ class AutoSiteAlignmentParametersDialog(QDialog):
         layout.setSpacing(6)
         layout.addWidget(QLabel("Pixel Size"))
         self.pixel_size = QComboBox()
-        self.pixel_size.addItems(["SL610", "SL8685", "SL8686"])
+        self.pixel_size.addItems(SCAN_LINES)
         layout.addWidget(self.pixel_size)
         layout.addSpacing(6)
         layout.addWidget(QLabel("Channel Used\nfor Alignment:"))
@@ -1403,8 +1451,7 @@ class AutoSiteAlignmentParametersDialog(QDialog):
             )
 
     def _open_advanced_optics(self):
-        dialog = AdvancedOpticsDialog(self)
-        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        _edit_alignment_scan_line(self)
 
     def _accept_parameters(self):
         self.keep_old_wafer_center = self.keep_center.isChecked()
@@ -1515,7 +1562,8 @@ class BFAlignmentParametersDialog(QDialog):
 
         layout.addWidget(QLabel("Pixel Size"))
         pixel = QComboBox()
-        pixel.addItems([pixel_size, "0.500 (20X)", "0.100 (100X)"])
+        pixel.addItems(PIXEL_SIZES)
+        pixel.setCurrentText(pixel_size)
         layout.addWidget(pixel)
 
         layout.addWidget(QLabel("Focus Offset"))
@@ -1632,6 +1680,7 @@ class QualifyWithTestOpticsDialog(QDialog):
         production_row.addStretch(1)
         root.addLayout(production_row)
         self._update_optics_source()
+        _link_production_scan_line(self)
         root.addStretch(1)
 
         footer = QHBoxLayout()
@@ -1664,7 +1713,7 @@ class QualifyWithTestOpticsDialog(QDialog):
         layout.setSpacing(10)
         layout.addWidget(QLabel("Pixel Size"))
         self.pixel_size = QComboBox()
-        self.pixel_size.addItems(["SL610", "SL8685", "SL8686"])
+        self.pixel_size.addItems(SCAN_LINES)
         self.pixel_size.setFixedWidth(170)
         layout.addWidget(self.pixel_size)
         layout.addSpacing(8)
@@ -1719,15 +1768,7 @@ class QualifyWithTestOpticsDialog(QDialog):
             self.production_test.setEnabled(not use_user_defined)
 
     def _open_advanced_optics(self):
-        dialog = AdvancedOpticsDialog(self, state=self.advanced_optics_state)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result != QDialog.Accepted or not dialog.result_settings:
-            return
-        self.advanced_optics_state = dict(dialog.result_settings)
-        self.user_defined.setChecked(True)
-        pixel_size = (dialog.result_settings.get("current") or {}).get("pixel_size")
-        if pixel_size and self.pixel_size.findText(str(pixel_size)) >= 0:
-            self.pixel_size.setCurrentText(str(pixel_size))
+        _edit_alignment_scan_line(self)
 
     def _accept_parameters(self):
         self.relearn_enabled = self.relearn.isChecked()

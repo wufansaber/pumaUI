@@ -5,6 +5,7 @@ from .dialog import (
     lot_plan_runtime_permissions,
     normalized_lot_plan_state,
     validate_lot_plan,
+    update_lot_plan_tests,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "lot_plan_runtime_permissions",
     "normalized_lot_plan_state",
     "validate_lot_plan",
+    "update_lot_plan_tests",
 ]

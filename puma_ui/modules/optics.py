@@ -9,9 +9,9 @@ from ..qt_compat import QColor, QPen, Qt
 PIXEL_SIZES = (
     "2.000 (5X)",
     "1.000 (10X)",
-    "0.500 (20X)",
-    "0.250 (40X)",
+    "0.200 (50X)",
     "0.1000 (100X)",
+    "150X",  # The CTD does not specify a calibrated pixel pitch for this lens.
 )
 
 
@@ -74,7 +74,7 @@ class OpticsControls:
 
 
 def magnification(settings):
-    return float(settings.get("pixel_size", PIXEL_SIZES[0]).split("(")[1].split("X")[0])
+    return float(settings.get("pixel_size", PIXEL_SIZES[0]).split("(")[-1].split("X")[0])
 
 
 def shade_preview(painter, rect, settings):
