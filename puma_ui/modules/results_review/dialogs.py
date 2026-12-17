@@ -7,7 +7,8 @@ import json
 import math
 from pathlib import Path
 
-from ...machine_profile import SCAN_LINES
+from ...machine_profile import SCAN_LINES, collection_optics, iris_options
+from ..iris import set_iris_choices
 from ..die_grid import InspectionGrid, inspection_geometry, inspection_layout
 from ..reticle import reticle_indices
 from ..optics_files import OpticsFiles, validate_name
@@ -80,7 +81,10 @@ from ...widgets import (
 from .icons import icon as vector_icon
 from .icons import pixmap as vector_pixmap
 from ..wafer_post_processing import WaferPostProcessingDialog
-from ..inspection_tests import IdoClassifierDialog, NuisanceFilterSetupDialog
+from ..classifier_icons import (
+    _delete_node_icon, _nn_classifier_icon, _nuisance_bin_icon, _starter_tree_icon, _starter_tree_pixmap,
+)
+from ..inspection_tests import IdoClassifierDialog, NuisanceFilterSetupDialog, default_test
 from .models import (
     analyze_optics_modes,
     apply_binner,
@@ -475,8 +479,9 @@ class WaferDefectMap(QWidget):
         return x0, y0, side
 
     def set_inspection_geometry(self, geometry):
+        layouts = geometry.get("test_layouts", {})
         self.inspection_layers = {
-            name: (InspectionGrid(layer["plan"], geometry["layout"]), layer)
+            name: (InspectionGrid(layer["plan"], layouts.get(name) or geometry["layout"]), layer)
             for name, layer in geometry.get("layers", {}).items()
         }
         self.update()
@@ -3491,6 +3496,25 @@ class ReviewOffsetDialog(QDialog):
         self.accept()
 
 
+def _test_optics(result, recipe, name):
+    captured = (result.get("collection_optics") or {}).get(name)
+    if captured:
+        return captured
+    for index, test in enumerate((recipe or {}).get("tests") or [], 1):
+        if test.get("name", f"Test {index}") == name:
+            return collection_optics(test)
+    return None
+
+
+def _mode_iris(mode):
+    # Earlier Optics Selector data stored a single aperture for all channels.
+    values = mode.get("iris_by_channel")
+    if not values:
+        values = [str(mode.get("iris") or "OPEN").upper()] * 3
+    return [value if value in iris_options(mode.get("pixel_size"), i, mode.get("illumination", "Oblique"))
+            else "OPEN" for i, value in enumerate(values)]
+
+
 class OpticsSelectorDialog(QDialog):
     def __init__(self, result, recipe=None, state=None, parent=None):
         super().__init__(parent)
@@ -3566,8 +3590,18 @@ class OpticsSelectorDialog(QDialog):
         self.illumination.addItems(["Oblique", "Normal"])
         self.use_filters = QComboBox()
         self.use_filters.addItems(["Yes", "No"])
-        self.iris = QComboBox()
-        self.iris.addItems(["Open", "Large", "Medium", "Small"])
+        iris_row = QHBoxLayout()
+        self.iris_controls = []
+        for label in ("1 (Left)", "2 (Right)", "3 (Center)"):
+            combo = QComboBox()
+            combo.setAccessibleName(f"IRIS {label}")
+            self.iris_controls.append(combo)
+            iris_row.addWidget(QLabel(label))
+            iris_row.addWidget(combo, 1)
+        self.pixel_size.currentTextChanged.connect(self._refresh_iris)
+        self.illumination.currentTextChanged.connect(self._refresh_iris)
+        self.base_test.currentTextChanged.connect(self._load_base_optics)
+        self._load_base_optics()
         self.incident = QComboBox()
         self.incident.addItems(["P-POL", "S-POL", "Unpolarized"])
         self.analyzer = QComboBox()
@@ -3575,11 +3609,13 @@ class OpticsSelectorDialog(QDialog):
         controls = [
             ("Base Test", self.base_test), ("Pixel Size", self.pixel_size),
             ("Illumination", self.illumination), ("Use Fourier Filters", self.use_filters),
-            ("Iris", self.iris), ("Incident", self.incident), ("Analyzer", self.analyzer),
+            ("Incident", self.incident), ("Analyzer", self.analyzer),
         ]
         for row, (label, control) in enumerate(controls):
             form.addWidget(QLabel(label), row, 0)
             form.addWidget(control, row, 1)
+        form.addWidget(QLabel("IRIS"), 6, 0)
+        form.addLayout(iris_row, 6, 1)
         self.analyzer_steps = QSpinBox()
         self.analyzer_steps.setRange(1, 32)
         self.analyzer_steps.setValue(4)
@@ -3608,14 +3644,34 @@ class OpticsSelectorDialog(QDialog):
         add = QPushButton("Add Optics Mode")
         add.clicked.connect(self._add_mode)
         layout.addWidget(add, 0, Qt.AlignLeft)
+        layout.addWidget(QLabel("Selected Optics Mode"))
         self.mode_table = QTableWidget(0, 8)
+        self.mode_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.mode_table.setHorizontalHeaderLabels(
-            ["Base Test", "Pixel Size", "Illumination", "Filters", "Iris", "Incident", "Analyzer", "Focus"]
+            ["Base Test", "Pixel Size", "Illumination", "Filters", "IRIS (1 / 2 / 3)", "Incident", "Analyzer", "Focus"]
         )
         self.mode_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.mode_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.mode_table.setMinimumHeight(95)
         self.mode_table.verticalHeader().setVisible(False)
         layout.addWidget(self.mode_table, 1)
         return page
+
+    def _refresh_iris(self):
+        pixel = self.pixel_size.currentText() or self.base_pixel
+        for i, combo in enumerate(self.iris_controls):
+            options = iris_options(pixel, i, self.illumination.currentText())
+            set_iris_choices(combo, options, combo.currentText())
+
+    def _load_base_optics(self):
+        optics = _test_optics(self.review_result, self.recipe, self.base_test.currentText()) or collection_optics({})
+        self.base_pixel = optics["pixel_size"]
+        self.pixel_size.setPlaceholderText(f"{self.base_pixel} (unsupported)")
+        self.pixel_size.setCurrentIndex(self.pixel_size.findText(self.base_pixel))
+        self.illumination.setCurrentText(optics["incidence_angle"])
+        self._refresh_iris()
+        for combo, value in zip(self.iris_controls, optics["iris_by_channel"]):
+            combo.setCurrentText(value if combo.findText(value) >= 0 else "OPEN")
 
     def _analysis_page(self):
         page = QWidget()
@@ -3649,10 +3705,11 @@ class OpticsSelectorDialog(QDialog):
             view.addWidget(control)
         view.addStretch(1)
         layout.addLayout(view)
-        self.score_table = QTableWidget(0, 7)
+        self.score_table = QTableWidget(0, 8)
         self.score_table.setHorizontalHeaderLabels(
-            ["Select", "Optics Mode", "Sites", "Signal", "Noise", "Signal/Noise", "Algo Metric"]
+            ["Select", "Optics Mode", "Sites", "Signal", "Noise", "Signal/Noise", "Algo Metric", "IRIS (1 / 2 / 3)"]
         )
+        self.score_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.score_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.score_table.verticalHeader().setVisible(False)
         layout.addWidget(self.score_table, 1)
@@ -3680,12 +3737,17 @@ class OpticsSelectorDialog(QDialog):
         self.location_count.setText(f"{len(self.locations)} locations")
 
     def _add_mode(self):
+        if self.pixel_size.currentIndex() < 0:
+            QMessageBox.warning(self, "Optics Selector", "Select a supported Puma 9980 pixel size.")
+            return
+        apertures = [combo.currentText() for combo in self.iris_controls]
         mode = {
             "base_test": self.base_test.currentText(),
             "pixel_size": self.pixel_size.currentText(),
             "illumination": self.illumination.currentText(),
             "use_filters": self.use_filters.currentText(),
-            "iris": self.iris.currentText(),
+            "iris": " / ".join(apertures),
+            "iris_by_channel": apertures,
             "incident": self.incident.currentText(),
             "analyzer": self.analyzer.currentText(),
             "analyzer_steps": self.analyzer_steps.value(),
@@ -3704,7 +3766,7 @@ class OpticsSelectorDialog(QDialog):
             self.mode_table.insertRow(row)
             values = [
                 mode.get("base_test"), mode.get("pixel_size"), mode.get("illumination"),
-                mode.get("use_filters"), mode.get("iris"), mode.get("incident"),
+                mode.get("use_filters"), " / ".join(_mode_iris(mode)), mode.get("incident"),
                 mode.get("analyzer"), mode.get("focus_offset"),
             ]
             for column, value in enumerate(values):
@@ -3739,6 +3801,7 @@ class OpticsSelectorDialog(QDialog):
             self.score_table.setItem(row, 0, selected)
             name = f"{score.get('pixel_size')} / {score.get('illumination')} / {score.get('analyzer')}"
             values = [name, score.get("site_count"), score.get("signal"), score.get("noise"), score.get("signal_noise"), score.get("algo_metric")]
+            values.append(" / ".join(_mode_iris(score)))
             for column, value in enumerate(values, 1):
                 self.score_table.setItem(row, column, QTableWidgetItem(str(value)))
 
@@ -3769,13 +3832,19 @@ class OpticsSelectorDialog(QDialog):
         if not selected or self.recipe is None:
             return
         tests = self.recipe.setdefault("tests", [])
-        for index, mode in enumerate(selected, 1):
-            tests.append({
-                "name": f"Optics Selector {len(tests) + 1}",
-                "mode": "Random",
-                "inspection_optics": deepcopy(mode),
-                "source": "Optics Selector",
-            })
+        properties = self.recipe.get("wafer_properties") or {}
+        for mode in selected:
+            number = len(tests) + 1
+            test = default_test(number, properties.get("type", "Patterned"), properties.get("orientation", "Down (180 deg.)"))
+            test.update(name=f"Optics Selector {number}", source="Optics Selector", focus_offset=mode.get("focus_offset", 0))
+            test["inspection_optics"].update(
+                pixel_size=mode["pixel_size"], incidence_angle=mode.get("illumination", "Oblique"),
+                incident_polarization=mode.get("incident", "P-POL"),
+            )
+            test["optics_selector_mode"] = deepcopy(mode)
+            for channel, value in zip(test["channels"], _mode_iris(mode)):
+                channel["iris"] = value
+            tests.append(test)
         self.state["inserted_test_count"] = self.state.get("inserted_test_count", 0) + len(selected)
         self.analysis_status.setText(f"Added {len(selected)} selected optics mode(s) as new recipe test(s).")
 
@@ -4086,39 +4155,6 @@ class STNEFPartitionsDialog(QDialog):
         self.accept()
 
 
-def _starter_tree_pixmap(size=16):
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor("#2f8f32"))
-    radius = max(3, size // 5)
-    painter.drawEllipse(size // 2 - radius, 1, radius * 2, radius * 2)
-    painter.drawEllipse(2, size // 3, radius * 2, radius * 2)
-    painter.drawEllipse(size - radius * 2 - 2, size // 3, radius * 2, radius * 2)
-    painter.setBrush(QColor("#8a5a2b"))
-    painter.drawRect(size // 2 - 1, size // 2, 3, size // 2 - 1)
-    painter.end()
-    return pixmap
-
-
-def _starter_tree_icon():
-    return QIcon(_starter_tree_pixmap(16))
-
-
-def _delete_node_icon():
-    pixmap = QPixmap(16, 16)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(QPen(QColor("#c43737"), 2))
-    painter.drawLine(4, 4, 12, 12)
-    painter.drawLine(12, 4, 4, 12)
-    painter.end()
-    return QIcon(pixmap)
-
-
 def _folder_pixmap():
     pixmap = QPixmap(16, 14)
     pixmap.fill(Qt.transparent)
@@ -4395,34 +4431,6 @@ def _nuisance_mark_icon():
     painter.drawRect(4, 5, 8, 9)
     painter.setPen(QColor("#d32f2f"))
     painter.drawText(0, 0, 16, 16, Qt.AlignCenter, "N")
-    painter.end()
-    return QIcon(pixmap)
-
-
-def _nuisance_bin_icon():
-    pixmap = QPixmap(16, 16)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(QPen(QColor("#666666"), 1))
-    painter.setBrush(QColor("#d0d0d0"))
-    painter.drawRect(3, 2, 10, 2)
-    painter.drawRect(4, 5, 8, 9)
-    painter.end()
-    return QIcon(pixmap)
-
-
-def _nn_classifier_icon():
-    pixmap = QPixmap(16, 16)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor("#3d62c3"))
-    painter.drawEllipse(1, 1, 6, 6)
-    painter.drawEllipse(8, 2, 6, 6)
-    painter.drawRoundedRect(0, 8, 8, 7, 2, 2)
-    painter.drawRoundedRect(7, 9, 8, 6, 2, 2)
     painter.end()
     return QIcon(pixmap)
 
@@ -13289,6 +13297,8 @@ class ReviewWorkspace(QDialog):
         self.freeze_gallery = QCheckBox("Freeze")
         self.freeze_gallery.setToolTip("Freeze image movement to enable ROI and histogram export.")
         acquisition.addWidget(self.freeze_gallery)
+        self.gallery_iris = QLabel()
+        acquisition.addWidget(self.gallery_iris)
         acquisition.addStretch(1)
         layout.addLayout(acquisition)
         images = QHBoxLayout()
@@ -13309,6 +13319,10 @@ class ReviewWorkspace(QDialog):
         self.defect_details = QLabel("Select a defect to display images.")
         self.defect_details.setWordWrap(True)
         layout.addWidget(self.defect_details)
+        self.image_information = QLabel()
+        self.image_information.setAccessibleName("Image Information")
+        self.image_information.setWordWrap(True)
+        layout.addWidget(self.image_information)
         return frame
 
     def _gallery_mode_changed(self, mode):
@@ -14741,6 +14755,10 @@ class ReviewWorkspace(QDialog):
             self.selected_id = None
             for widget in self.image_widgets:
                 widget.set_defect(None)
+                widget.setToolTip("")
+            self.gallery_iris.clear()
+            self.image_information.clear()
+            self.defect_details.setText("Select a defect to display images.")
             self._refresh_optics_views()
             self._sync_defect_details()
             self._sync_review_status()
@@ -14758,8 +14776,24 @@ class ReviewWorkspace(QDialog):
         if not defect:
             return
         self.wafer_map.select_defect(defect_id)
+        name = defect.get("test")
+        optics = _test_optics(self.result, self.current_recipe, name)
+        self.gallery_iris.clear()
+        if optics:
+            source = "Image Information" if name in (self.result.get("collection_optics") or {}) else "Recipe Optics"
+            channel = str(defect.get("channel", ""))
+            if channel in ("1", "2", "3"):
+                value = optics["iris_by_channel"][int(channel) - 1]
+                self.gallery_iris.setText(f"Ch {channel}  IRIS {value}")
+                self.gallery_iris.setToolTip(source)
+            text = (f"{source}    {optics['pixel_size']}    {optics['incidence_angle']}    "
+                    f"IRIS (1 / 2 / 3)  {' / '.join(optics['iris_by_channel'])}")
+        else:
+            text = "Image Information    IRIS unavailable"
+        self.image_information.setText(text)
         for widget in self.image_widgets:
             widget.set_defect(defect)
+            widget.setToolTip(text)
         self._refresh_optics_views()
         defect["reviewed"] = True
         self.defect_details.setText(

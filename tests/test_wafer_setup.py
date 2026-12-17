@@ -1050,6 +1050,75 @@ class WaferSetupTests(unittest.TestCase):
         open_sample_plan.assert_called_once_with()
         self.assertIsNone(dialog.initial_module)
 
+    def test_fourier_training_overview_and_tests_share_one_inline_editor(self):
+        window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        recipe = window.recipe_store.new_recipe()
+        recipe["alignment"] = {"sites_defined": True}
+        recipe["wafer_map"] = dict(die_pattern_defined=True, die_pitch_width=5100, die_pitch_height=16600)
+        recipe["tests"] = [default_test(1), default_test(2)]
+        window._set_current_recipe(recipe)
+        window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True)
+        window.resize(1180, 760)
+        window.show()
+        window._navigate_to("setup")
+        with patch.object(QDialog, "exec", side_effect=AssertionError("Unexpected modal dialog")):
+            window.overview_action_labels[("Fourier Filter", 1)].activate()
+            QApplication.processEvents()
+            page = window.workspace_pages["tests"]
+            editor = page.fourier_page
+            self.assertIs(editor.window(), window)
+            self.assertFalse(page.matrix.isVisible())
+            self.assertFalse(window.copy_test_action.isEnabled())
+            self.assertEqual(window.current_view_label.text(), "Fourier Filter Training")
+            self.assertEqual(page.current_test, 1)
+            editor.sample_button.click()
+            self.assertIs(editor.sample_plan_page.window(), window)
+            window.back_button.click()
+            self.assertIsNone(editor.sample_plan_page)
+            self.assertIs(page.fourier_page, editor)
+            window.back_button.click()
+            self.assertIsNone(page.fourier_page)
+            self.assertTrue(page.matrix.isVisible())
+            self.assertTrue(window.copy_test_action.isEnabled())
+            self.assertEqual(window.current_view_label.text(), "Tests")
+
+            before = deepcopy(page.tests)
+            page.module_buttons["Fourier Filter\nTraining"].click()
+            editor = page.fourier_page
+            self.assertIs(editor.window(), window)
+            editor.box_button.click()
+            editor.mark_button.click()
+            editor.stage_axes[0].setValue(editor.stage_axes[0].value() + 85)
+            editor.stage_axes[1].setValue(editor.stage_axes[1].value() + 390)
+            editor.mark_button.click()
+            self.assertTrue(editor.box_table.isEnabled())
+            editor.box_table.item(0, 4).setCheckState(Qt.Unchecked)
+            editor.train_button.click()
+            progress = editor.training_progress
+            self.assertIs(progress.window(), window)
+            progress.pause_button.click()
+            value = progress.progress.value()
+            progress._advance()
+            self.assertEqual(progress.progress.value(), value)
+            progress.reject()
+            self.assertIsNone(editor.training_progress)
+            self.assertFalse(editor.state["trained"])
+            self.assertEqual(page.tests, before)
+            editor.train_button.click()
+            progress = editor.training_progress
+            progress.progress.setValue(99)
+            progress._advance()
+            self.assertTrue(editor.finish_button.isEnabled())
+            editor.finish_button.click()
+            editor.end_button.click()
+            self.assertEqual(page.pages.count(), 1)
+            self.assertEqual(page.current_test, 1)
+            self.assertEqual(page.tests[0], before[0])
+            self.assertTrue(page.tests[1]["fourier_trained"])
+            self.assertEqual(page.tests[1]["fourier"]["boxes"][0]["channels"], [1, 2])
+            self.assertFalse(page.channel_table.cellWidget(5, 3).isEnabled())
+
     def test_sample_plan_is_embedded_and_returns_to_selected_test(self):
         page = TestsSetupDialog([default_test(1), default_test(2)], initial_test_index=1)
         page.show()
@@ -3347,14 +3416,76 @@ class WaferSetupTests(unittest.TestCase):
         warning.assert_not_called()
         training.assert_called_once()
 
-    def test_use_fourier_filter_can_be_selected_before_training(self):
+    def test_use_fourier_filter_requires_valid_training_for_each_channel(self):
         setup = TestsSetupDialog([default_test(1)])
+        self.addCleanup(setup.deleteLater)
         control = setup.channel_table.cellWidget(5, 1)
-        self.assertTrue(control.isEnabled())
-        setup.tests[0]["light_trained"] = True
+        self.assertFalse(control.isEnabled())
         control.setChecked(True)
-        self.assertTrue(setup.tests[0]["channels"][0]["use_fourier_filter"])
-        self.assertFalse(setup.tests[0]["light_trained"])
+        self.assertFalse(control.isChecked())
+        test = setup.tests[0]
+        self.assertFalse(test["channels"][0]["use_fourier_filter"])
+        test["fourier_trained"] = True
+        test["fourier"]["trained"] = True
+        setup._populate_channels()
+        self.assertFalse(setup.channel_table.cellWidget(5, 1).isEnabled())
+        test["fourier"]["boxes"] = [
+            {"x": .2, "y": .2, "width": .2, "height": .2, "channels": [1, 3]}
+        ]
+        setup._populate_channels()
+        self.assertEqual([setup.channel_table.cellWidget(5, c).isEnabled() for c in (1, 2, 3)],
+                         [True, False, True])
+        setup.channel_table.cellWidget(5, 1).click()
+        self.assertTrue(test["channels"][0]["use_fourier_filter"])
+        setup._set_value(0, "sample_rate", "2.0")
+        self.assertFalse(setup.channel_table.cellWidget(5, 1).isEnabled())
+        self.assertFalse(setup.channel_table.cellWidget(5, 1).isChecked())
+        self.assertFalse(test["channels"][0]["use_fourier_filter"])
+
+    def test_batch_fourier_before_light_and_imaging_mode_invalidation(self):
+        test = default_test(1)
+        test["fourier"]["boxes"] = [
+            dict(x=.1, y=.1, width=.15, height=.2, channels=[1, 3])
+        ]
+        test["light_training"]["algorithm"] = "Manual"
+        setup = TestsSetupDialog([test], wafer_loaded=True, wafer_aligned=True)
+        self.addCleanup(setup.deleteLater)
+        setup.retrain_fourier.setChecked(True)
+        setup.retrain_light.setChecked(True)
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
+            setup._retrain()
+        result = setup.tests[0]
+        self.assertTrue(result["light_trained"] and result["light_training"]["trained"])
+        self.assertTrue(result["fourier_trained"] and result["fourier"]["trained"])
+        self.assertEqual({r["channel"] for r in result["fourier"]["rods"] if r["enabled"]}, {1, 3})
+        setup.channel_table.cellWidget(5, 1).click()
+        self.assertFalse(result["light_trained"] or result["light_training"]["trained"])
+        setup._set_channel(0, "imaging_mode", "BrightField")
+        self.assertFalse(result["fourier_trained"] or result["fourier"]["trained"])
+        self.assertFalse(setup.channel_table.cellWidget(5, 1).isEnabled())
+
+    def test_batch_fourier_skips_natural_arrays_and_preserves_data_on_error(self):
+        natural, first, invalid = [default_test(i) for i in (1, 2, 3)]
+        natural["fourier"]["options"]["naturally_filtered"] = True
+        natural["light_trained"] = True
+        first["fourier"]["boxes"] = [
+            dict(x=.1, y=.1, width=.2, height=.2, channels=[2])
+        ]
+        setup = TestsSetupDialog([natural, first, invalid], wafer_loaded=True, wafer_aligned=True)
+        self.addCleanup(setup.deleteLater)
+        setup.test_selection.setCurrentText("All Tests")
+        setup.retrain_fourier.setChecked(True)
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning:
+            setup._retrain()
+        warning.assert_called_once()
+        self.assertIn("Test 3", warning.call_args.args[-1])
+        self.assertFalse(setup.tests[1]["fourier_trained"])
+        setup.tests[2]["fourier"]["boxes"] = first["fourier"]["boxes"]
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
+            setup._retrain()
+        self.assertTrue(setup.tests[0]["light_trained"])
+        self.assertFalse(setup.tests[0]["fourier_trained"])
+        self.assertTrue(setup.tests[1]["fourier_trained"])
 
     def test_light_training_active_region_entry_is_never_visually_locked(self):
         dialog = LightTrainingDialog(focus_mode="Median Die")

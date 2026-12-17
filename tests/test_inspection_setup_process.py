@@ -2,11 +2,16 @@
 import math
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+from puma_ui import theme
+from puma_ui.demo_content import prepare_loaded_recipe
 from puma_ui.main_window import PumaMainWindow
 from puma_ui.modules.die_grid import wafer_coverage, wafer_layers_coverage
+from puma_ui.modules.image_display.dialog import AdvancedOpticsDialog
+from puma_ui.modules.inspection_tests.nef import NuisanceFilterSetupDialog
 from puma_ui.modules.inspection_tests.dialog import (
     CareAreasDialog, LightTrainingDialog, TestsSetupDialog, default_test, validate_test,
 )
@@ -15,9 +20,10 @@ from puma_ui.modules.recipe_lifecycle.dialogs import (
 )
 from puma_ui.modules.run_control.dialogs import RunStatusDialog
 from puma_ui.modules.run_control.models import (
-    apply_sample_plans, default_run_setup, generate_inspection_result, job_execution_plan, validate_run_setup,
+    apply_sample_plans, default_run_setup, generate_inspection_result, job_execution_plan,
+    machine_setup_errors, maximum_nef_classifiers, maximum_tests_in_recipe, validate_run_setup,
 )
-from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QMessageBox, Qt
+from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMenu, QMessageBox, QTreeWidget, Qt
 from puma_ui.recipe_store import RecipeStore
 from manual_ui_helpers import QTest
 
@@ -155,6 +161,444 @@ class InspectionSetupProcessTests(unittest.TestCase):
         page.result_test.setCurrentIndex(1)
         self.assertEqual(page.current_test, 1)
         page.hide()
+
+    def test_no_test_hides_values_and_defined_only_can_show_an_empty_matrix(self):
+        page = TestsSetupDialog([default_test(1)])
+        self.addCleanup(page.deleteLater)
+        self.assertEqual([page.channel_table.cellWidget(2, i).value() for i in (1, 2, 3)], [10, 10, 10])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            page.matrix.cellWidget(0, 1).setCurrentText("No Test")
+        for row in range(1, page.matrix.rowCount()):
+            cell = page.matrix.cellWidget(row, 1)
+            self.assertFalse(cell.isEnabled())
+            self.assertEqual(cell.text(), "")
+        self.assertEqual(page.channel_table.rowCount(), 0)
+        page.defined_only.click()
+        self.assertEqual(page.matrix.columnCount(), 1)
+        self.assertEqual(page.result_test.count(), 0)
+        page.add_test_button.click()
+        self.assertEqual(page.matrix.columnCount(), 2)
+        self.assertEqual(page.channel_table.rowCount(), 6)
+        self.assertEqual(page.matrix.cellWidget(0, 1).currentText(), "Random")
+
+    def test_themed_editors_stay_inside_rows_when_groups_expand_and_collapse(self):
+        page = TestsSetupDialog([default_test(1), default_test(2)])
+        self.addCleanup(page.deleteLater)
+        # Apply the production control sizes locally without changing other dialogs.
+        page.setStyleSheet(theme.style_sheet() + page.styleSheet())
+        page.show()
+        self.app.processEvents()
+        groups = [(row, key) for row, (_, key, kind) in enumerate(page.PARAMETER_ROWS) if kind == "section"]
+        for expanded in (True, False, True):
+            for row, key in groups:
+                if page.section_expanded[key] != expanded:
+                    page.matrix.cellWidget(row, 0).click()
+            self.app.processEvents()
+            for table in (page.matrix, page.channel_table):
+                for row in range(table.rowCount()):
+                    if table.isRowHidden(row):
+                        continue
+                    for col in range(table.columnCount()):
+                        editor = table.cellWidget(row, col)
+                        if editor is not None:
+                            cell = table.visualRect(table.model().index(row, col))
+                            self.assertTrue(cell.contains(editor.geometry()),
+                                            (row, col, cell, editor.geometry()))
+            self.assertFalse(page.channel_table.verticalScrollBar().isVisible())
+        page.hide()
+
+    def test_parameter_enter_and_section_buttons_keep_test_context(self):
+        second = default_test(2)
+        second["inspection_optics"]["focus_offset"] = 0
+        second["channels"][0]["light_level"] = 247.37
+        page = TestsSetupDialog([default_test(1), second])
+        self.addCleanup(page.deleteLater)
+        page.show()
+        self.app.processEvents()
+        row = {key: i for i, (_, key, kind) in enumerate(page.PARAMETER_ROWS) if kind != "storage"}
+        name = page.matrix.cellWidget(row["name"], 2)
+        QTest.mouseClick(name, Qt.LeftButton)
+        name.selectAll()
+        QTest.keyClicks(name, "Second")
+        QTest.keyClick(name, Qt.Key_Return)
+        self.assertEqual(page.tests[1]["name"], "Second")
+        self.assertEqual(len(page.tests), 2)
+        self.assertEqual(page.channel_table.cellWidget(2, 1).value(), 247.37)
+        focus = page.matrix.cellWidget(row["focus_offset"], 2)
+        focus.setValue(.005)
+        self.assertEqual(page.tests[1]["focus_offset"], .005)
+        section = page.matrix.cellWidget(row["rule_based_binning"], 0)
+        self.assertTrue(page.matrix.isRowHidden(row["rbb_recipe"]))
+        section.click()
+        self.assertFalse(page.matrix.isRowHidden(row["rbb_recipe"]))
+        recipe = page.matrix.cellWidget(row["rbb_recipe"], 2)
+        recipe.setFocus()
+        QTest.keyClicks(recipe, "Rule2")
+        QTest.keyClick(recipe, Qt.Key_Enter)
+        self.assertEqual(page.tests[1]["rbb_recipe"], "Rule2")
+        self.assertFalse(page.tests[0]["rbb_recipe"])
+        section.click()
+        self.assertTrue(page.matrix.isRowHidden(row["rbb_recipe"]))
+        self.assertEqual(page.current_test, 1)
+        self.assertIsNone(page.result_tests)
+        page.matrix.cellWidget(row["storage"], 0).click()
+        page.matrix.cellWidget(row["save_image_patches"], 2).findChild(QCheckBox).click()
+        self.assertEqual(page.matrix.cellWidget(row["storage"] + 1, 2).text(), "Enabled")
+        page.hide()
+
+    def test_table_4_channel_defaults_and_limits(self):
+        page = TestsSetupDialog([default_test(1)])
+        self.addCleanup(page.deleteLater)
+        rows = {key: i for i, (_, key, _) in enumerate(page.PARAMETER_ROWS)}
+        rates = page.matrix.cellWidget(rows["sample_rate"], 1)
+        self.assertEqual([rates.itemText(i) for i in range(rates.count())], ["2.0", "3.0", "4.0"])
+        self.assertEqual(rates.currentText(), "3.0")
+        self.assertEqual(page.matrix.cellWidget(rows["focus_offset"], 1).singleStep(), .125)
+        version = page.matrix.cellWidget(rows["feature_vector_version"], 1)
+        self.assertFalse(version.isEnabled())
+        self.assertEqual(version.text(), "3.0A")
+        for i in range(1, 4):
+            level = page.channel_table.cellWidget(2, i)
+            self.assertEqual((level.minimum(), level.value(), level.maximum()), (8, 10, 200))
+            self.assertEqual(page.channel_table.cellWidget(1, i).currentText(), "None")
+            iris = page.channel_table.cellWidget(3, i)
+            expected = ["OPEN", "FWD", "BKWD", "FWD_BKWD"] + (["CENTER"] if i == 3 else [])
+            self.assertEqual([iris.itemText(j) for j in range(iris.count())], expected)
+            self.assertFalse(page.channel_table.cellWidget(5, i).isChecked())
+        level.setValue(125)
+        self.assertEqual(page.tests[0]["light_training"]["channels"][2]["light_level"], 125)
+
+    def test_select_saved_inspection_optics_for_one_test(self):
+        advanced = AdvancedOpticsDialog()
+        self.addCleanup(advanced.deleteLater)
+        advanced.pixel_size.setCurrentText("sL990")
+        advanced.sample_rate.setCurrentText("4.0")
+        advanced.focus_offset.setValue(.375)
+        advanced.channel_table.item(0, 3).setText("19.50")
+        profile = advanced._snapshot()
+        profiles = {"Fast": profile, "Bad": dict(profile, sample_rate="7.0")}
+        page = TestsSetupDialog([default_test(1), default_test(2)], optics_files=profiles)
+        self.addCleanup(page.deleteLater)
+        before = deepcopy(page.tests[0])
+        page.matrix.cellWidget(3, 2).setCurrentText("Fast")
+        self.assertEqual(page.tests[0], before)
+        test = page.tests[1]
+        self.assertEqual(test["optics_name"], "Fast")
+        self.assertEqual(test["inspection_optics"]["pixel_size"], "sL990")
+        self.assertEqual(test["inspection_optics"]["sample_rate"], "4.0")
+        self.assertEqual(test["focus_offset"], .375)
+        self.assertEqual(test["channels"][0]["light_level"], 19.5)
+        before = deepcopy(test)
+        with patch.object(QMessageBox, "warning") as warn:
+            page.matrix.cellWidget(3, 2).setCurrentText("Bad")
+            warn.assert_called_once()
+        self.assertEqual(page.tests[1], before)
+        self.assertEqual(page.matrix.cellWidget(3, 2).currentText(), "Fast")
+
+    def test_attach_single_then_advanced_nef_and_independent_ido(self):
+        page = TestsSetupDialog([default_test(1), default_test(2)])
+        self.addCleanup(page.deleteLater)
+        page.show()
+        row = next(i for i, (_, _, kind) in enumerate(page.PARAMETER_ROWS) if kind == "nef_classifier")
+        page.matrix.cellWidget(row - 1, 0).click()
+        self.app.processEvents()
+        paths = []
+        for name, kind in (("alpha", "ST-NEF"), ("beta", "iDO")):
+            path = self.path.with_name(name + ".json")
+            path.write_text('{"name":"' + name + '", "type":"' + kind + '"}')
+            paths.append(str(path))
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(paths[0], "")) as picker:
+            QTest.mouseDClick(page.matrix.cellWidget(row, 2).findChild(QLineEdit), Qt.LeftButton)
+            self.assertEqual(picker.call_args.args[1], "Please select a Classifier for ST-NEF")
+        self.assertEqual(page.matrix.cellWidget(row, 2).findChild(QLineEdit).text(), "alpha")
+        self.assertTrue(page.tests[1]["run_nef"])
+        self.assertFalse(page.tests[0]["run_nef"])
+        actions = []
+
+        class SequentialMenu(QMenu):
+            def exec(self, pos):
+                actions.extend(a.text() for a in self.actions())
+                return self.actions()[1]
+
+        class Advanced(NuisanceFilterSetupDialog):
+            def exec(self):
+                self._add()
+                self._finish()
+                return self.result()
+
+        with patch("puma_ui.modules.inspection_tests.dialog.QMenu", SequentialMenu), \
+                patch("puma_ui.modules.inspection_tests.dialog.NuisanceFilterSetupDialog", Advanced), \
+                patch.object(QFileDialog, "getOpenFileName", return_value=(paths[1], "")):
+            page._nef_menu(1, page.pos())
+        self.assertEqual(actions, ["ST-NEF Classifier...", "Advanced..."])
+        self.assertEqual(page.matrix.cellWidget(row, 2).findChild(QLineEdit).text(), "<<multiple>>")
+        test = page.tests[1]
+        self.assertEqual([c["name"] for c in test["nef"]["classifiers"]], ["alpha", "beta"])
+        self.assertTrue(test["run_nef"])
+        self.assertFalse(test["nef"]["classifiers"][1]["st_nef"])
+        before = deepcopy(test)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
+            page._select_single_nef(1)
+        self.assertEqual(test, before)
+        with patch("puma_ui.modules.inspection_tests.dialog.NuisanceFilterSetupDialog") as advanced:
+            advanced.return_value.exec.return_value = QDialog.Rejected
+            page._view_nef(1)
+        self.assertEqual(test, before)
+        with patch("puma_ui.modules.inspection_tests.dialog.IdoClassifierDialog") as factory:
+            factory.return_value.exec.return_value = QDialog.Accepted
+            factory.return_value.result_classifier = {"name": "alpha", "type": "iDO"}
+            page._select_ido(1)
+        self.assertFalse(test["run_ido"])
+        self.assertFalse(test["save_feature_vectors"])
+        seen = []
+
+        class Viewer(QDialog):
+            def exec(self):
+                seen.append(self.findChild(QTreeWidget).topLevelItem(0).text(0))
+                return QDialog.Accepted
+
+        with patch("puma_ui.modules.inspection_tests.dialog.QDialog", Viewer):
+            page._view_ido(1)
+        self.assertEqual(seen, ["alpha"])
+        page._set_value(1, "run_ido", True)
+        self.assertTrue(test["save_feature_vectors"])
+
+    def test_nef_setup_order_flags_limit_and_cancel(self):
+        self.assertEqual(maximum_nef_classifiers(self.store), 5)
+        self.path.with_name("config.xml").write_text("<Config><MAXIMUM_NEF_CLASSIFIERS>2</MAXIMUM_NEF_CLASSIFIERS></Config>")
+        limit = maximum_nef_classifiers(self.store)
+        self.assertEqual(limit, 2)
+        state = {"classifiers": [{"name": "Filter"}], "keep_nuisance_defects": True}
+        dialog = NuisanceFilterSetupDialog(state, maximum_classifiers=limit)
+        self.addCleanup(dialog.deleteLater)
+        path = self.path.with_name("bins.NGCls")
+        path.write_text('{"type":"iDO", "rough_code":0}')
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")) as picker:
+            dialog._add()
+            with patch.object(QMessageBox, "warning") as warning:
+                dialog._add()
+            warning.assert_called_once()
+            picker.assert_called_once()
+        self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Rough Code")
+        dialog.table.item(1, 2).setCheckState(Qt.Checked)
+        self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Polarity")
+        self.assertEqual(dialog._rows()[1]["type"], "ST-NEF")
+        dialog.table.item(1, 2).setCheckState(Qt.Unchecked)
+        self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Rough Code")
+        dialog._move(-1)
+        dialog.table.item(0, 0).setCheckState(Qt.Unchecked)
+        dialog.setup_name.setText("filters")
+        dialog._save_setup()
+        dialog._clear()
+        self.assertEqual(dialog.table.rowCount(), 0)
+        dialog.saved.setCurrentIndex(0)
+        rows = dialog._rows()
+        self.assertEqual([row["name"] for row in rows], ["bins", "Filter"])
+        self.assertEqual(rows[0]["rough_code"], "0")
+        self.assertFalse(rows[0]["enabled"])
+        self.assertTrue(rows[1]["keep_nuisance_defects"])
+        dialog._remove()
+        self.assertEqual(dialog.table.rowCount(), 1)
+        dialog._delete_setup()
+        self.assertEqual(dialog.table.rowCount(), 0)
+        self.assertNotIn("filters", dialog.state["saved_setups"])
+        dialog.reject()
+        self.assertIsNone(dialog.result_state)
+        self.assertEqual(state["classifiers"], [{"name": "Filter"}])
+
+    def test_saved_nef_setup_survives_recipe_round_trip(self):
+        filters = NuisanceFilterSetupDialog({"classifiers": [{"name": "A"}, {"name": "B", "type": "iDO"}]})
+        self.addCleanup(filters.deleteLater)
+        filters.setup_name.setText("Line QA")
+        filters.table.item(0, 1).setCheckState(Qt.Checked)
+        filters._save_setup()
+        filters._finish()
+        recipe = self.store.new_recipe()
+        recipe.update(inspection="NEF", tests=[dict(default_test(1), nef=filters.result_state, run_nef=True)])
+        saved = self.store.save_recipe(recipe)
+        restored = RecipeStore(self.path).get_recipe(saved["id"])
+        dialog = NuisanceFilterSetupDialog(restored["tests"][0]["nef"])
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.saved.currentText(), "Line QA")
+        dialog._clear()
+        dialog.saved.setCurrentIndex(dialog.saved.findText("Line QA"))
+        self.assertEqual(dialog._rows(), filters.result_state["classifiers"])
+
+    def test_coverage_keeps_swaths_together_and_time_requires_validation(self):
+        test = default_test(1)
+        test["care_areas"]["groups"] = [{"areas": [[0, 0, 1, 1]]}]
+        test["sample_plan"].update(selected_count=20, coverage=75)
+        defects = [{"id": i, "test": "Test 1", "swath": i // 2} for i in range(8)]
+        kept, report = apply_sample_plans(defects, [test])
+        self.assertEqual(len(kept), 6)
+        self.assertEqual(len({d["swath"] for d in kept}), 3)
+        self.assertEqual(report["Test 1"]["coverage"], 75)
+        page = TestsSetupDialog([test])
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page._test_info_value(test, "estimated_time"), "00:00")
+        test["status"] = "Valid"
+        self.assertNotEqual(page._test_info_value(test, "estimated_time"), "00:00")
+
+    def test_configured_test_limit_and_deleted_column_reuse(self):
+        config = self.path.with_name("Config.xml")
+        self.assertEqual(maximum_tests_in_recipe(self.store), 50)
+        for value in ("0", "-1", "abc", "1.5"):
+            config.write_text(f"<Config><MAXIMUM_TESTS_IN_RECIPE>{value}</MAXIMUM_TESTS_IN_RECIPE></Config>")
+            self.assertEqual(maximum_tests_in_recipe(self.store), 50)
+        config.write_text("<Config><MAXIMUM_TESTS_IN_RECIPE>60</MAXIMUM_TESTS_IN_RECIPE></Config>")
+        self.assertEqual(maximum_tests_in_recipe(self.store), 60)
+        config.write_text("<Config><MAXIMUM_TESTS_IN_RECIPE>2</MAXIMUM_TESTS_IN_RECIPE></Config>")
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        window._set_current_recipe(dict(self.store.new_recipe(), wafer_properties={"type": "Blank"}))
+        page = window.open_tests_setup()
+        self.assertFalse(window.copy_test_action.isEnabled())
+        page.add_test_button.click()
+        page.tests[0]["focus_offset"] = 5
+        page.add_test_button.click()
+        self.assertEqual(page.matrix.columnCount(), 3)
+        self.assertEqual(page.tests[1]["focus_offset"], 0)
+        self.assertFalse(page.add_test_button.isEnabled())
+        with patch.object(QMessageBox, "warning") as warn:
+            page._add_test()
+            self.assertIn("2", warn.call_args.args[2])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            page.matrix.cellWidget(0, 1).setCurrentText("No Test")
+        self.assertTrue(page.add_test_button.isEnabled())
+        page.add_test_button.click()
+        self.assertEqual([t["name"] for t in page.tests], ["Test 1", "Test 2"])
+        self.assertEqual(page.tests[0]["focus_offset"], 0)
+        self.assertFalse(page.add_test_button.isEnabled())
+        component = InsertComponentDialog(self.store, window.current_recipe)
+        self.addCleanup(component.deleteLater)
+        self.assertEqual(component.test_count.maximum(), 2)
+
+    def test_reduced_limit_allows_overwriting_existing_tests_but_not_filling_gaps(self):
+        tests = [default_test(1), default_test(2)]
+        tests[0]["focus_offset"] = 1
+        page = TestsSetupDialog(tests, maximum_tests=1)
+        self.addCleanup(page.deleteLater)
+        self.assertFalse(page.add_test_button.isEnabled())
+        page.copy_current_test()
+        page._select_test(1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.assertTrue(page.paste_current_test())
+        self.assertEqual(page.tests[1]["focus_offset"], 1)
+        self.assertEqual(page.tests[1]["name"], "Test 2")
+
+        recipe = self.store.new_recipe()
+        self.store.save_component_bundle("Source", recipe, {"Test 1": tests[0], "Test 2": tests[1]})
+        dialog = InsertComponentDialog(self.store, recipe)
+        self.addCleanup(dialog.deleteLater)
+        dialog.test_count.setValue(2)
+        dialog._add_test()
+        row = dialog._component_names().index("Test 2")
+        dialog.component_combos[row].setCurrentText("Source")
+        dialog._insert()
+        self.assertEqual([t["mode"] for t in dialog.result_recipe["tests"]], ["No Test", "Random"])
+
+        self.path.with_name("Config.xml").write_text("<Config><MAXIMUM_TESTS_IN_RECIPE>1</MAXIMUM_TESTS_IN_RECIPE></Config>")
+        limited = InsertComponentDialog(self.store, dialog.result_recipe)
+        self.addCleanup(limited.deleteLater)
+        limited._add_test()
+        row = limited._component_names().index("Test 1")
+        limited.component_combos[row].setCurrentText("Source")
+        limited._insert()
+        self.assertIsNone(limited.result_recipe)
+        self.assertIn("Maximum tests", limited.table.item(row, 2).text())
+
+    def test_blank_only_mode_cannot_run_as_a_patterned_test(self):
+        tests = [default_test(1, "Blank")]
+        recipe = dict(self.store.new_recipe(), tests=tests, wafer_properties={"type": "Patterned"})
+        self.assertTrue(any("requires a Blank" in e for e in machine_setup_errors(recipe, ["Test 1"])))
+        page = TestsSetupDialog(tests)
+        self.addCleanup(page.deleteLater)
+        mode = page.matrix.cellWidget(0, 1)
+        self.assertEqual(mode.currentIndex(), -1)
+        mode.setCurrentText("Random")
+        self.assertEqual(page.tests[0]["mode"], "Random")
+        self.assertEqual(page.tests[0]["care_areas"].get("coordinate_space", "die"), "die")
+
+    def test_menu_copy_paste_and_mode_delete_confirmations(self):
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        first, second = default_test(1), default_test(2)
+        first["channels"][0]["light_level"] = 32
+        second["name"] = "Target"
+        recipe = dict(self.store.new_recipe(), tests=[first, second], alignment={"sites_defined": True},
+                      wafer_map={"die_pattern_defined": True},
+                      lot_plan={"assignments": {"1": ["Test 1", "Target"]}, "repeat_counts": {"1:Target": 4}})
+        window._set_current_recipe(recipe)
+        page = window._navigate_to("tests")
+        header = page.matrix.horizontalHeader()
+        header.sectionClicked.emit(1)
+        self.assertTrue(window.copy_test_action.isEnabled())
+        self.assertFalse(window.paste_test_action.isEnabled())
+        window.copy_test_action.trigger()
+        header.sectionClicked.emit(2)
+        before = deepcopy(page.tests)
+        self.assertTrue(window.paste_test_action.isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            window.paste_test_action.trigger()
+        self.assertEqual(page.tests, before)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            window.paste_test_action.trigger()
+        self.assertEqual(page.tests[1], dict(before[0], name="Target"))
+        page.tests[1]["channels"][0]["light_level"] = 12
+        self.assertEqual(page.tests[0]["channels"][0]["light_level"], 32)
+        mode = page.matrix.cellWidget(0, 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            mode.setCurrentText("No Test")
+        self.assertEqual(mode.currentText(), "Random")
+        self.assertEqual(page.tests[1]["channels"][0]["light_level"], 12)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            mode.setCurrentText("No Test")
+        self.assertFalse(window.copy_test_action.isEnabled())
+        self.assertTrue(window.paste_test_action.isEnabled())
+        self.assertFalse(page.matrix.cellWidget(1, 2).isEnabled())
+        page._finish()
+        self.assertEqual(window.current_recipe["lot_plan"]["assignments"]["1"], ["Test 1"])
+        self.assertEqual(window.current_recipe["lot_plan"]["repeat_counts"], {})
+
+    def test_last_test_deletion_survives_save_and_reopen(self):
+        page = TestsSetupDialog([dict(default_test(1), name="Old test", focus_offset=5)])
+        self.addCleanup(page.deleteLater)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            page.matrix.cellWidget(0, 1).setCurrentText("No Test")
+        page._finish()
+        recipe = dict(self.store.new_recipe(), inspection="Empty", tests=page.result_tests)
+        saved = self.store.save_recipe(recipe, event="Save Inspection")
+        loaded = prepare_loaded_recipe(self.store.get_recipe(saved["id"]))
+        self.assertEqual(loaded["tests"][0]["mode"], "No Test")
+        self.assertEqual(loaded["tests"][0]["status"], "Undefined")
+        self.assertEqual(loaded["tests"][0]["focus_offset"], 0)
+        self.assertEqual(default_run_setup(loaded)["selected_tests"], [])
+
+    def test_modes_and_one_test_limit_cover_empty_columns_and_paste(self):
+        patterned = TestsSetupDialog(maximum_tests=1)
+        self.addCleanup(patterned.deleteLater)
+        mode = patterned.matrix.cellWidget(0, 1)
+        self.assertEqual([mode.itemText(i) for i in range(mode.count())], ["Random", "No Test"])
+        self.assertTrue(patterned.add_test_button.isEnabled())
+        patterned.add_test_button.click()
+        self.assertEqual(patterned.tests[0]["mode"], "Random")
+        self.assertFalse(patterned.add_test_button.isEnabled())
+        blank = TestsSetupDialog([default_test(1, "Blank"), dict(default_test(2), mode="No Test")],
+                                 wafer_type="Blank", maximum_tests=1)
+        self.addCleanup(blank.deleteLater)
+        self.assertEqual(blank.matrix.cellWidget(0, 1).currentText(), "Test")
+        blank.copy_current_test()
+        blank._select_test(1)
+        self.assertFalse(blank.can_paste_test())
+        with patch.object(QMessageBox, "warning"):
+            self.assertFalse(blank.paste_current_test())
+            blank.matrix.cellWidget(0, 2).setCurrentText("Test")
+        self.assertEqual(blank.matrix.cellWidget(0, 2).currentText(), "No Test")
+        self.assertEqual(blank.tests[1]["mode"], "No Test")
+        blank._select_test(0)
+        self.assertTrue(blank.can_paste_test())
 
     def test_copy_rename_and_delete_preserve_other_slot_assignments(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):

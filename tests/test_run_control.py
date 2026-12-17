@@ -378,6 +378,7 @@ class RunControlTests(unittest.TestCase):
         self.assertEqual(result["classifier_execution"][0]["source"], "iDO")
         self.assertTrue(result["defects"])
         self.assertTrue(all(item["ido_rough_code"] == "R7" for item in result["defects"]))
+        self.assertTrue(all(item["roughbin"] == 7 for item in result["defects"]))
         self.assertTrue(all(item["ido_rough_group"].startswith("G") for item in result["defects"]))
 
     def test_nef_run_filters_or_keeps_deterministic_nuisance_defects(self):
@@ -399,6 +400,50 @@ class RunControlTests(unittest.TestCase):
         kept = generate_inspection_result(recipe, setup)
         self.assertEqual(kept["nef_filtered_count"], 0)
         self.assertTrue(any(item.get("nuisance") for item in kept["defects"]))
+
+    def test_sequential_nef_stops_at_first_nuisance_and_bins_survivors(self):
+        recipe = _recipe()
+        dark = {"name": "Dark filter", "type": "ST-NEF", "keep_nuisance_defects": True}
+        channel = {
+            "name": "Channel filter", "type": "ST-NEF", "keep_nuisance_defects": False,
+            "decision_tree": [
+                {"id": 1, "name": "Channel"},
+                {"id": 2, "parent_id": 1, "branch": "1", "nuisance": True},
+                {"id": 3, "parent_id": 1, "branch": "2,3"},
+            ],
+        }
+        bins = {"name": "Bins", "type": "iDO", "rough_code": 0, "rough_group": "G7"}
+        test = recipe["tests"][0]
+        test.update(run_nef=True, nef={"classifiers": [dark, channel, bins]})
+        setup = default_run_setup(recipe)
+        setup["lot_id"] = "NEF-ORDER"
+        result = generate_inspection_result(recipe, setup)
+        first, second, last = result["classifier_execution"][0]["classifiers"]
+        self.assertGreater(first["nuisance"], 0)
+        self.assertGreater(second["nuisance"], 0)
+        self.assertEqual(first["processed"] - first["nuisance"], second["processed"])
+        self.assertEqual(second["processed"] - second["nuisance"], last["processed"])
+        self.assertEqual(result["nef_filtered_count"], second["nuisance"])
+        self.assertTrue(any(d["channel"] == 1 for d in result["defects"]))
+        for d in result["defects"]:
+            if d["polarity"] == "Dark":
+                self.assertEqual(d["nuisance_classifier"], "Dark filter")
+                self.assertNotIn("ido_rough_code", d)
+            else:
+                self.assertNotEqual(d["channel"], 1)
+                self.assertEqual(d["ido_rough_code"], "0")
+                self.assertEqual(d["roughbin"], 0)
+                self.assertEqual(d["ido_rough_group"], "G7")
+
+        test["nef"]["classifiers"] = [channel, dark, bins]
+        reversed_order = generate_inspection_result(recipe, setup)
+        self.assertGreater(reversed_order["nef_filtered_count"], result["nef_filtered_count"])
+        self.assertFalse(any(d["channel"] == 1 for d in reversed_order["defects"]))
+        channel["enabled"] = dark["enabled"] = False
+        binned = generate_inspection_result(recipe, setup)
+        self.assertEqual(binned["nef_filtered_count"], 0)
+        self.assertEqual(len(binned["classifier_execution"][0]["classifiers"]), 1)
+        self.assertTrue(all(d["ido_rough_code"] == "0" for d in binned["defects"]))
 
     def test_nanopoint_run_combines_mdat_and_template_defects(self):
         recipe = _recipe()

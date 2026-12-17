@@ -33,7 +33,7 @@ from .models import default_slot_wafer_id
 
 
 class SetupRunWaferCanvas(QWidget):
-    """Wafer map drawn from the current recipe Test 1 sample plan."""
+    """Wafer map drawn from the current scan's layout and sample plan."""
 
     GRID = 31
     WAFER_BG = "#7d7d7d"
@@ -74,8 +74,10 @@ class SetupRunWaferCanvas(QWidget):
         if signature == self._plan_signature:
             return
         self.sample_plan = plan
-        self.inspection_grid = (InspectionGrid(plan, plan.get("_wafer_map"))
-                                if plan.get("inspection_type") in ("Partial Die", "Inner Die") else None)
+        layout = plan.get("_wafer_map") or {}
+        use_map = (layout.get("die_pitch_width") and layout.get("die_pitch_height")
+                   or plan.get("inspection_type") in ("Partial Die", "Inner Die"))
+        self.inspection_grid = InspectionGrid(plan, layout) if use_map else None
         self._plan_signature = signature
         self._cached_size = (0, 0)
         self.update()

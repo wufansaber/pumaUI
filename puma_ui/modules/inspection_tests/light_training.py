@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from math import exp, hypot
 
+from ...machine_profile import DEFAULT_LIGHT_LEVEL, MAX_LIGHT_LEVEL, MIN_LIGHT_LEVEL
 from ..die_grid import care_rectangles, wafer_care_area
 from ...qt_compat import (
     QCheckBox,
@@ -62,6 +63,26 @@ def light_channel_metrics(channel: dict | None) -> dict:
     }
 
 
+def light_level_editor(value):
+    """Display legacy values unchanged, then enforce Table 4-2 on the first edit."""
+    level = float(value)
+    spin = QDoubleSpinBox()
+    spin.setDecimals(2)
+    spin.setRange(min(MIN_LIGHT_LEVEL, level), max(MAX_LIGHT_LEVEL, level))
+    spin.setValue(level)
+    if not MIN_LIGHT_LEVEL <= level <= MAX_LIGHT_LEVEL:
+        spin.setToolTip("Saved level outside the current range. Enter a value from 8 to 200.")
+        spin.setKeyboardTracking(False)
+
+        def restore_range():
+            spin.valueChanged.disconnect(restore_range)
+            spin.setRange(MIN_LIGHT_LEVEL, MAX_LIGHT_LEVEL)
+            spin.setToolTip("")
+
+        spin.valueChanged.connect(restore_range)
+    return spin
+
+
 def default_light_training_state() -> dict:
     return {
         "trained": False,
@@ -79,9 +100,8 @@ def default_light_training_state() -> dict:
         "focus_trained": False,
         "sample_dies": [[0, 0]],
         "channels": [
-            {"name": "1 (Left)", "light_level": 8.64, "exposure": 1.0, "edr": 16.0},
-            {"name": "2 (Right)", "light_level": 7.41, "exposure": 1.0, "edr": 16.0},
-            {"name": "3 (Center)", "light_level": 2.26, "exposure": 1.0, "edr": 16.0},
+            {"name": name, "light_level": DEFAULT_LIGHT_LEVEL, "exposure": 1.0, "edr": 16.0}
+            for name in ("1 (Left)", "2 (Right)", "3 (Center)")
         ],
     }
 
@@ -700,7 +720,7 @@ class LightTrainingDialog(QDialog):
         self.progress.setValue(0)
         multiplier = 1.12 if self.state["algorithm"].startswith("Puma") else 1.04
         for index, channel in enumerate(self.state["channels"]):
-            channel["light_level"] = round((7.8 - index * 1.85) * multiplier, 2)
+            channel["light_level"] = max(MIN_LIGHT_LEVEL, round((7.8 - index * 1.85) * multiplier, 2))
             channel["exposure"] = round(0.92 + index * 0.11, 2)
             channel["edr"] = round(15.5 + index * 0.8, 2)
             self.progress.setValue((index + 1) * 33)
@@ -1498,9 +1518,7 @@ class LightHistogramDialog(QDialog):
         self.exposures = []
         for column, channel in enumerate(self.result_channels):
             controls.addWidget(QLabel(channel["name"]), 0, column)
-            level = QDoubleSpinBox()
-            level.setRange(0.1, 200.0)
-            level.setValue(float(channel["light_level"]))
+            level = light_level_editor(channel["light_level"])
             exposure = QDoubleSpinBox()
             exposure.setRange(0.1, 16.0)
             exposure.setValue(float(channel["exposure"]))

@@ -5,6 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from .machine_profile import DEFAULT_SCAN_LINE, UI_VERSION
+from .modules.klarf_output import orientation_degrees
 from .modules.design_based_binning import normalized_dbb_state
 from .modules.inspection_tests import default_test
 from .modules.lot_plan import default_lot_plan_state
@@ -91,12 +92,14 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
     wafer_properties.setdefault("wafer_darkness_level", "Dark")
     prepared["wafer_properties"] = normalize_wafer_properties(wafer_properties)
 
-    if not prepared.get("alignment"):
+    legacy = "orientation_setups" not in prepared
+    if legacy and not prepared.get("alignment"):
         prepared["alignment"] = _demo_alignment()
-    if not prepared.get("wafer_map"):
+    if legacy and not prepared.get("wafer_map"):
         prepared["wafer_map"] = _demo_wafer_map()
 
-    if not any(test.get("mode") != "No Test" for test in prepared.get("tests", [])):
+    # An explicit No Test column records a deletion. Only hydrate missing legacy tests.
+    if legacy and not prepared.get("tests"):
         test = default_test(1, wafer_properties["type"], wafer_properties["orientation"])
         valid_recipe = prepared.get("status") == "Valid"
         test["status"] = "Valid" if valid_recipe else "Incomplete"
@@ -121,7 +124,7 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
 
     test_names = [
         test.get("name", f"Test {index + 1}")
-        for index, test in enumerate(prepared["tests"])
+        for index, test in enumerate(prepared.get("tests") or [])
         if test.get("mode") != "No Test"
     ]
     if not prepared.get("lot_plan"):
@@ -130,9 +133,14 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
         prepared["lot_plan"] = lot_plan
     prepared.setdefault("wafer_post_processing", default_wpp_state())
 
-    active_orientation = str(prepared.get("active_setup_orientation", "180"))
+    active_orientation = str(orientation_degrees(
+        prepared.get("active_setup_orientation", wafer_properties["orientation"])
+    ))
     prepared["active_setup_orientation"] = active_orientation
     profiles = prepared.setdefault("orientation_setups", {})
+    active = profiles.get(active_orientation) or {}
+    for key in ("alignment", "wafer_map"):
+        prepared.setdefault(key, deepcopy(active.get(key) or {}))
     profiles.setdefault(
         active_orientation,
         {
@@ -140,13 +148,11 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
             "wafer_map": deepcopy(prepared["wafer_map"]),
         },
     )
-    if prepared.get("status") == "Valid":
+    if legacy and prepared.get("status") == "Valid":
         for test in prepared.get("tests", []):
             if test.get("mode") == "No Test":
                 continue
-            orientation_text = str(test.get("orientation", active_orientation))
-            digits = "".join(character for character in orientation_text if character.isdigit())
-            orientation_key = str(int(digits or active_orientation) % 360)
+            orientation_key = str(orientation_degrees(test.get("orientation", active_orientation)))
             profiles.setdefault(
                 orientation_key,
                 {

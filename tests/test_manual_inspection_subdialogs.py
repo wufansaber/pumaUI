@@ -356,6 +356,48 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         click(dialog.end_button)
         self.assertTrue(dialog.result_state["trained"])
 
+    def test_fourier_overview_fits_all_channels_and_clears_stale_scores(self):
+        state = default_fourier_state()
+        state.update(trained=True, boxes=[
+            dict(x=0.1, y=0.1 + 0.2*i, width=0.2, height=0.1, channels=[1, 2, 3])
+            for i in range(3)
+        ])
+        dialog = self.show_dialog(FourierFilterTrainingDialog(state))
+        dialog.resize(980, 640)
+        process_events()
+        for table in (dialog.box_table, dialog.score_table):
+            self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+        self.assertIn("OK", dialog.training_status.text())
+        self.assertNotEqual(dialog.score_table.item(0, 1).text(), "0.00")
+        self.assertTrue(dialog.end_button.isEnabled())
+        dialog.box_table.item(1, 4).setCheckState(Qt.Unchecked)
+        process_events()
+        self.assertEqual(dialog.score_table.item(0, 1).text(), "0.00")
+        self.assertEqual(dialog.progress.value(), 0)
+        self.assertFalse(dialog.rod_button.isEnabled())
+        self.assertFalse(dialog.end_button.isEnabled())
+        self.assertEqual(state["boxes"][1]["channels"], [1, 2, 3])
+        with patch.object(FourierTrainingProgressDialog, "exec", return_value=QDialog.Accepted):
+            click(dialog.retrain_button)
+        click(dialog.end_button)
+        self.assertTrue(dialog.result_state["trained"])
+        self.assertEqual(dialog.result_state["boxes"][1]["channels"], [1, 2])
+
+    def test_fourier_natural_array_skips_until_forced(self):
+        state = default_fourier_state()
+        state["options"]["naturally_filtered"] = True
+        state["boxes"] = [dict(x=.2, y=.2, width=.2, height=.2, channels=[1])]
+        dialog = self.show_dialog(FourierFilterTrainingDialog(state))
+        self.assertFalse(dialog.retrain_button.isEnabled())
+        self.assertIn("Skipped", dialog.training_status.text())
+        self.assertFalse(dialog.state["trained"])
+        state["options"]["force_training"] = True
+        forced = self.show_dialog(FourierFilterTrainingDialog(state))
+        self.assertTrue(forced.retrain_button.isEnabled())
+        with patch.object(FourierTrainingProgressDialog, "exec", return_value=QDialog.Accepted):
+            click(forced.retrain_button)
+        self.assertTrue(forced.state["trained"])
+
     def test_fourier_main_workspace_marks_box_and_assigns_channels(self):
         dialog = self.show_dialog(FourierFilterTrainingDialog(test_name="Array Test"))
         click(visible_button(dialog, "Set Fourier\nFilter Box"))
@@ -389,6 +431,134 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
             for channel in (1, 2, 3)
         ]
         self.assertEqual(enabled_counts, [2, 2, 0])
+
+    def test_fourier_box_limits_edit_channels_and_delete(self):
+        dialog = self.show_dialog(FourierFilterTrainingDialog(
+            wafer_map=dict(die_pitch_width=5100, die_pitch_height=16600)
+        ))
+        click(dialog.box_button)
+        click(dialog.mark_button)
+        self.assertFalse(dialog.box_table.isEnabled())
+        origin = dialog.first_corner
+
+        def mark(width, height):
+            x, y = dialog.first_corner
+            dialog._stage_moved((x + width/5100, y + height/16600))
+            click(dialog.mark_button)
+
+        with patch.object(QMessageBox, "critical") as warning:
+            for w, h in ((5, 80), (128, 80), (60, 3), (60, 620), (-2, 100), (1539.625, 3605.469)):
+                mark(w, h)
+                self.assertEqual(dialog.first_corner, origin)
+                self.assertEqual(dialog.state["boxes"], [])
+            self.assertEqual(warning.call_count, 6)
+            for text in ("1539.625", "3605.469", "128", "620", "Minimum height", "Minimum width"):
+                self.assertIn(text, warning.call_args.args[-1])
+        mark(85, 390)
+        self.assertTrue(dialog.box_table.isEnabled())
+        dialog.box_table.item(0, 3).setCheckState(Qt.Unchecked)
+        click(dialog.new_button)
+        click(dialog.mark_button)
+        mark(127.999, 619.999)
+        self.assertEqual(len(dialog.state["boxes"]), 2)
+        dialog.box_table.setCurrentCell(0, 1)
+        click(dialog.edit_button)
+        click(dialog.mark_button)
+        mark(5.001, 3.001)
+        self.assertAlmostEqual(dialog.state["boxes"][0]["width"] * 5100, 5.001)
+        self.assertEqual(dialog.state["boxes"][0]["channels"], [1, 3])
+        click(dialog.delete_button)
+        self.assertEqual(len(dialog.state["boxes"]), 1)
+        self.assertAlmostEqual(dialog.state["boxes"][0]["height"] * 16600, 619.999)
+
+    def test_fourier_sample_plan_commits_only_on_finish_in_the_training_window(self):
+        state = default_fourier_state()
+        state.update(trained=True, boxes=[
+            dict(x=.1, y=.1, width=.2, height=.2, channels=[1])
+        ])
+        dialog = self.show_dialog(FourierFilterTrainingDialog(state))
+        click(dialog.sample_button)
+        page = dialog.sample_plan_page
+        self.assertIs(page.window(), dialog)
+        self.assertIs(dialog.pages.currentWidget(), page)
+        self.assertEqual(page.canvas.selected_die, (0, 0))
+        target = page.canvas.rect().center()
+        target.setX(target.x() + 55)
+        QTest.mouseClick(page.canvas, Qt.LeftButton, Qt.NoModifier, target)
+        self.assertNotEqual(page.canvas.selected_die, (0, 0))
+        click(page.cancel_button)
+        self.assertIs(dialog.pages.currentWidget(), dialog.training_page)
+        self.assertEqual(dialog.state, state)
+        self.assertFalse(dialog.changed)
+
+        click(dialog.sample_button)
+        click(dialog.sample_plan_page.finish_button)
+        self.assertTrue(dialog.state["trained"])
+        click(dialog.sample_button)
+        page = dialog.sample_plan_page
+        QTest.mouseClick(page.canvas, Qt.LeftButton, Qt.NoModifier, target)
+        chosen = page.canvas.selected_die
+        click(page.undo_button)
+        self.assertEqual(page.canvas.selected_die, (0, 0))
+        click(page.redo_button)
+        self.assertEqual(page.canvas.selected_die, chosen)
+        self.assertEqual(page.count.text(), "1")
+        click(page.finish_button)
+        self.assertIsNone(dialog.sample_plan_page)
+        self.assertEqual(dialog.state["training_die"], list(chosen))
+        self.assertFalse(dialog.state["trained"])
+        self.assertFalse(dialog.rod_button.isEnabled())
+        click(dialog.sample_button)
+        self.assertEqual(dialog.sample_plan_page.canvas.selected_die, chosen)
+        QTest.keyClick(dialog.sample_plan_page.finish_button, Qt.Key_Escape)
+        process_events()
+        self.assertIsNone(dialog.sample_plan_page)
+        self.assertTrue(dialog.isVisible())
+
+    def test_fourier_sample_plan_uses_wafer_map_and_selects_after_zoom(self):
+        layout = dict(diameter_um=300000, die_pitch_width=10000, die_pitch_height=20000,
+                      origin_die=[15, 7], invalid_die=[[16, 7]])
+        dialog = self.show_dialog(FourierSamplePlanDialog(
+            [0, 0], wafer_map=layout, orientation="Right (90 deg.)"
+        ))
+        canvas = dialog.canvas
+        self.assertEqual(canvas.orientation, 90)
+        self.assertNotIn((1, 0), canvas.sites)
+        self.assertFalse(dialog.undo_button.isEnabled())
+        center, scale = canvas._geometry()
+        invalid = center.toPoint()
+        invalid.setX(round(center.x() + 15000 * scale))
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, invalid)
+        self.assertEqual(canvas.selected_die, (0, 0))
+        start, end = center.toPoint(), center.toPoint()
+        start.setX(start.x() - 120)
+        start.setY(start.y() - 120)
+        end.setX(end.x() + 120)
+        end.setY(end.y() + 120)
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.ShiftModifier, start)
+        QTest.mouseMove(canvas, end)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.ShiftModifier, end)
+        process_events()
+        self.assertGreater(canvas.zoom, 1)
+        self.assertFalse(dialog.undo_button.isEnabled())
+        center, scale = canvas._geometry()
+        point = center.toPoint()
+        point.setX(round(center.x() + 25000 * scale))
+        point.setY(round(center.y() - 20000 * scale))
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, point)
+        self.assertEqual(canvas.selected_die, (2, -1))
+        click(dialog.reset_button)
+        self.assertEqual(canvas.zoom, 1)
+        self.assertEqual(canvas.selected_die, (2, -1))
+
+    def test_fourier_sample_plan_no_valid_site_disables_finish(self):
+        page = self.show_dialog(FourierSamplePlanDialog(
+            [0, 0], wafer_map=dict(die_pitch_width=300000, die_pitch_height=300000)
+        ))
+        self.assertEqual(page.count.text(), "0")
+        self.assertFalse(page.finish_button.isEnabled())
+        click(page.cancel_button)
+        self.assertEqual(page.result(), QDialog.Rejected)
 
     def test_fourier_sample_plan_and_images_close_paths(self):
         sample = self.show_dialog(FourierSamplePlanDialog([0, 0]))
@@ -765,11 +935,12 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
 
     def test_nef_add_save_delete_and_ido_missing_classifier_gate(self):
         nef = self.show_dialog(NuisanceFilterSetupDialog())
-        click(visible_button(nef, "Add"))
+        with patch("puma_ui.modules.inspection_tests.nef.QFileDialog.getOpenFileName", return_value=("LineA.nef", "")):
+            click(visible_button(nef, "Add"))
         self.assertEqual(nef.table.rowCount(), 1)
         replace_text(nef.setup_name, "Manual QA")
-        click(nef.keep_nuisance)
-        click(visible_button(nef, "Save Setup"))
+        nef.table.item(0, 1).setCheckState(Qt.Checked)
+        click(nef.save_button)
         self.assertIn("Manual QA", nef.state["saved_setups"])
         click(visible_button(nef, "OK"))
         self.assertTrue(nef.result_state["keep_nuisance_defects"])
@@ -780,32 +951,62 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         warning.assert_called_once()
         click(visible_button(ido, "Cancel"))
 
-    def test_nef_classifier_tree_page_builds_edits_and_persists_nodes(self):
-        dialog = self.show_dialog(NuisanceFilterSetupDialog())
-        click(visible_button(dialog, "Add"))
+    def test_nef_viewer_follows_selection_and_setup_icons_have_distinct_actions(self):
+        from puma_ui.qt_compat import QComboBox, QToolBar, QTabWidget
 
-        self.assertEqual(dialog.tree_tabs.currentWidget(), dialog.tree_canvas)
-        self.assertEqual(len(dialog.tree_canvas.nodes), 3)
+        state = {"classifiers": [{"name": "Filter"}, {"name": "Bins", "type": "iDO", "rough_code": "R7"}]}
+        dialog = self.show_dialog(NuisanceFilterSetupDialog(state))
+        self.assertEqual(dialog.findChildren(QComboBox), [dialog.saved])
+        self.assertTrue(dialog.saved.isEditable())
+        self.assertIsNone(dialog.findChild(QTabWidget))
+        self.assertFalse(dialog.findChild(QToolBar).isEnabled())
+        self.assertFalse(dialog.auto_refresh.isEnabled())
+        self.assertFalse(dialog.apply_nuisance.isEnabled())
         self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Polarity")
-        self.assertTrue(dialog.starter_tree_button.isEnabled())
-        self.assertFalse(dialog.delete_tree_node_button.isEnabled())
+        self.assertFalse(dialog.up_button.isEnabled())
+        self.assertTrue(dialog.down_button.isEnabled())
 
-        dialog.tree_canvas.select_node(3)
-        dialog.add_nn_action.trigger()
-        self.assertEqual(len(dialog.tree_canvas.nodes), 6)
-        self.assertEqual(dialog.tree_canvas.selected_node()["name"], "NN Classifier")
-        self.assertTrue(dialog.delete_tree_node_button.isEnabled())
+        def click_cell(row, col):
+            rect = dialog.table.visualItemRect(dialog.table.item(row, col))
+            QTest.mouseClick(dialog.table.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+            process_events()
 
-        click(dialog.delete_tree_node_button)
-        self.assertEqual(len(dialog.tree_canvas.nodes), 3)
-        dialog.tree_canvas.select_node(2)
-        self.assertEqual(dialog.tree_canvas.selected_node()["name"], "Nuisance")
-
-        click(dialog.apply_nuisance)
+        click_cell(0, 1)
+        self.assertTrue(dialog._rows()[0]["keep_nuisance_defects"])
+        click_cell(1, 0)
+        self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Rough Code")
+        self.assertTrue(dialog._rows()[1]["enabled"])
+        click_cell(1, 2)
+        self.assertTrue(dialog._rows()[1]["st_nef"])
+        self.assertEqual(dialog.tree_canvas.nodes[0]["name"], "Polarity")
+        click_cell(1, 2)
+        click(dialog.up_button)
+        self.assertEqual(dialog._rows()[0]["name"], "Bins")
+        self.assertFalse(dialog.up_button.isEnabled())
+        click(dialog.down_button)
+        self.assertFalse(dialog.down_button.isEnabled())
+        replace_text(dialog.setup_name, "Pair")
+        click(dialog.save_button)
+        click(dialog.remove_button)
+        self.assertEqual([c["name"] for c in dialog._rows()], ["Filter"])
+        replace_text(dialog.setup_name, "One")
+        click(dialog.save_button)
+        click(dialog.clear_button)
+        self.assertEqual(dialog.setup_name.text(), "One")
+        self.assertEqual(dialog._rows(), [])
+        self.assertEqual(dialog.tree_canvas.nodes, [])
+        self.assertEqual(len(dialog.state["saved_setups"]), 2)
+        dialog.saved.setCurrentIndex(dialog.saved.findText("One"))
+        self.assertEqual(len(dialog._rows()), 1)
+        click(dialog.delete_setup_button)
+        self.assertEqual(list(dialog.state["saved_setups"]), ["Pair"])
+        self.assertFalse(dialog._rows())
+        dialog.saved.setCurrentIndex(dialog.saved.findText("Pair"))
         click(visible_button(dialog, "OK"))
-        classifier = dialog.result_state["classifiers"][0]
-        self.assertEqual(len(classifier["decision_tree"]), 3)
-        self.assertFalse(classifier["apply_nuisance"])
+        self.assertEqual(dialog.result_state["setup_name"], "Pair")
+        self.assertTrue(dialog.result_state["classifiers"][0]["keep_nuisance_defects"])
+        self.assertEqual(dialog.result_state["classifiers"][1]["rough_code"], "R7")
+        self.assertNotIn("saved_setups", state)
 
     def test_segmentation_image_grab_gate_and_completed_path(self):
         dialog = self.show_dialog(SegmentationImageGrabDialog([]))

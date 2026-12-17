@@ -9,14 +9,14 @@ import re
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree as ET
 
-from ..machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
+from ..machine_profile import DEFAULT_SCAN_LINE, NORMAL_SAMPLE_RATE, SCAN_LINES, scan_line
 from .optics import PIXEL_SIZES
 
 
 def default_inspection_optics_files():
     return {
         name: {
-            "pixel_size": DEFAULT_SCAN_LINE, "sample_rate": "3.2(Default)",
+            "pixel_size": DEFAULT_SCAN_LINE, "sample_rate": NORMAL_SAMPLE_RATE,
             "beam_incidence": "Oblique", "polarization": "P-POL", "focus_offset": 0.0,
         }
         for name in ("DefaultAlignmentLowMag", "DefaultInspection")
@@ -66,6 +66,8 @@ class OpticsFiles(dict):
                     values["pixel_size"] = scan_line(pixel)
                     if path.stem in defaults and pixel == "SL8685":
                         values["pixel_size"] = DEFAULT_SCAN_LINE
+                    if path.stem in defaults and values.get("sample_rate") == "3.2(Default)":
+                        values["sample_rate"] = NORMAL_SAMPLE_RATE
                 elif path.stem in defaults and pixel in ("0.250 (40X)", "0.500 (20X)"):
                     values["pixel_size"] = PIXEL_SIZES[2]
                 if not self._valid(values):

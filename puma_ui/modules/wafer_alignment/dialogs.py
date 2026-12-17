@@ -5,6 +5,7 @@ from typing import Optional
 
 from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
 from ..optics import PIXEL_SIZES
+from ..klarf_output import ORIENTATIONS, orientation_degrees
 from ..image_display.dialog import AdvancedOpticsDialog, ImageDisplayWindow, SIMULATED_ALIGNMENT_IMAGES
 from ...qt_compat import (
     QCheckBox,
@@ -36,7 +37,7 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...widgets import ClassicButton
+from ...widgets import ClassicButton, wafer_disk_with_notch
 
 
 EXISTING_ALIGNMENT_SITES_PROMPT = (
@@ -168,7 +169,10 @@ class AlignmentMenuDialog(QDialog):
         self.temporary_alignment_enabled = bool(
             self.alignment_state.pop("_temporary_alignment_enabled", False)
         )
-        self.orientation = str(self.alignment_state.pop("_orientation", "180"))
+        self.orientation = str(orientation_degrees(self.alignment_state.pop("_orientation", "180")))
+        self.orientation_states = self.alignment_state.pop("_orientation_states", {})
+        self.orientation_states[self.orientation] = self.alignment_state
+        self.switch_orientation = None
         self.alignment_result = None
         self.setWindowTitle("Alignment")
         self.resize(1480, 760)
@@ -239,6 +243,7 @@ class AlignmentMenuDialog(QDialog):
         self.image_display.hide()
         self.action_rail = self._alignment_button_rail()
         self.die_corner_page = AutoSiteSelectionDialog(self, embedded=True)
+        self.die_corner_page.right_panel.layout().insertWidget(0, self._orientation_group())
         self.die_corner_page.completion_callback = self._apply_die_corner_result
         self.die_corner_page.stage_moved = self._sync_die_corner_stage
         self.image_display.stage_position_changed = self._mirror_image_display_stage
@@ -250,6 +255,58 @@ class AlignmentMenuDialog(QDialog):
         self.workspace_splitter.setSizes([148, 1330])
         layout.addWidget(self.workspace_splitter, 1)
         self._refresh_action_states()
+
+    def _orientation_group(self):
+        group = QGroupBox("Orientation")
+        layout = QGridLayout(group)
+        layout.addWidget(QLabel("Edit/Define Orientation:"), 0, 0, 1, 2)
+        self.orientation_combo = QComboBox()
+        self.orientation_combo.addItems(ORIENTATIONS)
+        self.orientation_combo.setCurrentIndex(int(self.orientation) // 90)
+        self.orientation_combo.currentIndexChanged.connect(self._change_orientation)
+        layout.addWidget(self.orientation_combo, 0, 2, 1, 2)
+        self.orientation_status = {}
+        for index, label in enumerate(ORIENTATIONS):
+            name = label.split()[0]
+            row, column = 1 + index // 2, 2 * (index % 2)
+            layout.addWidget(QLabel(name + ":"), row, column)
+            value = QLabel()
+            value.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+            value.setAlignment(Qt.AlignCenter)
+            layout.addWidget(value, row, column + 1)
+            self.orientation_status[name] = value
+        return group
+
+    def _change_orientation(self, index):
+        target = str(index * 90)
+        if target == self.orientation:
+            return
+        answer = QMessageBox.question(
+            self, "Change Orientation for New Alignment",
+            "Press OK to rotate the wafer and automatically align it\n"
+            "if the alignment sites are defined.  Press Cancel to set\n"
+            "the orientation back to before.",
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok,
+        )
+        state = None
+        if answer == QMessageBox.Ok:
+            if self.switch_orientation:
+                state = self.switch_orientation(target)
+            else:
+                state = deepcopy(self.orientation_states.get(target, {}))
+                state["aligned"] = bool(state.get("sites_defined"))
+        if state is None:
+            self.orientation_combo.blockSignals(True)
+            self.orientation_combo.setCurrentIndex(int(self.orientation) // 90)
+            self.orientation_combo.blockSignals(False)
+            return
+        self.orientation = target
+        self.alignment_state = state
+        self.alignment_result = None
+        self._alignment_parameters = None
+        self.die_corner_page.reset_steps()
+        self._refresh_action_states()
+        self._set_alignment_status("Wafer aligned" if state.get("aligned") else "Define alignment sites")
 
     def _alignment_menu(self) -> QMenuBar:
         menu = QMenuBar(self)
@@ -367,6 +424,12 @@ class AlignmentMenuDialog(QDialog):
 
     def _refresh_action_states(self):
         has_sites = self._has_alignment_sites()
+        self.orientation_states[self.orientation] = self.alignment_result or self.alignment_state
+        for index, value in enumerate(self.orientation_status.values()):
+            defined = self.orientation_states.get(str(index * 90), {}).get("sites_defined")
+            value.setText("Valid" if defined else "Undefined")
+        self.die_corner_page.wafer_view.orientation = int(self.orientation)
+        self.die_corner_page.wafer_view.update()
         self.align_wafer_button.setEnabled(True)
         self.set_optics_button.setEnabled(True)
         self.qualify_button.setEnabled(True)
@@ -439,6 +502,7 @@ class AlignmentMenuDialog(QDialog):
             "sites_defined": True,
             "mode": "DF",
             "method": "Automatic",
+            "aligned": True,
             "qualified": qualified,
             "status": "Qualified" if qualified else "Nonoptimal",
             "site_coordinates": sites,
@@ -490,7 +554,7 @@ class AlignmentMenuDialog(QDialog):
         layout.addStretch(1)
         self.end_button = ClassicButton("End")
         self.end_button.setFixedHeight(40)
-        self.end_button.clicked.connect(self.reject)
+        self.end_button.clicked.connect(lambda: self.accept() if self.alignment_result else self.reject())
         layout.addWidget(self.end_button)
         return rail
 
@@ -534,6 +598,7 @@ class AlignmentMenuDialog(QDialog):
             if site_result == QDialog.Accepted:
                 self.alignment_result = {
                     "sites_defined": True,
+                    "aligned": True,
                     "mode": dialog.selected_mode,
                     "method": "Interactive",
                     "site_coordinates": [list(point) for point in sites.marked_sites],
@@ -1954,6 +2019,20 @@ class SelectAlignmentSitesDialog(QDialog):
         self.reselected_origin: Optional[tuple[float, float]] = None
         self.die_corner_image = None
         self.bf_dual_magnification = bool(bf_dual_magnification) if mode == "BF" else False
+        self._reset_site_data(existing_sites, existing_images)
+        self.setWindowTitle("Select Alignment Sites")
+        self.resize(1200, 680)
+        self.setMinimumSize(640, 420)
+        self._build_ui()
+        self._load_existing_sites()
+        self._refresh_state()
+        host = self._alignment_host()
+        if host is not None:
+            host.select_sites_dialog = self
+            self.finished.connect(self._release_alignment_host)
+        self.finished.connect(self._close_die_corner_image)
+
+    def _reset_site_data(self, existing_sites, existing_images):
         self.marked_sites = [
             (float(point[0]), float(point[1]))
             for point in (existing_sites or [])[:2]
@@ -1993,17 +2072,6 @@ class SelectAlignmentSitesDialog(QDialog):
         self.high_precision_alignment = False
         self.old_first_site = None
         self.reselected_first_site = None
-        self.setWindowTitle("Select Alignment Sites")
-        self.resize(1200, 680)
-        self.setMinimumSize(640, 420)
-        self._build_ui()
-        self._load_existing_sites()
-        self._refresh_state()
-        host = self._alignment_host()
-        if host is not None:
-            host.select_sites_dialog = self
-            self.finished.connect(self._release_alignment_host)
-        self.finished.connect(self._close_die_corner_image)
 
     def _alignment_host(self):
         parent = self.parent()
@@ -2276,12 +2344,10 @@ class SelectAlignmentSitesDialog(QDialog):
         layout.setVerticalSpacing(4)
         layout.addWidget(QLabel("Edit/Define Orientation:"), 0, 0, 1, 2)
         self.orientation = QComboBox()
-        self.orientation.addItems([
-            "Down (180 deg.)",
-            "Up (0 deg.)",
-            "Right (90 deg.)",
-            "Left (270 deg.)",
-        ])
+        self.orientation.addItems(ORIENTATIONS)
+        host = self._alignment_host()
+        self.orientation.setCurrentIndex(int(host.orientation) // 90 if host else 2)
+        self.orientation.setEnabled(not (self.manual_alignment or self.derivative_reselection))
         self.orientation.currentTextChanged.connect(self._orientation_changed)
         layout.addWidget(self.orientation, 0, 2, 1, 2)
         layout.addWidget(QLabel("Recipe Orientation:"), 1, 0, 1, 2)
@@ -2332,6 +2398,31 @@ class SelectAlignmentSitesDialog(QDialog):
         self._orientation_changed(source)
 
     def _orientation_changed(self, text: str):
+        host = self._alignment_host()
+        if host is not None:
+            if self.orientation.currentIndex() != host.orientation_combo.currentIndex():
+                if self.marked_sites != self.original_sites:
+                    QMessageBox.warning(self, "Select Alignment Sites", "Finish or cancel site edits before rotating.")
+                else:
+                    host.orientation_combo.setCurrentIndex(self.orientation.currentIndex())
+                if self.orientation.currentIndex() != host.orientation_combo.currentIndex():
+                    self.orientation.blockSignals(True)
+                    self.orientation.setCurrentIndex(host.orientation_combo.currentIndex())
+                    self.orientation.blockSignals(False)
+                    return
+                state = host.alignment_state
+                self._reset_site_data(state.get("site_coordinates"), state.get("site_images"))
+                self.aligned = bool(state.get("aligned") and len(self.marked_sites) == 2)
+                self.wafer_view.stage_position = (0.0, 0.0)
+                for row in range(2):
+                    for col in range(1, 4):
+                        self.site_table.setItem(row, col, QTableWidgetItem(""))
+                self._load_existing_sites()
+                self._refresh_state()
+                self.wafer_view.update()
+            for name, button in self.orientation_status.items():
+                button.setText(host.orientation_status[name].text())
+            return
         if self.same_as_first_test.isChecked():
             text = self.orientation.currentText()
         elif self.recipe_orientation_choice.isChecked():
@@ -3264,10 +3355,9 @@ class AlignmentSiteCanvas(QWidget):
             top = 16
             if self.width() > size + 48:
                 left = (self.width() - size) // 2
-            wafer_rect = (left, top, size, size)
             painter.setBrush(QColor("#ffffff"))
             painter.setPen(QPen(QColor("#666666"), 1))
-            painter.drawEllipse(*wafer_rect)
+            painter.drawPath(wafer_disk_with_notch(left, top, size, self.dialog.orientation.currentIndex() * 90))
 
             box_left, box_top, box_width, box_height = self._alignment_box_rect()
             painter.setBrush(Qt.NoBrush)
@@ -3721,7 +3811,8 @@ class AutoSiteSelectionDialog(QDialog):
         if self.embedded:
             self.wafer_view.setMinimumSize(480, 360)
         body.addWidget(self.wafer_view, 1)
-        body.addWidget(self._right_panel(), 0)
+        self.right_panel = self._right_panel()
+        body.addWidget(self.right_panel, 0)
         root.addLayout(body, 1)
 
         root.addWidget(self._instruction_panel())
@@ -4362,16 +4453,9 @@ class DieCornerSelectionView(QWidget):
             )
             painter.setBrush(QColor("#ffffff"))
             painter.setPen(QPen(QColor("#666666"), 1))
-            painter.drawEllipse(
-                int(wafer_rect[0]),
-                int(wafer_rect[1]),
-                int(wafer_rect[2]),
-                int(wafer_rect[3]),
-            )
-
-            painter.setBrush(QColor("#858583"))
-            painter.setPen(Qt.NoPen)
-            painter.drawEllipse(int(center_x) - 7, int(wafer_rect[1] + side) - 8, 14, 10)
+            painter.drawPath(wafer_disk_with_notch(
+                wafer_rect[0], wafer_rect[1], side, getattr(self, "orientation", 180)
+            ))
             self._draw_wafer_center_mark(painter, center_x, center_y)
             box_left, box_top, box_width, box_height = self.alignment_box(center_x, center_y, side)
             painter.setBrush(Qt.NoBrush)

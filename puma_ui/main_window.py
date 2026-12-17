@@ -57,7 +57,9 @@ from .modules.run_control import (
     temporary_alignment_enabled,
     run_reference_results,
 )
-from .modules.run_control.models import machine_setup_errors, scan_progress
+from .modules.run_control.models import (
+    machine_setup_errors, maximum_nef_classifiers, maximum_tests_in_recipe, orientation_setup_errors, recipe_for_test, scan_progress,
+)
 from .modules.run_control.setup_view import (
     RunCommandPage,
     SetupRunLotSummary,
@@ -1835,7 +1837,7 @@ class PumaMainWindow(QMainWindow):
             ),
             "tests": ("Tests", "setup", self.open_tests_setup),
             "test_fourier_filter": (
-                "Fourier Filter", "tests",
+                "Fourier Filter Training", "tests",
                 lambda: self.open_tests_setup(initial_module="fourier_filter"),
             ),
             "test_light_level": (
@@ -1869,8 +1871,8 @@ class PumaMainWindow(QMainWindow):
         }
 
     def _navigate_to(self, route_key: str, *, record: bool = True):
-        if route_key == "test_sample_plan":
-            return self.open_tests_setup(initial_module="sample_plan")
+        if route_key in ("test_sample_plan", "test_fourier_filter"):
+            return self.open_tests_setup(initial_module=route_key.removeprefix("test_"))
         if route_key == "select_inspection":
             return self.open_inspection_recipe()
         if route_key == "home" and self._active_route_key != "home":
@@ -1988,7 +1990,7 @@ class PumaMainWindow(QMainWindow):
         return dialog
 
     def _navigate_history(self, offset: int):
-        if offset < 0 and self._close_active_sample_plan():
+        if offset < 0 and self._close_active_test_editor():
             return
         target = self._navigation_index + offset
         if target < 0 or target >= len(self._navigation_history):
@@ -2000,6 +2002,19 @@ class PumaMainWindow(QMainWindow):
             self._navigation_index = previous
             self._update_navigation_strip(self._navigation_history[previous])
 
+    def _sync_test_edit_actions(self, route_key=None):
+        page = getattr(self, "workspace_pages", {}).get("tests")
+        active = (
+            (route_key or self._active_route_key) == "tests"
+            and isinstance(page, TestsSetupDialog)
+            and page.pages.currentWidget() is page.summary_page
+        )
+        defined = active and page.tests[page.current_test]["mode"] != "No Test"
+        self.copy_test_action.setEnabled(defined)
+        self.paste_test_action.setEnabled(active and page.can_paste_test())
+        self.copy_sample_plan_action.setEnabled(defined)
+        self.paste_sample_plan_action.setEnabled(defined and page.sample_plan_clipboard is not None)
+
     def _update_navigation_strip(self, route_key: str | None = None):
         if not hasattr(self, "back_button"):
             return
@@ -2008,19 +2023,9 @@ class PumaMainWindow(QMainWindow):
             page = self.workspace_pages.get("tests") if hasattr(self, "workspace_pages") else None
             if route_key == "tests" and getattr(page, "sample_plan_page", None) is not None:
                 route_key = "test_sample_plan"
-            tests_active = route_key == "tests"
-            self.copy_test_action.setEnabled(tests_active)
-            self.paste_test_action.setEnabled(
-                tests_active
-                and isinstance(page, TestsSetupDialog)
-                and page.test_clipboard is not None
-            )
-            self.copy_sample_plan_action.setEnabled(tests_active)
-            self.paste_sample_plan_action.setEnabled(
-                tests_active
-                and isinstance(page, TestsSetupDialog)
-                and page.sample_plan_clipboard is not None
-            )
+            elif route_key == "tests" and getattr(page, "fourier_page", None) is not None:
+                route_key = "test_fourier_filter"
+            self._sync_test_edit_actions(route_key)
         self.home_button.setChecked(route_key == "home")
         self._rebuild_breadcrumb(route_key)
         self.back_button.setEnabled(self._navigation_index > 0)
@@ -2120,17 +2125,19 @@ class PumaMainWindow(QMainWindow):
         if route_key:
             self._navigate_to(str(route_key))
 
-    def _close_active_sample_plan(self):
+    def _close_active_test_editor(self):
         page = self.workspace_stack.currentWidget()
-        if isinstance(page, TestsSetupDialog) and page.sample_plan_page is not None:
-            page.sample_plan_page.reject()
-            return True
+        if isinstance(page, TestsSetupDialog):
+            editor = page.fourier_page or page.sample_plan_page
+            if editor is not None:
+                editor.reject()
+                return True
         return False
 
     def _open_breadcrumb_target(self):
         button = self.sender()
         route_key = button.property("routeKey") if button is not None else None
-        if route_key == "tests" and self._close_active_sample_plan():
+        if route_key == "tests" and self._close_active_test_editor():
             return
         if route_key:
             self._navigate_to(str(route_key))
@@ -3707,10 +3714,19 @@ class PumaMainWindow(QMainWindow):
         self.alignment_overview_labels = {}
         self.alignment_angle_labels = {}
         self.alignment_detail_widgets = []
-        for angle in (180, 90):
+        self.extra_alignment_sections = {}
+        for angle in (180, 90, 0, 270):
+            section = layout
+            if angle in (0, 270):
+                container = QWidget()
+                self.extra_alignment_sections[angle] = container
+                section = QVBoxLayout(container)
+                section.setContentsMargins(0, 0, 0, 0)
+                section.setSpacing(3)
+                layout.addWidget(container)
             angle_label = QLabel(f"Type at {angle}°")
             angle_label.setStyleSheet("font-weight: 600;")
-            layout.addWidget(angle_label)
+            section.addWidget(angle_label)
             self.alignment_angle_labels[angle] = angle_label
             self.alignment_detail_widgets.append(angle_label)
             for field in ("Type", "DF Scores", "Uniqueness", "Sharpness", "Features"):
@@ -3724,7 +3740,7 @@ class PumaMainWindow(QMainWindow):
                 value.setTextInteractionFlags(Qt.TextSelectableByMouse)
                 row.addWidget(name)
                 row.addWidget(value, 1)
-                layout.addWidget(holder)
+                section.addWidget(holder)
                 self.alignment_detail_widgets.append(holder)
                 self.alignment_overview_labels[(angle, field)] = value
             if angle == 180:
@@ -4668,6 +4684,15 @@ class PumaMainWindow(QMainWindow):
 
     def _set_current_recipe(self, recipe: dict, *, message: str = ""):
         self.current_recipe = dict(recipe)
+        # Only clear an incomplete state that was caused by orientation setup itself.
+        if recipe.get("orientation_setups") and recipe.get("test_setup_valid") and (
+            recipe.get("status") == "Valid" or recipe.get("orientation_setup_pending")
+        ):
+            errors = orientation_setup_errors(recipe, recipe.get("tests", []))
+            if errors:
+                self.current_recipe.update(status="Incomplete", state=" ".join(errors), orientation_setup_pending=True)
+            elif self.current_recipe.pop("orientation_setup_pending", False):
+                self.current_recipe.update(status="Valid", state="Recipe is Valid")
         self._show_attached_lot(self.current_recipe.get("defect_data"))
         self._apply_recipe_to_overview(self.current_recipe)
         self._refresh_home_status()
@@ -4878,6 +4903,11 @@ class PumaMainWindow(QMainWindow):
             "wafer_aligned": ready,
             "wafer_geometry_defined": geometry_ready,
             "wafer_map": inspection_layout({**recipe, "wafer_map": wafer_map}),
+            "orientation_maps": {
+                self._orientation_label(key): inspection_layout({**recipe, "wafer_map": profile.get("wafer_map")})
+                for key, profile in (recipe.get("orientation_setups") or {}).items()
+                if key != self._active_orientation_key(recipe)
+            },
             "defect_data": recipe.get("defect_data") or {},
             "die_size_um": (
                 float(wafer_map.get("die_pitch_width") or 5100.0),
@@ -4962,14 +4992,19 @@ class PumaMainWindow(QMainWindow):
         initial_module: str | None = None,
         initial_test_index: int | None = None,
     ):
-        if initial_module == "sample_plan":
+        if initial_module in ("sample_plan", "fourier_filter"):
             # The overview and the Tests menu share one set of pending test edits.
             page = self._navigate_to("tests")
             if isinstance(page, TestsSetupDialog):
-                if page.sample_plan_page is None and initial_test_index is not None:
+                if page.pages.currentWidget() is not page.summary_page:
+                    return page
+                if initial_test_index is not None:
                     page.current_test = min(max(initial_test_index, 0), len(page.tests) - 1)
                     page._refresh_current_test()
-                page._sample_plan()
+                if initial_module == "fourier_filter":
+                    page._fourier_training()
+                else:
+                    page._sample_plan()
             return page
         wafer_map = self._effective_wafer_map_state(self.current_recipe)
         pending_corner = wafer_map.get("die_corner_adjustment_required")
@@ -4988,8 +5023,13 @@ class PumaMainWindow(QMainWindow):
         development_wafer_ready = development_context["wafer_aligned"]
         dialog = TestsSetupDialog(
             self.current_recipe.get("tests", []),
+            maximum_tests=maximum_tests_in_recipe(self.recipe_store),
+            maximum_classifiers=maximum_nef_classifiers(self.recipe_store),
+            optics_files=self.inspection_optics_files,
             wafer_type=wafer.get("type", "Patterned"),
-            wafer_orientation=self._current_wafer_properties()["orientation"],
+            wafer_orientation=self._orientation_label(
+                self.current_recipe.get("alignment_master_orientation", self._current_wafer_properties()["orientation"])
+            ),
             stage_orientation=development_context["stage_orientation"],
             rotate_stage=self._rotate_for_test,
             inner_die_defined=bool(wafer_map.get("inner_die_defined", False)),
@@ -5008,28 +5048,29 @@ class PumaMainWindow(QMainWindow):
             parent=self,
         )
         if initial_module is None:
+            dialog.on_edit_state_changed = self._sync_test_edit_actions
             dialog.pages.currentChanged.connect(
                 lambda _index: self._update_navigation_strip("tests")
                 if self._active_route_key == "tests" else None
             )
         route_key = {
-            "fourier_filter": "test_fourier_filter",
             "light_level": "test_light_level",
             "sensitivity": "test_sensitivity",
             "defect_filters": "test_defect_filters",
             "care_areas": "test_care_areas",
         }.get(initial_module, "tests")
-        return self._show_workspace_dialog(
+        page = self._show_workspace_dialog(
             route_key,
             dialog,
             on_accept=self._apply_tests_setup,
             return_route="tests" if initial_module else "setup",
         )
+        self._sync_test_edit_actions()
+        return page
 
     def _copy_active_test(self):
         page = self.workspace_pages.get("tests")
         if isinstance(page, TestsSetupDialog) and page.copy_current_test():
-            self.paste_test_action.setEnabled(True)
             self.statusBar().showMessage("Current test copied", 3000)
 
     def _paste_active_test(self):
@@ -5040,7 +5081,6 @@ class PumaMainWindow(QMainWindow):
     def _copy_active_sample_plan(self):
         page = self.workspace_pages.get("tests")
         if isinstance(page, TestsSetupDialog) and page.copy_current_sample_plan():
-            self.paste_sample_plan_action.setEnabled(True)
             self.statusBar().showMessage("Current sample plan copied", 3000)
 
     def _paste_active_sample_plan(self):
@@ -5057,7 +5097,7 @@ class PumaMainWindow(QMainWindow):
             previous_tests = self.current_recipe.get("tests", [])
             self.current_recipe["tests"] = dialog.result_tests
             plan = self.current_recipe.get("lot_plan")
-            if plan and hasattr(dialog, "original_names") and previous_tests != dialog.result_tests:
+            if plan and hasattr(dialog, "original_names") and (dialog.changed or previous_tests != dialog.result_tests):
                 updated = update_lot_plan_tests(plan, dialog.original_names, dialog.result_tests)
                 self.current_recipe["lot_plan"] = updated
                 self.current_recipe["lot_plan_valid"] = not validate_lot_plan(updated)
@@ -5066,18 +5106,11 @@ class PumaMainWindow(QMainWindow):
                 defined = [test for test in dialog.result_tests if test.get("mode") != "No Test"]
                 invalid = [test for test in defined if test.get("status") != "Valid"]
                 tests_valid = bool(defined) and not invalid
-                alignment_ready = bool(self.current_recipe.get("alignment", {}).get("sites_defined"))
-                layout = self.current_recipe.get("wafer_map") or {}
-                map_ready = bool(layout.get("die_pattern_defined")) and not layout.get("die_corner_adjustment_required")
-                wafer_type = self.current_recipe.get("wafer_properties", {}).get(
-                    "type", "Patterned"
-                )
-                wafer_setup_ready = wafer_type == "Blank" or (
-                    alignment_ready and map_ready
-                )
+                setup_errors = orientation_setup_errors(self.current_recipe, defined)
+                self.current_recipe["orientation_setup_pending"] = bool(tests_valid and setup_errors)
                 self.current_recipe["test_setup_valid"] = tests_valid
                 self.current_recipe["status"] = (
-                    "Valid" if tests_valid and wafer_setup_ready else "Incomplete"
+                    "Valid" if tests_valid and not setup_errors else "Incomplete"
                 )
                 if not defined:
                     state = "No inspection tests are defined."
@@ -5086,6 +5119,8 @@ class PumaMainWindow(QMainWindow):
                         f"{len(defined)} test(s) defined; {len(invalid)} require additional setup. "
                         "Open the Tests view to review validation details."
                     )
+                elif setup_errors:
+                    state = " ".join(setup_errors)
                 else:
                     state = f"{len(defined)} inspection test(s) passed validation."
                 self.current_recipe["state"] = state
@@ -5208,6 +5243,10 @@ class PumaMainWindow(QMainWindow):
         if not getattr(self, "_run_setup_ready", False):
             if (self.current_recipe.get("wafer_properties") or {}).get("type") == "Blank":
                 return "Complete inspection test validation before running."
+            if self.current_recipe.get("orientation_setups"):
+                errors = orientation_setup_errors(self.current_recipe, self.current_recipe.get("tests", []))
+                if errors:
+                    return "\n".join(errors)
             return "Complete wafer alignment, wafer map, and inspection test validation before running."
         return ""
 
@@ -5294,11 +5333,18 @@ class PumaMainWindow(QMainWindow):
                 runtime["selected_port"] = runtime.get("selected_port") or 1
             recipe = shown
         summary = self._setup_run_live_summary(recipe)
+        if running and summary.get("scan_test"):
+            test = next((t for t in recipe.get("tests", []) if t.get("name") == summary["scan_test"]), {})
+            recipe = recipe_for_test(recipe, test)
+            if test.get("orientation") not in (None, ""):
+                recipe = {**recipe, "active_setup_orientation": test["orientation"]}
         swath = summary.get("scan_swath", 0) if running else 0
         setup = recipe.get("run_setup") or {}
         plan = self._setup_run_sample_plan(recipe, summary.get("scan_test"))
         signature = (
             running,
+            self._recipe_wafer_fiducial(recipe),
+            summary.get("scan_test"),
             bool(getattr(active, "paused", False)) if running else False,
             swath,
             id(plan) if isinstance(plan, dict) else 0,
@@ -5702,8 +5748,11 @@ class PumaMainWindow(QMainWindow):
             tests[0] if tests else None,
         )
         plan = (selected or {}).get("sample_plan")
-        if isinstance(plan, dict) and plan.get("inspection_type") in ("Partial Die", "Inner Die"):
-            return {**plan, "_wafer_map": inspection_layout(recipe)}
+        if isinstance(plan, dict) and (
+            plan.get("inspection_type") in ("Partial Die", "Inner Die")
+            or recipe.get("orientation_setups")
+        ):
+            return {**plan, "_wafer_map": inspection_layout(recipe_for_test(recipe, selected))}
         return plan if isinstance(plan, dict) else None
 
     def open_current_run_log(self):
@@ -7329,6 +7378,25 @@ class PumaMainWindow(QMainWindow):
         except RuntimeError:
             self._wafer_handling_dialog = None
 
+    def _update_alignment_runtime(self, aligned):
+        runtime = self.wafer_runtime_state
+        runtime["required_orientation"] = self._active_orientation_key()
+        runtime["wafer_aligned"] = bool(runtime.get("wafer_loaded") and aligned)
+        port, slot = runtime.get("wafer_source_port"), runtime.get("wafer_source_slot")
+        slots = runtime.get("slot_states") or {}
+        states = slots.get(port) or slots.get(str(port)) or {}
+        key = slot if slot in states else str(slot)
+        if states.get(key) in ("Loaded", "Aligned"):
+            states[key] = "Aligned" if runtime["wafer_aligned"] else "Loaded"
+        handling = getattr(self, "_wafer_handling_dialog", None)
+        if handling is not None:
+            handling.orientation_combo.setCurrentText(runtime["required_orientation"])
+            handling.wafer_aligned = runtime["wafer_aligned"]
+            handling.alignment_sites_defined = bool(self.current_recipe["alignment"].get("sites_defined"))
+            handling.slot_states = deepcopy(slots)
+            handling._refresh_all()
+        self._refresh_wafer_status()
+
     def open_alignment_menu(self):
         self._sync_live_wafer_handling()
         wafer_type = self._current_wafer_properties().get("type", "Patterned")
@@ -7349,7 +7417,7 @@ class PumaMainWindow(QMainWindow):
         self.alignment_context_active = True
         self.image_display_action.setEnabled(True)
         alignment_state = dict(self.current_recipe.get("alignment", {}))
-        if self.current_recipe.get("status") == "Valid":
+        if self.current_recipe.get("status") == "Valid" and not self.current_recipe.get("orientation_setups"):
             alignment_state.setdefault("sites_defined", True)
             alignment_state.setdefault("mode", "DF")
         alignment_state["_derivative"] = bool(
@@ -7375,6 +7443,10 @@ class PumaMainWindow(QMainWindow):
             config_path,
         )
         alignment_state["_orientation"] = self._active_orientation_key(self.current_recipe)
+        alignment_state["_orientation_states"] = {
+            key: profile.get("alignment") or {}
+            for key, profile in (self.current_recipe.get("orientation_setups") or {}).items()
+        }
         alignment = AlignmentMenuDialog(alignment_state=alignment_state)
         preset = self.inspection_optics_files.get("DefaultAlignmentLowMag")
         if preset:
@@ -7384,19 +7456,49 @@ class PumaMainWindow(QMainWindow):
             if camera is not None:
                 camera.apply_inspection_profile("DefaultAlignmentLowMag", preset)
 
-        def apply_alignment(page):
+        def save_alignment(page):
             if page.alignment_result:
                 self.current_recipe["alignment"] = recipe_alignment_without_temporary(
                     page.alignment_result
                 )
                 self._store_active_orientation_setup(self.current_recipe)
-                self.wafer_runtime_state["wafer_aligned"] = bool(
-                    page.alignment_result.get("aligned")
-                )
                 if self.current_recipe.get("dbb", {}).get("registered"):
                     self.current_recipe["dbb"]["registered"] = False
                     self.current_recipe["dbb"]["registration_verified"] = False
                 self.current_recipe["dirty"] = True
+
+        def switch_orientation(target):
+            old_map = self.workspace_pages.get("wafer_map")
+            if getattr(old_map, "changed", False):
+                QMessageBox.warning(alignment, "Wafer Map", "Finish or cancel pending Wafer Map edits before rotating.")
+                return None
+            if old_map is not None:
+                self.workspace_pages.pop("wafer_map")
+                self.workspace_stack.removeWidget(old_map)
+                old_map.deleteLater()
+            save_alignment(alignment)
+            recipe = self.current_recipe
+            self._switch_orientation_setup(recipe, target)
+            recipe["alignment_master_orientation"] = target
+            state = recipe["alignment"]
+            aligned = bool(state.get("sites_defined"))
+            if state:
+                state["aligned"] = aligned
+            self._update_alignment_runtime(aligned)
+            message = "Wafer aligned." if aligned else "Define alignment sites."
+            self._set_current_recipe(recipe, message=f"{self._orientation_label(target)} - {message}")
+            tests = self.workspace_pages.get("tests")
+            if isinstance(tests, TestsSetupDialog):
+                tests.wafer_orientation = self._orientation_label(target)
+                tests._refresh_external_wafer_context()
+            return deepcopy(state)
+
+        alignment.switch_orientation = switch_orientation
+
+        def apply_alignment(page):
+            if page.alignment_result:
+                save_alignment(page)
+                self._update_alignment_runtime(page.alignment_result.get("aligned"))
                 self._set_current_recipe(
                     self.current_recipe,
                     message="Wafer alignment complete. Proceed to Wafer Map setup.",
@@ -7841,7 +7943,7 @@ class PumaMainWindow(QMainWindow):
         self._sync_blank_recipe_overview(recipe)
 
         alignment = recipe.get("alignment") or {}
-        self._apply_alignment_to_overview(alignment)
+        self._apply_alignment_to_overview(recipe)
         self._apply_registration_sites_to_overview(recipe)
         self._set_label_group_values(
             self.design_file_labels,
@@ -7936,13 +8038,21 @@ class PumaMainWindow(QMainWindow):
             return "Valid"
         return "Incomplete"
 
-    def _apply_alignment_to_overview(self, alignment):
-        scores = alignment.get("scores") or {}
-        for angle in (180, 90):
+    def _apply_alignment_to_overview(self, recipe):
+        active = self._active_orientation_key(recipe)
+        profiles = recipe.get("orientation_setups") or {}
+        for angle in self.alignment_angle_labels:
+            profile = recipe if str(angle) == active else profiles.get(str(angle)) or {}
+            alignment = profile.get("alignment") or {}
+            scores = alignment.get("scores") or (recipe.get("alignment") or {}).get("scores") or {}
             angle_data = scores.get(str(angle)) or scores.get(angle) or {}
             mode = angle_data.get("type") or angle_data.get("mode")
-            if angle == 180 and not mode and alignment.get("sites_defined"):
+            if not mode and alignment.get("sites_defined"):
                 mode = alignment.get("mode")
+            if angle in (0, 270):
+                self.extra_alignment_sections[angle].setVisible(
+                    not self._overview_is_blank_recipe(recipe) and bool(angle_data or alignment.get("sites_defined"))
+                )
             values = {
                 "Type": mode or "-",
                 "DF Scores": angle_data.get("df_scores") or "-",
@@ -8381,34 +8491,12 @@ class PumaMainWindow(QMainWindow):
             recipe["alignment"] = {}
             recipe["wafer_map"] = {}
         recipe["active_setup_orientation"] = target_key
+        if source_key != target_key:
+            self._detach_defect_data_for_geometry_change(recipe)
         recipe["dirty"] = True
 
     def _all_test_orientation_setups_ready(self, recipe):
-        wafer_type = (recipe.get("wafer_properties") or {}).get("type", "Patterned")
-        if wafer_type == "Blank":
-            return True
-        active_key = self._active_orientation_key(recipe)
-        profiles = recipe.get("orientation_setups") or {}
-        required = {
-            str(self._orientation_degrees(test.get("orientation", active_key)))
-            for test in recipe.get("tests", [])
-            if test.get("mode") != "No Test"
-        }
-        for key in required:
-            if key == active_key:
-                alignment = recipe.get("alignment") or {}
-                wafer_map = recipe.get("wafer_map") or {}
-            else:
-                profile = profiles.get(key) or {}
-                alignment = profile.get("alignment") or {}
-                wafer_map = profile.get("wafer_map") or {}
-            if not alignment.get("sites_defined"):
-                return False
-            if not wafer_map.get("die_pattern_defined"):
-                return False
-            if wafer_map.get("die_corner_adjustment_required"):
-                return False
-        return True
+        return not orientation_setup_errors(recipe, recipe.get("tests", []))
 
     @staticmethod
     def _rotate_point(point, side, turns):
@@ -8458,8 +8546,9 @@ class PumaMainWindow(QMainWindow):
         old_degrees = self._orientation_degrees(old_orientation)
         new_degrees = self._orientation_degrees(properties.get("orientation"))
         turns = ((new_degrees - old_degrees) // 90) % 4
-        tests = recipe.get("tests") or []
+        tests = [t for t in recipe.get("tests") or [] if t.get("mode") != "No Test"]
         if orientation_changed:
+            recipe.pop("alignment_master_orientation", None)
             self._detach_defect_data_for_geometry_change(recipe)
             alignment = recipe.setdefault("alignment", {})
             alignment.update({"sites_defined": False, "trained": False, "status": "Incomplete"})
@@ -8487,6 +8576,10 @@ class PumaMainWindow(QMainWindow):
             for test in tests:
                 test["fourier_trained"] = False
                 test["light_trained"] = False
+                if test.get("fourier"):
+                    test["fourier"].update(trained=False, analysis_valid=False)
+                if test.get("light_training"):
+                    test["light_training"]["trained"] = False
                 test["status"] = "Incomplete"
                 care_areas = test.setdefault("care_areas", {})
                 for group in care_areas.get("groups") or []:

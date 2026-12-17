@@ -48,6 +48,7 @@ from ...qt_compat import (
 )
 from ...recipe_store import HISTORY_COLUMNS, HISTORY_NOTICE, RecipeStore, history_rows
 from ...widgets import ClassicButton
+from ..run_control.models import maximum_tests_in_recipe
 from ..wafer_post_processing import validate_wpp
 from .save_inspection_dialog import SaveInspectionDialog
 
@@ -1019,7 +1020,8 @@ class InsertComponentDialog(QDialog):
         add_test = QPushButton("Add Test")
         add_test.clicked.connect(self._add_test)
         self.test_count = QSpinBox()
-        self.test_count.setRange(1, 99)
+        self.maximum_tests = maximum_tests_in_recipe(store)
+        self.test_count.setRange(1, max(self.maximum_tests, len(recipe.get("tests") or [])))
         self.test_count.setValue(1)
         add_row.addWidget(add_test)
         add_row.addWidget(self.test_count)
@@ -1067,7 +1069,7 @@ class InsertComponentDialog(QDialog):
         number = self.test_count.value()
         if number not in self._listed_tests:
             self._listed_tests.append(number)
-        self.test_count.setValue(min(99, number + 1))
+        self.test_count.setValue(min(self.test_count.maximum(), number + 1))
         self._populate_component_rows()
 
     def _close(self):
@@ -1195,6 +1197,13 @@ class InsertComponentDialog(QDialog):
                     self.table.item(row, 2).setText("Component is not compatible")
                     continue
                 index, key = parts
+                creating = index >= len(tests) or tests[index].get("mode") == "No Test"
+                if creating and sum(t.get("mode") != "No Test" for t in tests) >= self.maximum_tests:
+                    self.table.item(row, 2).setText(f"Maximum tests per recipe: {self.maximum_tests}")
+                    continue
+                if key == "test" and value.get("mode") == "Test" and not blank:
+                    self.table.item(row, 2).setText("Test mode requires a Blank wafer")
+                    continue
                 care = value if key == "care_areas" else value.get("care_areas") if key == "test" else None
                 if care:
                     if care.get("groups") and care.get("coordinate_space", "die") != ("wafer" if blank else "die"):
@@ -1203,13 +1212,15 @@ class InsertComponentDialog(QDialog):
                     care.pop("setup_review_defects", None)
                     care.pop("setup_review_filtered", None)
                 while len(tests) <= index:
-                    tests.append({"name": f"Test {len(tests) + 1}", "status": "Incomplete"})
+                    tests.append({"name": f"Test {len(tests) + 1}", "mode": "No Test", "status": "Undefined"})
                 if key == "test":
                     tests[index] = value
                     for suffix in ("Care Area", "Sensitivity", "Sample Plan"):
                         versions.pop(f"{index+1}-{suffix}", None)
                         components.pop(f"{index+1}-{suffix}", None)
                 else:
+                    if creating:
+                        tests[index]["mode"] = "Test" if blank else "Random"
                     tests[index][key] = value
                     tests[index]["status"] = "Incomplete"
                     if key == "care_areas":

@@ -9,7 +9,7 @@ from puma_ui.modules.image_display.dialog import AdvancedOpticsDialog, ImageDisp
 from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test, validate_test
 from puma_ui.modules.optics import PIXEL_SIZES, magnification
 from puma_ui.modules.optics_files import OpticsFiles, default_inspection_optics_files
-from puma_ui.modules.results_review.dialogs import OpticsSelectorDialog, default_review_optics_files
+from puma_ui.modules.results_review.dialogs import OpticsSelectorDialog, ReviewWorkspace, default_review_optics_files
 from puma_ui.modules.run_control.models import default_run_setup, generate_inspection_result, validate_run_setup
 from puma_ui.modules.wafer_alignment.dialogs import (
     AlignmentMenuDialog, AlignmentParametersDialog, AutoSiteAlignmentParametersDialog, BFAlignmentParametersDialog,
@@ -58,6 +58,72 @@ class MachineProfileTests(unittest.TestCase):
         self.assertFalse(saved["light_trained"])
         self.assertFalse(saved["fourier_trained"])
         self.assertEqual(saved["inspection_optics"]["pixel_size"], "sL995")
+
+    def test_iris_channel_limits_and_training_invalidation_are_per_test(self):
+        for pixel in SCAN_LINES:
+            with self.subTest(pixel=pixel):
+                test = default_test(1)
+                test["inspection_optics"]["pixel_size"] = pixel
+                test.update(light_trained=True, fourier_trained=True, status="Valid")
+                test["light_training"]["trained"] = True
+                test["fourier"].update(trained=True, analysis_valid=True)
+                page = TestsSetupDialog([test, dict(test, name="Test 2")])
+                self.addCleanup(page.deleteLater)
+                first, other = page.tests
+                for column in range(1, 4):
+                    editor = page.channel_table.cellWidget(3, column)
+                    self.assertEqual("CENTER" in items(editor), column == 3)
+                editor.setCurrentText("OPEN")
+                self.assertTrue(first["light_trained"])
+                editor.setCurrentText("CENTER")
+                self.assertEqual(first["channels"][2]["iris"], "CENTER")
+                self.assertFalse(first["light_trained"] or first["light_training"]["trained"])
+                self.assertFalse(first["fourier_trained"] or first["fourier"]["trained"])
+                self.assertFalse(first["fourier"]["analysis_valid"])
+                self.assertTrue(all(not c["use_fourier_filter"] for c in first["channels"]))
+                self.assertTrue(other["light_trained"] and other["fourier_trained"])
+                self.assertEqual(first["status"], "Incomplete")
+                page._set_value(0, "incidence_angle", "Normal")
+                self.assertEqual(first["channels"][2]["iris"], "OPEN")
+                self.assertNotIn("CENTER", items(page.channel_table.cellWidget(3, 3)))
+
+    def test_iris_follows_captured_test_in_review_and_optics_selector(self):
+        test = default_test(1)
+        for channel, value in zip(test["channels"], ["FWD", "BKWD", "CENTER"]):
+            channel["iris"] = value
+        recipe = {"tests": [test]}
+        result = generate_inspection_result(recipe, {"lot_id": "IRIS", "selected_tests": ["Test 1"]})
+        test["channels"][2]["iris"] = "OPEN"
+        result["defects"][0]["marked"] = True
+        review = ReviewWorkspace(result, current_recipe=recipe)
+        self.addCleanup(review.deleteLater)
+        self.assertIn("FWD / BKWD / CENTER", review.image_information.text())
+        review._select_id(next(d["id"] for d in review.visible_defects if d["channel"] == 3))
+        self.assertEqual(review.gallery_iris.text(), "Ch 3  IRIS CENTER")
+        selector = OpticsSelectorDialog(result, recipe)
+        self.addCleanup(selector.deleteLater)
+        self.assertEqual([c.currentText() for c in selector.iris_controls], ["FWD", "BKWD", "CENTER"])
+        selector._add_mode()
+        selector._analyze()
+        self.assertEqual(selector.mode_table.item(0, 4).text(), "FWD / BKWD / CENTER")
+        self.assertEqual(selector.score_table.item(0, 7).text(), "FWD / BKWD / CENTER")
+        selector._add_to_recipe()
+        self.assertEqual([c["iris"] for c in recipe["tests"][-1]["channels"]], ["FWD", "BKWD", "CENTER"])
+        selector.illumination.setCurrentText("Normal")
+        self.assertEqual([c.currentText() for c in selector.iris_controls], ["FWD", "BKWD", "OPEN"])
+
+    def test_advanced_iris_editor_respects_incidence(self):
+        dialog = AdvancedOpticsDialog()
+        self.addCleanup(dialog.deleteLater)
+        table = dialog.channel_table
+        index = table.model().index(2, 4)
+        delegate = table.itemDelegateForColumn(4)
+        combo = delegate.createEditor(table, None, index)
+        combo.setCurrentText("CENTER")
+        delegate.setModelData(combo, table.model(), index)
+        self.assertEqual(dialog._snapshot()["channels"][2][4]["text"], "CENTER")
+        dialog.beam_incidence.setCurrentText("Normal")
+        self.assertEqual(table.item(2, 4).text(), "OPEN")
 
     def test_camera_loads_recipe_and_rejects_unsupported_choices(self):
         owner = QWidget()

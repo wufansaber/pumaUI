@@ -9,11 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from ...machine_profile import UI_VERSION, die_size_error, scan_error, scan_reference
+from ...machine_profile import UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
 from ..die_grid import (
     InspectionGrid, care_rectangles, inside_care_area, inspection_geometry, inspection_layout, wafer_layers_coverage,
 )
 from ..reticle import reticle_indices
+from ..klarf_output import ORIENTATIONS, orientation_degrees
 
 RESULTS300_ROOT = r"e:\Data\KTINSPTR\Usr\Results300"
 RESULTS300_BACKUP_ROOT = r"e:\Data\KTINSPTR\Usr\Results300Backup"
@@ -39,6 +40,51 @@ def _selected_test_states(recipe: dict, selected_names: list[str]) -> list[dict]
         if test.get("name", f"Test {index + 1}") in selected
         and test.get("mode") != "No Test"
     ]
+
+
+def _active_angle(recipe):
+    wafer = recipe.get("wafer_properties") or {}
+    return orientation_degrees(recipe.get("active_setup_orientation", wafer.get("orientation")))
+
+
+def recipe_for_test(recipe, test):
+    """Read the live map for the active orientation and the saved map for other scans."""
+    wafer = recipe.get("wafer_properties") or {}
+    active = _active_angle(recipe)
+    target = orientation_degrees(test.get("orientation"), active)
+    if wafer.get("type") == "Blank" or target == active or not recipe.get("orientation_setups"):
+        return recipe
+    profile = recipe["orientation_setups"].get(str(target)) or {}
+    return {
+        **recipe, "active_setup_orientation": str(target),
+        "wafer_map": profile.get("wafer_map") or {}, "alignment": profile.get("alignment") or {},
+    }
+
+
+def orientation_setup_errors(recipe, tests):
+    if (recipe.get("wafer_properties") or {}).get("type") == "Blank":
+        return []
+    active = _active_angle(recipe)
+    required = {orientation_degrees(t.get("orientation"), active) for t in tests if t.get("mode") != "No Test"}
+    errors = []
+    for angle in sorted(required):
+        profile = recipe if angle == active else (recipe.get("orientation_setups") or {}).get(str(angle)) or {}
+        alignment = profile.get("alignment") or {}
+        layout = profile.get("wafer_map") or {}
+        missing = []
+        if not alignment.get("sites_defined"):
+            missing.append("Alignment")
+        if alignment.get("derivative_origin_reselection_required") and not alignment.get("derivative_origin_reselected"):
+            missing.append("Die Origin")
+        if not layout.get("die_pattern_defined"):
+            missing.append("Die Values")
+        if len(required) > 1 and not layout.get("scribe_lines_defined"):
+            missing.append("Scribe Lines")
+        if layout.get("die_corner_adjustment_required"):
+            missing.append("Adjust Die Corner")
+        if missing:
+            errors.append(f"{ORIENTATIONS[angle // 90]} - complete {', '.join(missing)}.")
+    return errors
 
 
 def _recipe_collects_sensitivity(recipe: dict, selected_names: list[str]) -> bool:
@@ -112,6 +158,28 @@ def config_tag(preferences, name: str, default: str = "0", config_path=None) -> 
         if match:
             value = match.group(1).strip()
     return value
+
+
+def _positive_config_limit(store, key, default):
+    if store is None:
+        return default
+    path = store.path.with_name("Config.xml")
+    if not path.is_file():
+        path = path.with_name("config.xml")
+    value = config_tag(store.get_preferences(), key, str(default), path)
+    try:
+        limit = int(value)
+    except ValueError:
+        return default
+    return limit if 0 < limit <= 2**31 - 1 else default
+
+
+def maximum_tests_in_recipe(store=None) -> int:
+    return _positive_config_limit(store, "MAXIMUM_TESTS_IN_RECIPE", 50)
+
+
+def maximum_nef_classifiers(store=None) -> int:
+    return _positive_config_limit(store, "MAXIMUM_NEF_CLASSIFIERS", 5)
 
 
 def extended_names_enabled(preferences=None, config_path=None) -> bool:
@@ -416,8 +484,12 @@ def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict
     names = [str(name) for name in (tests or []) if str(name).strip()]
     layout = inspection_layout(recipe or {})
     selected = _selected_test_states(recipe or {}, names or _test_names(recipe or {}))
-    grids = {test.get("name", "Test 1"): InspectionGrid(test.get("sample_plan") or {}, layout)
-             for test in selected}
+    grids = {
+        test.get("name", "Test 1"): InspectionGrid(
+            test.get("sample_plan") or {}, inspection_layout(recipe_for_test(recipe or {}, test))
+        )
+        for test in selected
+    }
     if ((recipe or {}).get("wafer_properties") or {}).get("type") == "Blank" and all(
         "selected_count" not in (test.get("sample_plan") or {}) for test in selected
     ):
@@ -1610,6 +1682,23 @@ def apply_wafer_post_processing(
 
 def machine_setup_errors(recipe, selected):
     """Check the physical profile before both interactive and queued inspections."""
+    tests = _selected_test_states(recipe, selected)
+    errors = orientation_setup_errors(recipe, tests) if recipe.get("orientation_setups") else []
+    checked = set()
+    for test in tests or [{}]:
+        profile = recipe_for_test(recipe, test)
+        if test.get("mode") == "Test" and (recipe.get("wafer_properties") or {}).get("type") != "Blank":
+            errors.append(f"{test.get('name', 'Test')} - Test mode requires a Blank wafer.")
+        key = profile.get("active_setup_orientation")
+        if key not in checked:
+            errors.extend(_profile_errors(profile))
+            checked.add(key)
+        if error := scan_error(test.get("inspection_optics")):
+            errors.append(f"{test.get('name', 'Test')} - {error}")
+    return errors
+
+
+def _profile_errors(recipe):
     errors = []
     layout = inspection_layout(recipe)
     width, height = layout.get("die_pitch_width"), layout.get("die_pitch_height")
@@ -1620,9 +1709,6 @@ def machine_setup_errors(recipe, selected):
     alignment = {} if blank else recipe.get("alignment") or {}
     if alignment.get("mode") == "DF" and alignment.get("pixel_size") and scan_error(alignment):
         errors.append(f"Unsupported alignment scan line {alignment['pixel_size']}. Set optics and retrain alignment.")
-    for test in _selected_test_states(recipe, selected):
-        if error := scan_error(test.get("inspection_optics")):
-            errors.append(f"{test.get('name', 'Test')} - {error}")
     return errors
 
 
@@ -1655,7 +1741,7 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
         plan = test.get("sample_plan") or {}
         if plan.get("inspection_type") not in ("Partial Die", "Inner Die"):
             continue
-        grid = InspectionGrid(plan, layout)
+        grid = InspectionGrid(plan, inspection_layout(recipe_for_test(recipe, test)))
         if plan["inspection_type"] == "Inner Die":
             if not grid.inner or not grid.defined:
                 errors.append("Define Die Values and Inner Die in Wafer Map before running Inner Die inspection.")
@@ -1689,22 +1775,30 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
     return errors
 
 
-def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None):
+def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *, test_layouts=None):
     """Apply per-die sample modes and simulated swath coverage before reporting."""
     test_states = {test.get("name", "Test 1"): test for test in tests}
-    grids = {name: InspectionGrid(test.get("sample_plan") or {}, wafer_map)
+    layouts = {name: (test_layouts or {}).get(name, wafer_map or {}) for name in test_states}
+    grids = {name: InspectionGrid(test.get("sample_plan") or {}, layouts[name])
              for name, test in test_states.items()}
     rectangles = {name: care_rectangles(test) for name, test in test_states.items()}
-    reticle_height = max(
-        1,
-        int(
-            (wafer_map or {}).get("reticle_size_height")
-            or (wafer_map or {}).get("reticle_height")
-            or 1
-        ),
-    )
+    reticle_heights = {
+        name: max(1, int(layout.get("reticle_size_height") or layout.get("reticle_height") or 1))
+        for name, layout in layouts.items()
+    }
     report = {}
     kept = []
+    swaths = {}
+    for defect in defects:
+        if defect.get("swath") not in (None, ""):
+            swaths.setdefault(defect.get("test", "Test 1"), set()).add(defect["swath"])
+    sampled_swaths = {}
+    for name, ids in swaths.items():
+        state = test_states.get(name, {})
+        percent = float((state.get("sample_plan") or {}).get("coverage", state.get("coverage", 100)))
+        count = min(len(ids), max(0, round(len(ids) * percent / 100)))
+        ordered = sorted(ids, key=str)
+        sampled_swaths[name] = {ordered[i * len(ids) // count] for i in range(count)}
     for defect in defects:
         test_name = defect.get("test", "Test 1")
         test = test_states.get(test_name, {})
@@ -1725,17 +1819,18 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None):
                     or not inside_care_area((1 + x) / 2, (1 - y) / 2, rectangles[test_name])):
                 mode = "Do Not Inspect"
         coverage = float(plan.get("coverage", test.get("coverage", 100.0)))
-        denominator = 1 if coverage >= 100 else 2 if coverage >= 50 else 4 if coverage >= 25 else 8
         basis = plan.get("coverage_basis", "Die Based")
         die_x = int(defect.get("die_x", 0))
         die_y = int(defect.get("die_y", 0))
-        row_phase = die_y if basis == "Die Based" else die_y // reticle_height
-        phase_key = f"{die_x}:{die_y}:{int(defect.get('scan_defect_id', defect.get('id', 0)))}:{row_phase}"
-        swath_phase = (
-            int(hashlib.sha256(phase_key.encode("ascii")).hexdigest()[:8], 16)
-            % denominator
-        )
-        covered = swath_phase == 0
+        row_phase = die_y if basis == "Die Based" else die_y // reticle_heights.get(test_name, 1)
+        if defect.get("swath") not in (None, ""):
+            covered = defect["swath"] in sampled_swaths[test_name]
+        else:
+            # Retain deterministic synthetic coverage for results without swath IDs.
+            phase_key = f"{die_x}:{die_y}:{int(defect.get('scan_defect_id', defect.get('id', 0)))}:{row_phase}"
+            phase = int(hashlib.sha256(phase_key.encode("ascii")).hexdigest()[:8], 16)
+            denominator = {100: 1, 50: 2, 25: 4, 12: 8, 12.5: 8}.get(coverage)
+            covered = phase % denominator == 0 if denominator else phase % 100 < coverage
         summary = report.setdefault(
             test_name,
             {
@@ -1862,6 +1957,110 @@ def scan_progress(progress, count):
     return index, min(100, 16 + elapsed - index * 84)
 
 
+def _matches_classifier_branch(value, branch):
+    for label in str(branch).split(","):
+        label = label.strip()
+        if label.casefold() == str(value).casefold():
+            return True
+        if isinstance(value, (int, float)):
+            interval = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)", label)
+            if interval and float(interval[1]) <= value <= float(interval[2]):
+                return True
+    return False
+
+
+def _classifier_output(branches, defect):
+    """Follow the simulator's attribute tree to one output, skipping unsupported splits."""
+    roots = branches.get(None)
+    if not roots:
+        return {}
+    node = roots[0]
+    for _ in range(len(branches) + 1):  # Bound traversal even for a cyclic imported tree.
+        children = branches.get(node.get("id"))
+        if not children:
+            return node
+        attribute = str(node.get("name", "")).lower().replace(" ", "_")
+        value = defect.get(attribute) if attribute != "rough_code" else defect.get("roughbin")
+        node = next((n for n in children if _matches_classifier_branch(value, n.get("branch", ""))), None)
+        if node is None:
+            break
+    return {}
+
+
+def _apply_inspection_classifiers(defects, tests):
+    execution = []
+    pipelines = {}
+    feature_file = ""
+    for test in tests:
+        name = test.get("name", "Test 1")
+        nef = test.get("nef") or {}
+        chain = (nef.get("classifiers") or []) if test.get("run_nef") else []
+        direct = test.get("ido_classifier") if test.get("run_ido") else None
+        if test.get("run_ido") and test.get("save_feature_vectors"):
+            feature_file = "FeatureVectors.bin"
+        stages = []
+        for source, items in (("Sequential NEF", chain), ("iDO", [direct] if direct else [])):
+            report = []
+            for item in items:
+                if not item.get("enabled", True):
+                    continue
+                filtering = source != "iDO" and item.get("st_nef", item.get("type", "ST-NEF") == "ST-NEF")
+                stats = {
+                    "name": item.get("name", ""),
+                    "type": "ST-NEF" if filtering else "iDO",
+                    "st_nef": filtering,
+                    "feature_vector_version": item.get("feature_vector_version", ""),
+                    "keep_nuisance_defects": bool(item.get("keep_nuisance_defects", nef.get("keep_nuisance_defects"))),
+                    "processed": 0,
+                    "nuisance": 0,
+                }
+                branches = {}
+                for node in item.get("decision_tree") or []:
+                    branches.setdefault(node.get("parent_id"), []).append(node)
+                stages.append((item, stats, branches))
+                report.append(stats)
+            if report:
+                execution.append({
+                    "test": name, "source": source, "classifiers": report,
+                    "keep_nuisance_defects": source == "iDO" or any(
+                        s["st_nef"] and s["keep_nuisance_defects"] for s in report
+                    ),
+                })
+        pipelines[name] = stages
+
+    kept = []
+    for defect in defects:
+        save = True
+        for classifier, stats, branches in pipelines.get(defect.get("test"), ()):
+            stats["processed"] += 1
+            output = _classifier_output(branches, defect)
+            if stats["st_nef"]:
+                # Older recipes without a tree use the default Polarity split.
+                nuisance = output.get("nuisance") if branches else defect.get("polarity") == "Dark"
+                if not nuisance or not classifier.get("apply_nuisance", True):
+                    continue
+                stats["nuisance"] += 1
+                save = stats["keep_nuisance_defects"]
+                defect.pop("ido_rough_code", None)
+                defect.pop("ido_rough_group", None)
+                defect.update(nuisance=True, nuisance_classifier=stats["name"], classification_source="ST-NEF")
+                break
+            identifier = defect.get("scan_defect_id", defect.get("id", 0))
+            code = output.get("rough_code", classifier.get("rough_code"))
+            defect["ido_rough_code"] = str(code) if code not in (None, "") else f"R{1 + identifier % 8}"
+            defect["ido_rough_group"] = classifier.get("rough_group") or f"G{1 + identifier % 4}"
+            defect["classification_source"] = "iDO"
+        if save:
+            # Review and KLARF use the numeric Rough Code. Commit only the
+            # final bin, after later filters have had a chance to reject it.
+            if defect.get("classification_source") == "iDO":
+                numeric = re.fullmatch(r"[Rr]?(\d+)", defect["ido_rough_code"].strip())
+                if numeric:
+                    defect["roughbin"] = int(numeric[1])
+            kept.append(defect)
+    return kept, execution, len(defects) - len(kept), feature_file
+
+
 def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, status="Complete") -> dict:
     seed_text = "|".join(
         [
@@ -1892,8 +2091,17 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     scans = []
     defects = []
     class_codes = [0, 1, 2, 10, 20, 30]
-    layout = inspection_layout(recipe)
+    test_layouts = {
+        name: inspection_layout(recipe_for_test(recipe, test))
+        for name, test in zip(tests, selected_test_states)
+    }
+    layout = next(iter(test_layouts.values()), inspection_layout(recipe))
     geometry = inspection_geometry(layout, selected_test_states)
+    if recipe.get("orientation_setups") and geometry:
+        geometry["test_layouts"] = {
+            name: inspection_geometry(state, []).get("layout", {})
+            for name, state in test_layouts.items()
+        }
     source_orientation = recipe.get("active_setup_orientation")
     if source_orientation in (None, ""):
         source_orientation = recipe.get("wafer_orientation", (recipe.get("wafer_properties") or {}).get(
@@ -1955,73 +2163,6 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                     "reviewed": False,
                 }
             )
-    classifier_execution = []
-    nef_filtered_count = 0
-    feature_vector_file = ""
-    for test in selected_test_states:
-        test_name = test.get("name", "Test 1")
-        nef = test.get("nef") or {}
-        chain = list(nef.get("classifiers") or []) if test.get("run_nef") else []
-        direct_ido = test.get("ido_classifier") if test.get("run_ido") else None
-        if test.get("run_ido") and test.get("save_feature_vectors"):
-            feature_vector_file = "FeatureVectors.bin"
-        if chain:
-            classifier_execution.append(
-                {
-                    "test": test_name,
-                    "source": "Sequential NEF",
-                    "classifiers": [
-                        {
-                            "name": item.get("name", ""),
-                            "type": item.get("type", "ST-NEF"),
-                            "st_nef": bool(item.get("st_nef", item.get("type") == "ST-NEF")),
-                            "feature_vector_version": item.get("feature_vector_version", ""),
-                        }
-                        for item in chain
-                    ],
-                    "keep_nuisance_defects": bool(nef.get("keep_nuisance_defects")),
-                }
-            )
-        if direct_ido:
-            classifier_execution.append(
-                {
-                    "test": test_name,
-                    "source": "iDO",
-                    "classifiers": [{
-                        "name": direct_ido.get("name", ""),
-                        "type": "iDO",
-                        "st_nef": False,
-                        "feature_vector_version": direct_ido.get("feature_vector_version", ""),
-                    }],
-                    "keep_nuisance_defects": True,
-                }
-            )
-        ido_candidates = [item for item in chain if item.get("type") == "iDO"]
-        if direct_ido:
-            ido_candidates.append(direct_ido)
-        ido_classifier = ido_candidates[-1] if ido_candidates else None
-        rough_code = (ido_classifier or {}).get("rough_code") or ""
-        kept_defects = []
-        for defect in defects:
-            if defect.get("test") != test_name:
-                kept_defects.append(defect)
-                continue
-            nuisance = bool(chain) and defect.get("scan_defect_id", defect.get("id", 0)) % 7 == 0
-            if nuisance and not nef.get("keep_nuisance_defects"):
-                nef_filtered_count += 1
-                continue
-            if nuisance:
-                defect["nuisance"] = True
-                defect["classification_source"] = "ST-NEF"
-            if ido_classifier:
-                defect["ido_rough_code"] = rough_code or f"R{1 + defect.get('scan_defect_id', defect.get('id', 0)) % 8}"
-                defect["ido_rough_group"] = (
-                    (ido_classifier or {}).get("rough_group")
-                    or f"G{1 + defect.get('scan_defect_id', defect.get('id', 0)) % 4}"
-                )
-                defect["classification_source"] = "iDO"
-            kept_defects.append(defect)
-        defects = kept_defects
     next_id = max((item["id"] for item in defects), default=0) + 1
     nanopoint_execution = []
     for test in selected_test_states:
@@ -2096,6 +2237,9 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                     counts[display_name] = counts.get(display_name, 0) + 1
             if counts:
                 nanopoint_execution.append({"test": test_name, "counts": counts})
+    defects, classifier_execution, nef_filtered_count, feature_vector_file = _apply_inspection_classifiers(
+        defects, selected_test_states
+    )
     defects, sensitivity_execution = apply_sensitivity_settings(
         defects,
         selected_test_states,
@@ -2104,6 +2248,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         defects,
         selected_test_states,
         layout,
+        test_layouts=test_layouts,
     )
     dbb = recipe.get("dbb") or {}
     dbb_enabled = bool(dbb.get("enabled") and dbb.get("registered"))
@@ -2298,6 +2443,10 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         or (f"{RESULTS300_ROOT}\\{str(setup.get('lot_id', '')).strip()}" if str(setup.get("lot_id", "")).strip() else ""),
         "wafer_orientation": source_orientation,
         "test_orientations": test_orientations,
+        "collection_optics": {
+            test.get("name", f"Test {index}"): collection_optics(test)
+            for index, test in enumerate(selected_test_states, 1)
+        },
         "ctd_reference": {
             test.get("name", f"Test {index}"): scan_reference(test.get("inspection_optics"))
             for index, test in enumerate(selected_test_states, 1)

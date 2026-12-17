@@ -616,6 +616,8 @@ class SamplePlanDialog(QDialog):
         self.edge_enabled.setChecked(bool(self.state["edge_exclusion_enabled"]))
         self.edge_enabled.blockSignals(False)
         coverage = float(self.state["coverage"])
+        if self.coverage.findText(f"{coverage:g}%") < 0:
+            self.coverage.addItem(f"{coverage:g}%")
         self.coverage.setCurrentText(f"{coverage:g}%")
         self.coverage_basis.setCurrentText(self.state.get("coverage_basis", "Die Based"))
         self.grid_pitch.setValue(int(self.state["grid_pitch"]))

@@ -3,11 +3,12 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Optional
 
-from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
+from ...machine_profile import DEFAULT_SCAN_LINE, INSPECTION_SAMPLE_RATES, NORMAL_SAMPLE_RATE, SCAN_LINES, scan_line
 from .simulated_images import pixmap_for_alignment_image
 from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_field_pixmap, wafer_microns_per_pixel
 from ..optics import draw_sizing_ruler, magnification, shade_preview
 from ..optics_files import default_inspection_optics_files, validate_name
+from ..iris import IrisDelegate
 from ...qt_compat import (
     QColor,
     QComboBox,
@@ -425,7 +426,7 @@ class ImageDisplayWindow(QDialog):
         for row, (label, values) in enumerate(
             [
                 ("Pixel Size:", SCAN_LINES),
-                ("Sample Rate:", ["3.2(Default)", "1.6", "6.4"]),
+                ("Sample Rate:", list(INSPECTION_SAMPLE_RATES)),
                 ("Incidence:", ["Oblique", "Normal"]),
                 ("Polarization:", ["P-POL", "S-POL", "C-POL"]),
             ]
@@ -436,8 +437,9 @@ class ImageDisplayWindow(QDialog):
             combo.setFixedWidth(118)
             form.addWidget(combo, row, 1)
             self.optics_controls[label.rstrip(":")] = combo
+        self.optics_controls["Sample Rate"].setCurrentText(NORMAL_SAMPLE_RATE)
         form.addWidget(QLabel("Focus Offset:"), 4, 0)
-        self.optics_focus = QLineEdit("0.001 um")
+        self.optics_focus = QLineEdit("0.000 um")
         self.optics_focus.setFixedWidth(80)
         form.addWidget(self.optics_focus, 4, 1)
         layout.addLayout(form)
@@ -453,17 +455,20 @@ class ImageDisplayWindow(QDialog):
         else:
             self.optics_table.setFixedHeight(92)
         rows = [
-            ["1", "", "S", "9.99", "OPEN", "DDark", ""],
-            ["2", "", "S", "9.99", "OPEN", "DDark", ""],
-            ["3", "", "S", "9.99", "OPEN", "Dark", ""],
+            ["1", "", "None", "10.00", "OPEN", "DDark", ""],
+            ["2", "", "None", "10.00", "OPEN", "DDark", ""],
+            ["3", "", "None", "10.00", "OPEN", "Dark", ""],
         ]
         for row, values in enumerate(rows):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column in (1, 6):
-                    item.setCheckState(Qt.Checked)
+                    item.setCheckState(Qt.Checked if column == 1 else Qt.Unchecked)
                     item.setText("")
                 self.optics_table.setItem(row, column, item)
+        self.iris_delegate = IrisDelegate(
+            self.optics_table, self.optics_controls["Pixel Size"], self.optics_controls["Incidence"]
+        )
         self.optics_table.resizeColumnsToContents()
         layout.addWidget(self.optics_table)
 
@@ -705,7 +710,8 @@ class ImageDisplayWindow(QDialog):
         self._display_current_image(enabled[0])
         self.status_label.setText(
             f"Acquired {len(enabled)} image(s) at X = {x:.3f} um, Y = {y:.3f} um using "
-            f"{snapshot['pixel_size']}, {snapshot['incidence']}, {snapshot['polarization']}"
+            f"{snapshot['pixel_size']}, {snapshot['incidence']}, {snapshot['polarization']}    "
+            f"IRIS (1 / 2 / 3)  {' / '.join(c['iris'] for c in snapshot['channels'])}"
         )
         self.viewport.highlight = not self.viewport.highlight
         self.viewport.update()
@@ -720,7 +726,8 @@ class ImageDisplayWindow(QDialog):
                 channel = capture.get("channel") or image_name
                 self.status_label.setText(
                     f"{channel} at X = {capture['x']:.3f} um, Y = {capture['y']:.3f} um "
-                    f"using {optics['pixel_size']}, {optics['incidence']}, {optics['polarization']}"
+                    f"using {optics['pixel_size']}, {optics['incidence']}, {optics['polarization']}    "
+                    f"IRIS (1 / 2 / 3)  {' / '.join(c['iris'] for c in optics['channels'])}"
                 )
             return
         self.viewport.clear_capture()
@@ -851,12 +858,19 @@ class ImageDisplayWindow(QDialog):
 
     def _open_advanced_optics(self):
         state = deepcopy(self.advanced_optics_state or {})
-        state.setdefault("current", {})["pixel_size"] = self.optics_controls["Pixel Size"].currentText()
         dialog = AdvancedOpticsDialog(self, state=state)
+        dialog.pixel_size.setCurrentText(self.optics_controls["Pixel Size"].currentText())
+        dialog.beam_incidence.setCurrentText(self.optics_controls["Incidence"].currentText())
+        for row in range(3):
+            dialog.channel_table.item(row, 4).setText(self.optics_table.item(row, 4).text())
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted and dialog.result_settings:
             self.advanced_optics_state = deepcopy(dialog.result_settings)
-            self.set_inspection_pixel(dialog.result_settings["current"]["pixel_size"])
+            values = dialog.result_settings["current"]
+            self.set_inspection_pixel(values["pixel_size"])
+            self.optics_controls["Incidence"].setCurrentText(values["beam_incidence"])
+            for row, channel in enumerate(values["channels"]):
+                self.optics_table.item(row, 4).setText(channel[4]["text"])
             self.status_label.setText("Optics settings will be used for the next acquired image.")
 
     def _load_optics_source(self):
@@ -879,6 +893,7 @@ class ImageDisplayWindow(QDialog):
         while owner is not None and not hasattr(owner, "current_recipe"):
             owner = owner.parentWidget()
         recipe = getattr(owner, "current_recipe", None) or {}
+        channels = []
         if source == "Alignment":
             values = {
                 "Pixel Size": DEFAULT_SCAN_LINE,
@@ -888,33 +903,30 @@ class ImageDisplayWindow(QDialog):
                 "focus": "0.125 um",
                 "lights": ["7.40", "7.40", "2.30"],
             }
-        elif source.startswith("Test "):
-            test_number = int(source.split()[1])
-            values = {
-                "Pixel Size": DEFAULT_SCAN_LINE if test_number == 1 else SCAN_LINES[1],
-                "Sample Rate": "3.2(Default)" if test_number == 1 else "1.6",
-                "Incidence": "Oblique",
-                "Polarization": "P-POL",
-                "focus": f"{test_number * 0.050:.3f} um",
-                "lights": [f"{8.6 - test_number * 0.2:.2f}", "7.40", "2.30"],
-            }
         else:
             values = {
                 "Pixel Size": DEFAULT_SCAN_LINE,
-                "Sample Rate": "3.2(Default)",
+                "Sample Rate": NORMAL_SAMPLE_RATE,
                 "Incidence": "Oblique",
                 "Polarization": "P-POL",
-                "focus": "0.001 um",
-                "lights": ["9.99", "9.99", "9.99"],
+                "focus": "0.000 um",
+                "lights": ["10.00", "10.00", "10.00"],
             }
         if source == "Alignment":
             alignment = recipe.get("alignment") or {}
             if alignment.get("mode", "DF") == "DF":
                 values["Pixel Size"] = alignment.get("pixel_size") or values["Pixel Size"]
         elif source.startswith("Test "):
+            test_number = int(source.split()[1])
             tests = recipe.get("tests") or []
             if test_number <= len(tests):
-                optics = tests[test_number - 1].get("inspection_optics") or {}
+                test = tests[test_number - 1]
+                optics = test.get("inspection_optics") or {}
+                values["Sample Rate"] = optics.get("sample_rate", NORMAL_SAMPLE_RATE)
+                values["focus"] = f"{float(test.get('focus_offset', 0)):.3f} um"
+                channels = test.get("channels") or []
+                for i, channel in enumerate(channels[:3]):
+                    values["lights"][i] = f"{float(channel.get('light_level', 10)):.2f}"
                 values["Pixel Size"] = optics.get("pixel_size", DEFAULT_SCAN_LINE)
                 values["Incidence"] = optics.get("incidence_angle", values["Incidence"])
                 values["Polarization"] = optics.get("incident_polarization", values["Polarization"])
@@ -924,13 +936,31 @@ class ImageDisplayWindow(QDialog):
             return False
         values["Pixel Size"] = line
         self.advanced_optics_state = None
+        self._set_sample_rate(values["Sample Rate"])
         for name, control in self.optics_controls.items():
             control.setCurrentText(values[name])
         self.optics_focus.setText(values["focus"])
         for row, light in enumerate(values["lights"]):
+            channel = channels[row] if row < len(channels) else {}
+            self.optics_table.item(row, 1).setCheckState(Qt.Checked if channel.get("enabled", True) else Qt.Unchecked)
+            self.optics_table.item(row, 2).setText(channel.get("polarization", "S" if source == "Alignment" else "None"))
             self.optics_table.item(row, 3).setText(light)
+            self.optics_table.item(row, 4).setText(channel.get("iris", "OPEN"))
+            self.optics_table.item(row, 5).setText(channel.get("imaging_mode", "DDark" if row < 2 else "Dark"))
+            use_ff = channel.get("use_fourier_filter", source == "Alignment")
+            self.optics_table.item(row, 6).setCheckState(Qt.Checked if use_ff else Qt.Unchecked)
+        self.iris_delegate.refresh()
         self.loaded_optics_source = source
         return True
+
+    def _set_sample_rate(self, rate):
+        # Alignment and historical snapshots can have rates outside the Tests list.
+        combo = self.optics_controls["Sample Rate"]
+        combo.clear()
+        combo.addItems(INSPECTION_SAMPLE_RATES)
+        if rate not in INSPECTION_SAMPLE_RATES:
+            combo.addItem(rate)
+        combo.setCurrentText(rate)
 
     def _sync_step_controls(self):
         custom = self.custom_step_radio.isChecked()
@@ -987,7 +1017,7 @@ class ImageDisplayWindow(QDialog):
         self._optics_notify = False
         try:
             self.set_inspection_pixel(snapshot["pixel_size"])
-            self.optics_controls["Sample Rate"].setCurrentText(snapshot["sample_rate"])
+            self._set_sample_rate(snapshot["sample_rate"])
             self.optics_controls["Incidence"].setCurrentText(snapshot["incidence"])
             self.optics_controls["Polarization"].setCurrentText(snapshot["polarization"])
             self.optics_focus.setText(snapshot["focus"])
@@ -1004,6 +1034,7 @@ class ImageDisplayWindow(QDialog):
                 self.optics_table.item(row, 6).setCheckState(
                     Qt.Checked if channel.get("use_ff", True) else Qt.Unchecked
                 )
+            self.iris_delegate.refresh()
             self.advanced_optics_state = deepcopy(snapshot.get("advanced"))
             self.loaded_optics_source = str(snapshot.get("source") or self.loaded_optics_source)
         finally:
@@ -1404,12 +1435,13 @@ class AdvancedOpticsDialog(QDialog):
 
         rows = [
             ("Pixel Size:", "magnifier", self._combo(SCAN_LINES, 132)),
-            ("Sample Rate:", "rate", self._combo(["3.2(Default)", "1.6", "6.4"], 132)),
+            ("Sample Rate:", "rate", self._combo(INSPECTION_SAMPLE_RATES, 132)),
             ("Beam Incidence:", "beam", self._combo(["Oblique", "Normal"], 132)),
             ("Polarization:", "polar", self._combo(["P-POL", "S-POL", "C-POL"], 132)),
         ]
         self.pixel_size = rows[0][2]
         self.sample_rate = rows[1][2]
+        self.sample_rate.setCurrentText(NORMAL_SAMPLE_RATE)
         self.beam_incidence = rows[2][2]
         self.polarization = rows[3][2]
         for row, (label, icon, control) in enumerate(rows):
@@ -1422,8 +1454,8 @@ class AdvancedOpticsDialog(QDialog):
         self.focus_offset = QDoubleSpinBox()
         self.focus_offset.setDecimals(3)
         self.focus_offset.setRange(-50.0, 50.0)
-        self.focus_offset.setSingleStep(0.001)
-        self.focus_offset.setValue(0.001)
+        self.focus_offset.setSingleStep(0.125)
+        self.focus_offset.setValue(0.0)
         self.focus_offset.setSuffix(" um")
         self.focus_offset.setFixedWidth(82)
         form.addWidget(self.focus_offset, 4, 2)
@@ -1436,20 +1468,24 @@ class AdvancedOpticsDialog(QDialog):
             ["Channel", "Enable", "Polarization", "Light Level", "IRIS", "Imaging Mode", "Use Fourier Filter"]
         )
         self.channel_table.verticalHeader().setVisible(False)
-        self.channel_table.setFixedHeight(110)
+        self.channel_table.verticalHeader().setDefaultSectionSize(27)
+        self.channel_table.setFixedHeight(116)
         rows = [
-            ["1 (Left)", "", "S-POL", "9.99", "OPEN", "DoubleDarkField", ""],
-            ["2 (Right)", "", "S-POL", "9.99", "OPEN", "DoubleDarkField", ""],
-            ["3 (Center)", "", "S-POL", "9.99", "OPEN", "DarkField", ""],
+            ["1 (Left)", "", "None", "10.00", "OPEN", "DoubleDarkField", ""],
+            ["2 (Right)", "", "None", "10.00", "OPEN", "DoubleDarkField", ""],
+            ["3 (Center)", "", "None", "10.00", "OPEN", "DarkField", ""],
         ]
         for row, values in enumerate(rows):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column in [1, 6]:
                     item.setText("")
-                    item.setCheckState(Qt.Checked)
+                    item.setCheckState(Qt.Checked if column == 1 else Qt.Unchecked)
                 self.channel_table.setItem(row, column, item)
+        self.iris_delegate = IrisDelegate(self.channel_table, self.pixel_size, self.beam_incidence)
         self.channel_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.channel_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Fixed)
+        self.channel_table.setColumnWidth(4, 92)
         self.channel_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.channel_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
         return self.channel_table
@@ -1580,7 +1616,7 @@ class AdvancedOpticsDialog(QDialog):
         elif name == "Alignment Default":
             self._apply_snapshot({
                 "pixel_size": DEFAULT_SCAN_LINE,
-                "sample_rate": "3.2(Default)",
+                "sample_rate": NORMAL_SAMPLE_RATE,
                 "beam_incidence": "Oblique",
                 "polarization": "P-POL",
                 "focus_offset": 0.0,
@@ -1632,6 +1668,7 @@ class AdvancedOpticsDialog(QDialog):
                 item.setText(str(value.get("text", item.text())))
                 if column in (1, 6) and value.get("checked") is not None:
                     item.setCheckState(Qt.Checked if value["checked"] else Qt.Unchecked)
+        self.iris_delegate.refresh()
 
     def _apply(self):
         self.applied_settings = self._snapshot()

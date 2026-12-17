@@ -31,6 +31,40 @@ SCAN_SPECS = {
 }
 SCAN_LINES = tuple(SCAN_SPECS)
 DEFAULT_SCAN_LINE = SCAN_LINES[0]  # Simulator choice. CTD specifies no default.
+INSPECTION_SAMPLE_RATES = ("2.0", "3.0", "4.0")
+NORMAL_SAMPLE_RATE = "3.0"
+DEFAULT_LIGHT_LEVEL = 10.0
+MIN_LIGHT_LEVEL = 8.0
+MAX_LIGHT_LEVEL = 200.0
+
+IRIS_SETTINGS = {
+    "OPEN": "Wide open. Maximizes collected light.",
+    "FWD": "Collect forward scatter and block backscatter.",
+    "BKWD": "Collect backscatter and block forward scatter.",
+    "FWD_BKWD": "Collect both forward and backward scatter.",
+    "CENTER": "Deploy the Manhattan Blocker on channel 3 under oblique illumination.",
+}
+
+
+def iris_options(pixel_size: str, channel_index: int, incidence_angle: str = "Oblique") -> list[str]:
+    """Channel indices are zero-based. SL610 is a legacy open-only pixel size."""
+    if str(pixel_size).strip().upper() == "SL610":
+        return ["OPEN"]
+    return [key for key in IRIS_SETTINGS if key != "CENTER"
+            or (channel_index == 2 and incidence_angle == "Oblique")]
+
+
+def collection_optics(test):
+    """Capture inspection optics separately from the live review camera settings."""
+    optics = test.get("inspection_optics") or {}
+    channels = test.get("channels") or []
+    return {
+        "pixel_size": scan_line(optics.get("pixel_size", DEFAULT_SCAN_LINE)),
+        "incidence_angle": optics.get("incidence_angle", "Oblique"),
+        "iris_by_channel": [
+            channels[i].get("iris", "OPEN") if i < len(channels) else "OPEN" for i in range(3)
+        ],
+    }
 
 
 def scan_line(value):

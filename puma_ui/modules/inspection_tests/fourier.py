@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from math import exp, sin
+from math import exp, floor, isfinite, sin
 
 from ...qt_compat import (
     QAbstractItemView,
@@ -13,14 +13,21 @@ from ...qt_compat import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMenuBar,
     QMessageBox,
     QPainter,
+    QPainterPath,
     QPen,
+    QPointF,
     QProgressBar,
     QPushButton,
+    QRectF,
+    QScrollBar,
     QSpinBox,
+    QStackedWidget,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -31,11 +38,45 @@ from ...qt_compat import (
     QWidget,
 )
 from ...simulation_imaging import paint_simulated_die
+from .. import stage_link
+from ..die_grid import InspectionGrid
+from ..klarf_output import orientation_degrees
 
 MAX_RODS_PER_CHANNEL = 11
-MIN_BOX_SIZE = 0.05
-MAX_BOX_SIZE = 0.65
-MAX_BOX_EDGE = 0.95
+MIN_WIDTH_UM, MAX_WIDTH_UM = 5, 128
+MIN_HEIGHT_UM, MAX_HEIGHT_UM = 3, 620
+
+
+def _training_grid(wafer_map):
+    layout = dict(wafer_map or {})
+    layout["die_pitch_width"] = layout.get("die_pitch_width") or 5100.0
+    layout["die_pitch_height"] = layout.get("die_pitch_height") or 16600.0
+    return InspectionGrid({}, layout)
+
+
+def _box_error(x, y, width, height, die_size):
+    if not all(map(isfinite, (x, y, width, height))):
+        return "has invalid geometry"
+    if die_size is None:
+        # Recipes saved by the original simulator have only fractional image limits.
+        if min(width, height) < 0.05:
+            return "is smaller than the minimum size"
+        if max(width, height) > 0.65:
+            return "exceeds the maximum size"
+        edge = 0.95
+    else:
+        if not isinstance(die_size, (list, tuple)) or len(die_size) != 2:
+            return "has invalid die dimensions"
+        if not all(isinstance(v, (float, int)) and isfinite(v) and v > 0 for v in die_size):
+            return "has invalid die dimensions"
+        # Round away floating-point noise when subtracting two stage positions.
+        w, h = round(width * die_size[0], 9), round(height * die_size[1], 9)
+        if not (MIN_WIDTH_UM < w < MAX_WIDTH_UM and MIN_HEIGHT_UM < h < MAX_HEIGHT_UM):
+            return "is outside the allowed width or height range"
+        edge = 1.0
+    if x < 0 or y < 0 or x + width > edge or y + height > edge:
+        return "exceeds the allowed image area"
+    return ""
 
 
 def spectral_energy_at(channel, position, box_index=0):
@@ -211,6 +252,7 @@ def default_fourier_state():
         "boxes": [],
         "options": {
             "user_plan": False,
+            "naturally_filtered": False,
             "force_training": False,
             "use_test_optics": False,
             "deck": "DECK 0",
@@ -230,7 +272,11 @@ def normalize_fourier_state(state):
     die = state.get("training_die")
     if isinstance(die, (list, tuple)) and len(die) == 2:
         result["training_die"] = [int(die[0]), int(die[1])]
-    result["boxes"] = deepcopy(state.get("boxes") or [])
+    for box in state.get("boxes") or []:
+        box = deepcopy(box) if isinstance(box, dict) else {}
+        if not isinstance(box.get("channels"), (list, tuple, set)):
+            box["channels"] = []
+        result["boxes"].append(box)
     result["options"].update(deepcopy(state.get("options") or {}))
     legacy_deck = str(result["options"].get("deck") or "DECK 0")
     saved_decks = result["options"].get("decks")
@@ -263,6 +309,21 @@ def normalize_fourier_state(state):
     return result
 
 
+def skip_fourier_training(state):
+    options = (state or {}).get("options") or {}
+    return bool(options.get("naturally_filtered") and not options.get("force_training"))
+
+
+def train_fourier_state(state):
+    """Calculate a fresh filter for a validated setup, without changing the input."""
+    result = normalize_fourier_state(state)
+    result["trained"] = not skip_fourier_training(result)
+    result["analysis_valid"] = False
+    if result["trained"]:
+        result["rods"] = recalculate_rod_records(result["rods"], result["boxes"], 0.90)
+    return result
+
+
 def validate_fourier_state(state):
     state = normalize_fourier_state(state)
     errors = []
@@ -277,14 +338,13 @@ def validate_fourier_state(state):
         except (KeyError, TypeError, ValueError):
             errors.append(f"training box {index} has invalid geometry")
             continue
-        if width < MIN_BOX_SIZE or height < MIN_BOX_SIZE:
-            errors.append(f"training box {index} is smaller than the minimum size")
-        if width > MAX_BOX_SIZE or height > MAX_BOX_SIZE:
-            errors.append(f"training box {index} exceeds the maximum size")
-        if x < 0 or y < 0 or x + width > MAX_BOX_EDGE or y + height > MAX_BOX_EDGE:
-            errors.append(f"training box {index} exceeds the allowed image area")
-        channels = sorted({int(value) for value in box.get("channels", []) if str(value).isdigit()})
-        if not channels or any(channel not in (1, 2, 3) for channel in channels):
+        error = _box_error(x, y, width, height, box.get("die_size_um"))
+        if error:
+            errors.append(f"training box {index} {error}")
+        channels = box.get("channels")
+        if not isinstance(channels, (list, tuple, set)) or not channels or any(
+            str(channel) not in {"1", "2", "3"} for channel in channels
+        ):
             errors.append(f"training box {index} must use at least one valid channel")
     for record in state["rods"]:
         try:
@@ -301,8 +361,21 @@ def validate_fourier_state(state):
     return errors
 
 
+class _BoxLabelDelegate(QStyledItemDelegate):
+    """Keep the box color within its cell when the table gains a scrollbar."""
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.fillRect(option.rect, index.data(Qt.BackgroundRole))
+        painter.setPen(index.data(Qt.ForegroundRole).color())
+        painter.drawText(option.rect.adjusted(3, 0, 0, 0),
+                         Qt.AlignVCenter | Qt.AlignLeft, index.data())
+        painter.restore()
+
+
 class FourierFilterTrainingDialog(QDialog):
-    BOX_COLORS = ["#ef2f2f", "#00c948", "#2449e8", "#f1db21", "#ee3fd5"]
+    BOX_COLORS = ["#ff0000", "#00ff00", "#0000ff", "#f1db21", "#ee3fd5"]
 
     def __init__(
         self,
@@ -310,137 +383,229 @@ class FourierFilterTrainingDialog(QDialog):
         incidence_angle="Oblique",
         test_name="Test 1",
         parent=None,
+        *,
+        wafer_map=None,
+        orientation=180,
+        embedded=False,
     ):
         super().__init__(parent)
+        self.embedded = embedded
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
+        self.training_progress = None
+        self.grid = _training_grid(wafer_map)
+        self.die_size = (self.grid.width, self.grid.height)
+        self.wafer_map = wafer_map
+        self.orientation = orientation
+        self.sample_plan_page = None
         self.state = normalize_fourier_state(state)
+        if skip_fourier_training(self.state) or validate_fourier_state(self.state):
+            self.state["trained"] = False
+            self.state["analysis_valid"] = False
         self.incidence_angle = incidence_angle
         self.test_name = str(test_name or "Test 1")
         self.result_state = None
         self.changed = False
         self.workflow_active = False
-        self.training_step_finished = False
+        self.training_step_finished = self.state["trained"]
         self.first_corner = None
         self.stage_position = (0.15, 0.15)
         self.editing_box_index = None
         self.selected_box_index = 0 if self.state["boxes"] else -1
         self._loading_boxes = False
         self.setWindowTitle("Fourier Filter Training")
-        self.resize(1260, 760)
-        self.setMinimumSize(980, 640)
+        if not embedded:
+            self.resize(1216, 800)
+            self.setMinimumSize(980, 640)
+        self.setObjectName("fourierTraining")
         self.setStyleSheet(
-            "QDialog { background: #d2cec5; font-family: Arial; font-size: 10px; }"
-            "QPushButton { min-height: 28px; padding: 2px 10px; }"
-            "QFrame#summary { background: #efede2; border: 1px solid #8c8982; }"
+            "QDialog#fourierTraining { background: #ece9d8; }"
+            "QFrame#commands { border: 2px outset #eeeada; }"
+            "QFrame#commands QPushButton { font-weight: bold; min-height: 36px; }"
+            "QPushButton { padding: 1px 5px; min-height: 20px; }"
+            "QLabel#summary, QFrame#log { background: white; border: 2px inset #eeeada; }"
+            "QHeaderView::section { padding: 0px; background: #ece9d8; font-weight: normal; }"
+            "QTableWidget::item { padding: 0px 2px; }"
+            "QTableWidget { gridline-color: #dedbce; }"
+            "QTableWidget#boxes { background: #ece9d8; }"
         )
-        root = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages)
+        self.training_page = QWidget()
+        self.pages.addWidget(self.training_page)
+        root = QHBoxLayout(self.training_page)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
         commands_frame = QFrame()
-        commands_frame.setFixedWidth(178)
+        commands_frame.setObjectName("commands")
+        commands_frame.setFixedWidth(126)
+        commands_frame.setMaximumHeight(608)
         commands = QVBoxLayout(commands_frame)
-        for label, handler in (
-            ("Fourier Filter\nSample Plan", self._sample_plan),
-            ("Set Fourier\nFilter Box", self._set_box),
+        commands.setSpacing(16)
+        self.sample_button = QPushButton("Fourier Filter\nSample Plan")
+        self.box_button = QPushButton("Set Fourier\nFilter Box")
+        self.rod_button = QPushButton("Rod Positions")
+        self.retrain_button = QPushButton("Retrain\nFourier Filter")
+        self.end_button = QPushButton("End")
+        for button, handler in (
+            (self.sample_button, self._sample_plan),
+            (self.box_button, self._set_box),
+            (self.rod_button, self._rod_positions),
+            (self.retrain_button, self._train),
+            (self.end_button, self._end),
         ):
-            button = QPushButton(label)
-            button.setFixedSize(152, 54)
+            if button is self.retrain_button:
+                commands.addSpacing(48)
+            if button is self.end_button:
+                commands.addStretch()
             button.clicked.connect(handler)
             commands.addWidget(button)
-        self.rod_button = QPushButton("Rod Positions")
-        self.rod_button.setFixedSize(152, 54)
-        self.rod_button.clicked.connect(self._rod_positions)
-        commands.addWidget(self.rod_button)
-        commands.addSpacing(24)
-        retrain = QPushButton("Retrain\nFourier Filter")
-        retrain.setFixedSize(152, 54)
-        retrain.clicked.connect(self._train)
-        commands.addWidget(retrain)
-        commands.addStretch(1)
-        self.end_button = QPushButton("End")
-        self.end_button.clicked.connect(self._end)
-        commands.addWidget(self.end_button)
+        commands.addSpacing(20)
         root.addWidget(commands_frame)
+        self.commands_frame = commands_frame
 
         content = QVBoxLayout()
-        body = QHBoxLayout()
+        content.addSpacing(22)
         self.preview = FourierPreview(
             self.state,
+            die_size=self.die_size,
             on_stage_moved=self._stage_moved,
             on_box_drawn=self._box_drawn,
         )
         self.preview.stage_position = self.stage_position
-        body.addWidget(self.preview, 1)
-
-        details_frame = QFrame()
-        details_frame.setFixedWidth(390)
-        details = QVBoxLayout(details_frame)
-        current_test = QLabel(f"Current Test: {self.test_name}")
-        current_test.setStyleSheet("font-size: 13px; font-weight: 700;")
-        details.addWidget(current_test)
-        self.training_status = QLabel()
-        self.training_status.setStyleSheet("font-weight: 700; color: #c61e1e;")
-        details.addWidget(self.training_status)
-        box_commands = QHBoxLayout()
-        for label, handler in (
-            ("New Box", self._new_box),
-            ("Edit Box", self._edit_box),
-            ("Delete Box", self._delete_box),
-        ):
-            button = QPushButton(label)
-            button.clicked.connect(handler)
-            box_commands.addWidget(button)
-        details.addLayout(box_commands)
-        self.box_table = QTableWidget(0, 5)
-        self.box_table.setHorizontalHeaderLabels(["Box", "Name", "CH1", "CH2", "CH3"])
-        self.box_table.verticalHeader().setVisible(False)
-        self.box_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.box_table.cellClicked.connect(self._select_box)
-        self.box_table.itemChanged.connect(self._box_item_changed)
-        self.box_table.setFixedHeight(190)
-        details.addWidget(self.box_table)
-        self.score_table = QTableWidget(0, 4)
-        self.score_table.setHorizontalHeaderLabels(["Box", "CH1", "CH2", "CH3"])
-        self.score_table.verticalHeader().setVisible(False)
-        self.score_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.score_table.setFixedHeight(155)
-        details.addWidget(self.score_table)
-        self.instructions = QLabel()
-        self.instructions.setFrameShape(QFrame.StyledPanel)
-        self.instructions.setWordWrap(True)
-        details.addWidget(self.instructions, 1)
-        body.addWidget(details_frame)
-        content.addLayout(body, 1)
-
+        viewport = QGridLayout()
+        viewport.setSpacing(0)
+        viewport.addWidget(self.preview, 0, 0)
+        viewport.addWidget(self.preview.horizontal, 1, 0)
+        viewport.addWidget(self.preview.vertical, 0, 1)
+        content.addLayout(viewport, 1)
+        self.stage_controls = QWidget()
+        stage_row = QHBoxLayout(self.stage_controls)
+        stage_row.setContentsMargins(0, 0, 0, 0)
+        self.stage_axes = []
+        for axis in ("X", "Y"):
+            stage_row.addWidget(QLabel(f"Stage {axis}"))
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(-self.grid.radius, self.grid.radius)
+            spin.setSuffix(" µm")
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self._move_from_controls)
+            self.stage_axes.append(spin)
+            stage_row.addWidget(spin)
+        content.addWidget(self.stage_controls)
         self.summary = QLabel()
         self.summary.setObjectName("summary")
-        self.summary.setMinimumHeight(42)
+        self.summary.setMinimumHeight(22)
         content.addWidget(self.summary)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
-        self.progress.setValue(100 if self.state["trained"] else 0)
+        self.progress.setFixedHeight(15)
         content.addWidget(self.progress)
-        footer = QHBoxLayout()
+        self.footer = QWidget()
+        footer = QHBoxLayout(self.footer)
+        footer.setContentsMargins(0, 0, 0, 0)
         self.back_button = QPushButton("<< Back")
-        self.back_button.clicked.connect(self._back)
-        self.mark_button = QPushButton("Mark >")
-        self.mark_button.clicked.connect(self._mark_corner)
-        self.next_button = QPushButton("Next >>")
-        self.next_button.clicked.connect(self._mark_corner)
+        self.mark_button = QPushButton("Mark")
         self.train_button = QPushButton("Train FF")
-        self.train_button.clicked.connect(self._train)
         self.finish_button = QPushButton("Finish")
-        self.finish_button.clicked.connect(self._complete_training_step)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        advanced = QPushButton("Advanced...")
-        advanced.clicked.connect(self._advanced)
-        legend = QPushButton("Legend")
-        legend.clicked.connect(self._legend)
-        for button in (self.back_button, self.mark_button, self.next_button, self.train_button):
+        self.cancel_button = QPushButton("Cancel")
+        for button, handler in (
+            (self.back_button, self._back),
+            (self.mark_button, self._mark_corner),
+            (self.train_button, self._train),
+            (self.finish_button, self._complete_training_step),
+            (self.cancel_button, self.reject),
+        ):
+            button.clicked.connect(handler)
             footer.addWidget(button)
-        footer.addStretch(1)
-        for button in (self.finish_button, cancel, advanced, legend):
-            footer.addWidget(button)
-        content.addLayout(footer)
+        footer.addStretch()
+        content.addWidget(self.footer)
+        self.content = content
         root.addLayout(content, 1)
+
+        details_frame = QFrame()
+        self.details_frame = details_frame
+        details_frame.setFixedWidth(290)
+        details = QVBoxLayout(details_frame)
+        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(12)
+        current_test = QLabel(f"Current Test : {self.test_name}")
+        current_test.setWordWrap(True)
+        current_test.setStyleSheet("font-size: 16px; font-weight: bold;")
+        details.addWidget(current_test)
+        self.training_required = QLabel("Fourier Filter Training Is Required!")
+        self.training_required.setAlignment(Qt.AlignRight)
+        self.training_required.setStyleSheet("color: red; font-weight: bold;")
+        details.addWidget(self.training_required)
+        self.box_commands = QWidget()
+        box_commands = QHBoxLayout(self.box_commands)
+        box_commands.setContentsMargins(0, 0, 0, 0)
+        self.new_button = QPushButton("New Box")
+        self.edit_button = QPushButton("Edit Box")
+        self.delete_button = QPushButton("Delete Box")
+        for button, handler in (
+            (self.new_button, self._new_box),
+            (self.edit_button, self._edit_box),
+            (self.delete_button, self._delete_box),
+        ):
+            button.clicked.connect(handler)
+            box_commands.addWidget(button)
+        details.addWidget(self.box_commands)
+        self.box_table = QTableWidget(0, 5)
+        self.box_labels = _BoxLabelDelegate(self.box_table)
+        for column in (0, 1):
+            self.box_table.setItemDelegateForColumn(column, self.box_labels)
+        self.box_table.setObjectName("boxes")
+        self.box_table.setHorizontalHeaderLabels(["Box", "Name", "CH1", "CH2", "CH3"])
+        self.box_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.box_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.box_table.setStyleSheet("QTableWidget::item:selected { background: #c9ddf6; }")
+        self.box_table.currentCellChanged.connect(self._select_box)
+        self.box_table.itemChanged.connect(self._box_item_changed)
+        self.box_table.setFixedHeight(138)
+        self.score_table = QTableWidget(0, 4)
+        self.score_table.setHorizontalHeaderLabels(["Box", "ch1", "ch2", "ch3"])
+        self.score_table.setFixedHeight(186)
+        for table in (self.box_table, self.score_table):
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.verticalHeader().hide()
+            table.verticalHeader().setMinimumSectionSize(14)
+            table.verticalHeader().setDefaultSectionSize(23 if table is self.box_table else 15)
+            header = table.horizontalHeader()
+            header.setFixedHeight(19)
+            header.setMinimumSectionSize(26)
+            header.setSectionResizeMode(QHeaderView.Stretch)
+            details.addWidget(table)
+        header = self.box_table.horizontalHeader()
+        for column in (0, 2, 3, 4):
+            header.setSectionResizeMode(column, QHeaderView.Fixed)
+            self.box_table.setColumnWidth(column, 29 if column == 0 else 34)
+        details.addStretch()
+        log = QFrame()
+        log.setObjectName("log")
+        log.setMinimumHeight(100)
+        log.setMaximumHeight(166)
+        messages = QVBoxLayout(log)
+        messages.setContentsMargins(4, 9, 4, 4)
+        self.training_status = QLabel()
+        self.training_status.setStyleSheet("background: black; color: white; padding: 1px;")
+        messages.addWidget(self.training_status, 0, Qt.AlignLeft)
+        self.instructions = QLabel()
+        self.instructions.setWordWrap(True)
+        self.instructions.setAlignment(Qt.AlignTop)
+        messages.addWidget(self.instructions, 1)
+        details.addWidget(log, 1)
+        tools = QHBoxLayout()
+        tools.addStretch()
+        for label, handler in (("Advanced...", self._advanced), ("Legend", self._legend)):
+            button = QPushButton(label)
+            button.setMinimumWidth(72)
+            button.clicked.connect(handler)
+            tools.addWidget(button)
+        details.addLayout(tools)
+        root.addWidget(details_frame)
         self._refresh()
 
     def _invalidate_training(self):
@@ -450,21 +615,55 @@ class FourierFilterTrainingDialog(QDialog):
         self.changed = True
 
     def _sample_plan(self):
-        dialog = FourierSamplePlanDialog(self.state["training_die"], self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.state["training_die"] = list(dialog.canvas.selected_die)
+        if self.sample_plan_page is not None:
+            return
+        page = FourierSamplePlanDialog(
+            self.state["training_die"], self.pages, embedded=True,
+            wafer_map=self.wafer_map, orientation=self.orientation,
+        )
+        self.sample_plan_page = page
+        page.finished.connect(self._leave_sample_plan)
+        self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        self.setWindowTitle(page.windowTitle())
+        page.finish_button.setFocus()
+
+    def _leave_sample_plan(self, result):
+        page = self.sample_plan_page
+        selected = page.canvas.selected_die
+        self.pages.setCurrentWidget(self.training_page)
+        self.pages.removeWidget(page)
+        self.sample_plan_page = None
+        page.deleteLater()
+        self.setWindowTitle("Fourier Filter Training")
+        self.sample_button.setFocus()
+        if result == QDialog.Accepted and selected is not None and list(selected) != self.state["training_die"]:
+            self.state["training_die"] = list(selected)
             self._invalidate_training()
             self._refresh()
 
+    def reject(self):
+        if self.training_progress is not None:
+            self.training_progress.reject()
+        elif self.sample_plan_page is not None:
+            self.sample_plan_page.reject()
+        else:
+            super().reject()
+
     def _set_box(self):
-        self._new_box()
+        if not self.state["boxes"]:
+            self._new_box()
+            return
+        self.training_step_finished = False
+        self.instructions.setText("Select a box to edit or delete, or click New Box to mark another region.")
+        self._refresh_controls()
 
     def _new_box(self):
         self.workflow_active = True
         self.editing_box_index = None
         self.first_corner = None
         self.preview.first_corner = None
+        self._start_marking()
         self.instructions.setText(
             "Move the crosshair to the upper-left corner and click Mark. "
             "Then mark the lower-right corner. The shaded and outline boxes show the minimum and maximum size."
@@ -483,6 +682,7 @@ class FourierFilterTrainingDialog(QDialog):
         self.stage_position = (float(box["x"]), float(box["y"]))
         self.preview.stage_position = self.stage_position
         self.preview.first_corner = None
+        self._start_marking()
         self.instructions.setText(
             f"Editing FF BOX {self.selected_box_index + 1}. Mark a new upper-left and lower-right corner."
         )
@@ -493,25 +693,75 @@ class FourierFilterTrainingDialog(QDialog):
         if not 0 <= self.selected_box_index < len(self.state["boxes"]):
             return
         self.state["boxes"].pop(self.selected_box_index)
+        self.workflow_active = False
+        self.editing_box_index = None
+        self.first_corner = self.preview.first_corner = None
         self.selected_box_index = min(self.selected_box_index, len(self.state["boxes"]) - 1)
         self._invalidate_training()
         self._refresh()
 
-    def _stage_moved(self, position):
-        self.stage_position = position
-        if self.workflow_active:
-            corner = "upper-left" if self.first_corner is None else "lower-right"
+    def _stage_origin(self):
+        dx, dy = self.state["training_die"]
+        return self.grid.corner(self.grid.origin[0] + dx, self.grid.origin[1] + dy)
+
+    def _start_marking(self):
+        self.preview.pan_to(self.stage_position)
+        self._stage_moved(self.stage_position)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        stage_link.subscribe(self._follow_stage)
+
+    def hideEvent(self, event):
+        stage_link.unsubscribe(self._follow_stage)
+        super().hideEvent(event)
+
+    def _move_from_controls(self):
+        x, y = (spin.value() for spin in self.stage_axes)
+        stage_link.publish(x, y, force=True)
+
+    def _follow_stage(self, x, y):
+        if not self.workflow_active:
+            return
+        left, top = self._stage_origin()
+        position = ((x - left) / self.grid.width, (y - top) / self.grid.height)
+        self.preview.pan_to(position, only_if_outside=True)
+        self._stage_moved(position, publish=False)
+
+    def _stage_moved(self, position, *, publish=True):
+        self.stage_position = self.preview.stage_position = position
+        if not self.workflow_active:
+            return
+        left, top = self._stage_origin()
+        x, y = left + position[0] * self.grid.width, top + position[1] * self.grid.height
+        for spin, value in zip(self.stage_axes, (x, y)):
+            blocked = spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(blocked)
+        if publish and self.embedded:
+            stage_link.publish(x, y)
+        if self.first_corner is None:
+            self.instructions.setText("Click Mark for the upper-left corner.")
+        else:
+            width = (position[0] - self.first_corner[0]) * self.grid.width
+            height = (position[1] - self.first_corner[1]) * self.grid.height
             self.instructions.setText(
-                f"Crosshair X {position[0]:.3f}, Y {position[1]:.3f}. Click Mark for the {corner} corner."
+                f"Width {width:.3f} µm, height {height:.3f} µm. Mark the lower-right corner.\n"
+                f"{MIN_WIDTH_UM} < width < {MAX_WIDTH_UM} µm, {MIN_HEIGHT_UM} < height < {MAX_HEIGHT_UM} µm."
             )
+        self.preview.update()
 
     def _mark_corner(self):
         if not self.workflow_active:
             self._new_box()
             return
         if self.first_corner is None:
+            if any(v < 0 or v >= 1 for v in self.stage_position):
+                QMessageBox.warning(self, "Puma 9 xxx", "Invalid point selected. Select a point inside the training die.")
+                return
             self.first_corner = self.stage_position
             self.preview.first_corner = self.first_corner
+            self.preview.pan_to(self.first_corner)
             self.instructions.setText(
                 "Upper-left corner marked. Move to a lower-right point inside the size outlines and click Mark."
             )
@@ -528,21 +778,15 @@ class FourierFilterTrainingDialog(QDialog):
 
     def _commit_box(self, region):
         x, y, width, height = [float(value) for value in region]
-        if (
-            width < MIN_BOX_SIZE
-            or height < MIN_BOX_SIZE
-            or width > MAX_BOX_SIZE
-            or height > MAX_BOX_SIZE
-            or x < 0
-            or y < 0
-            or x + width > MAX_BOX_EDGE
-            or y + height > MAX_BOX_EDGE
-        ):
-            QMessageBox.warning(
-                self,
-                "Set Fourier Filter Box",
-                "Invalid point selected. Box width and height must be between "
-                f"{MIN_BOX_SIZE:.2f} and {MAX_BOX_SIZE:.2f}, and the box must remain inside 0.95 of the die image.",
+        error = _box_error(x, y, width, height, self.die_size)
+        if error:
+            QMessageBox.critical(
+                self, "Puma 9 xxx",
+                "Invalid point selected. Please select a valid point.\n"
+                f"The selected box's width is {width*self.grid.width:.3f} µm,\n"
+                f"and height is {height*self.grid.height:.3f} µm. The box {error}.\n"
+                f"Maximum width:    {MAX_WIDTH_UM}\nMinimum width:     {MIN_WIDTH_UM}\n"
+                f"Maximum height:   {MAX_HEIGHT_UM}\nMinimum height:    {MIN_HEIGHT_UM}",
             )
             return
         channels = [1, 2, 3]
@@ -553,6 +797,7 @@ class FourierFilterTrainingDialog(QDialog):
             "y": y,
             "width": width,
             "height": height,
+            "die_size_um": list(self.die_size),
             "channels": channels,
         }
         if self.editing_box_index is None:
@@ -566,9 +811,6 @@ class FourierFilterTrainingDialog(QDialog):
         self.preview.first_corner = None
         self.workflow_active = False
         self._invalidate_training()
-        self.instructions.setText(
-            "Training box stored. Select its channel checkboxes, create another box if needed, then click Train FF."
-        )
         self._refresh()
 
     def _back(self):
@@ -584,7 +826,7 @@ class FourierFilterTrainingDialog(QDialog):
         self.preview.update()
 
     def _select_box(self, row, _column):
-        if 0 <= row < len(self.state["boxes"]):
+        if not self._loading_boxes and 0 <= row < len(self.state["boxes"]):
             self.selected_box_index = row
             self.preview.selected_box_index = row
             self.preview.update()
@@ -612,12 +854,12 @@ class FourierFilterTrainingDialog(QDialog):
             return
         self.state["boxes"][row]["channels"] = channels
         self._invalidate_training()
-        self._refresh_controls()
+        self._refresh_results()
 
     def _advanced(self):
         dialog = AdvancedFourierOptionsDialog(self.state["options"], self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
+        if result == QDialog.Accepted and self.state["options"] != dialog.result_options:
             self.state["options"] = dialog.result_options
             self._invalidate_training()
             self._refresh()
@@ -647,27 +889,49 @@ class FourierFilterTrainingDialog(QDialog):
             self._refresh()
 
     def _train(self):
+        if self.training_progress is not None or self.workflow_active:
+            return
+        if skip_fourier_training(self.state):
+            self._refresh_results()
+            return
         errors = validate_fourier_state(self.state)
         if errors:
             QMessageBox.warning(self, "Fourier Filter Training", "\n".join(errors))
             return
+        if self.embedded:
+            progress = FourierTrainingProgressDialog(parent=self, embedded=True)
+            self.training_progress = progress
+            self.commands_frame.setEnabled(False)
+            self.details_frame.setEnabled(False)
+            self.footer.hide()
+            self.progress.hide()
+            self.content.addWidget(progress)
+            progress.finished.connect(self._training_finished)
+            progress.show()
+            progress.pause_button.setFocus()
+            return
         progress = FourierTrainingProgressDialog(parent=self)
         result = progress.exec() if hasattr(progress, "exec") else progress.exec_()
+        self._training_finished(result)
+
+    def _training_finished(self, result):
+        if self.training_progress is not None:
+            progress = self.training_progress
+            self.training_progress = None
+            self.content.removeWidget(progress)
+            progress.deleteLater()
+            self.commands_frame.setEnabled(True)
+            self.details_frame.setEnabled(True)
+            self.footer.show()
+            self._refresh_controls()
         if result != QDialog.Accepted:
-            self.instructions.setText("Fourier Filter training was canceled; previous results were retained.")
+            self.instructions.setText("Training canceled. Previous results retained.")
             return
-        self.progress.setValue(100)
-        self.state["rods"] = recalculate_rod_records(
-            self.state["rods"],
-            self.state["boxes"],
-            0.90,
-        )
-        self.state["trained"] = True
-        self.state["analysis_valid"] = False
+        self.state = train_fourier_state(self.state)
         self.training_step_finished = False
         self.changed = True
         self.instructions.setText(
-            "Fourier Filter training completed. Review Rod Positions if needed, then click Finish."
+            "Training complete. Click Finish, then End to retain the result before Light Training."
         )
         self._refresh()
 
@@ -687,12 +951,11 @@ class FourierFilterTrainingDialog(QDialog):
         self._refresh_controls()
 
     def _end(self):
-        if not self.state["trained"] or not self.training_step_finished:
-            QMessageBox.warning(
-                self,
-                "Fourier Filter Training",
-                "Complete training and click Finish before End.",
-            )
+        if not self.changed:
+            self.reject()
+            return
+        if not self.state["trained"] and not skip_fourier_training(self.state):
+            QMessageBox.warning(self, "Fourier Filter Training", "Complete training before End.")
             return
         self.result_state = deepcopy(self.state)
         self.accept()
@@ -707,30 +970,52 @@ class FourierFilterTrainingDialog(QDialog):
         )
 
     def _refresh(self):
-        die = self.state["training_die"]
-        status = "Valid" if self.state["trained"] else "Fourier Filter Training Is Required"
-        self.training_status.setText(status)
-        self.summary.setText(
-            f"Training Die: Row {die[1]}, Column {die[0]}    "
-            f"Training Boxes: {len(self.state['boxes'])}    Status: {status}"
-        )
         self._loading_boxes = True
         self.box_table.setRowCount(len(self.state["boxes"]))
-        self.score_table.setRowCount(len(self.state["boxes"]))
         for row, box in enumerate(self.state["boxes"]):
             color = QColor(self.BOX_COLORS[row % len(self.BOX_COLORS)])
             number = QTableWidgetItem(str(row + 1))
-            number.setFlags(number.flags() & ~Qt.ItemIsEditable)
             name = QTableWidgetItem(f"FF BOX {row + 1}")
-            name.setBackground(color)
-            name.setFlags(name.flags() & ~Qt.ItemIsEditable)
-            self.box_table.setItem(row, 0, number)
-            self.box_table.setItem(row, 1, name)
-            channels = set(box.get("channels", []))
+            foreground = "white" if color.blue() > 200 and color.red() < 100 else "black"
+            for column, item in enumerate((number, name)):
+                item.setBackground(color)
+                item.setForeground(QColor(foreground))
+                self.box_table.setItem(row, column, item)
+            channels = {str(c) for c in box.get("channels") or []}
             for channel in range(1, 4):
                 item = QTableWidgetItem("")
-                item.setCheckState(Qt.Checked if channel in channels else Qt.Unchecked)
+                item.setCheckState(Qt.Checked if str(channel) in channels else Qt.Unchecked)
                 self.box_table.setItem(row, channel + 1, item)
+        if 0 <= self.selected_box_index < self.box_table.rowCount():
+            self.box_table.setCurrentCell(self.selected_box_index, 0)
+        self._loading_boxes = False
+        self.preview.state = self.state
+        self.preview.selected_box_index = self.selected_box_index
+        self._refresh_results()
+
+    def _refresh_results(self):
+        die = self.state["training_die"]
+        trained = self.state["trained"]
+        skipped = skip_fourier_training(self.state)
+        status = "Skipped" if skipped else "OK" if trained else "Not trained"
+        self.training_status.setText(f"Current Training Result : {status}")
+        if skipped:
+            self.instructions.setText("Naturally filtered array. Use Advanced to force training.")
+        elif not trained and self.state["boxes"]:
+            self.instructions.setText(
+                "Select the channels for each box, then click Train FF before Light Training."
+            )
+        elif not trained:
+            self.instructions.setText(
+                "Select a sample die and set a training box. Train the Fourier Filter before Light Training."
+            )
+        self.summary.setText(
+            f"Training Die: Row {die[1]}, Column {die[0]}    Training Boxes: {len(self.state['boxes'])}"
+        )
+        self.progress.setValue(100 if trained else 0)
+        self.score_table.setRowCount(max(11, len(self.state["boxes"])))
+        self.score_table.clearContents()
+        for row in range(len(self.state["boxes"])):
             self.score_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
             for channel in range(1, 4):
                 self.score_table.setItem(
@@ -738,34 +1023,53 @@ class FourierFilterTrainingDialog(QDialog):
                     channel,
                     QTableWidgetItem(fourier_box_channel_score(self.state, row, channel)),
                 )
-        self._loading_boxes = False
-        if 0 <= self.selected_box_index < self.box_table.rowCount():
-            self.box_table.selectRow(self.selected_box_index)
-        self.preview.state = self.state
-        self.preview.selected_box_index = self.selected_box_index
-        self.preview.update()
         self._refresh_controls()
 
     def _refresh_controls(self):
+        trained = self.state["trained"]
+        skipped = skip_fourier_training(self.state)
+        editing = self.workflow_active
+        overview = not editing and (self.training_step_finished or skipped)
+        self.training_required.setVisible(not trained and not skipped)
+        self.stage_controls.setVisible(editing)
+        self.preview.horizontal.setVisible(editing)
+        self.preview.vertical.setVisible(editing)
+        self.box_table.setEnabled(not editing)
+        self.box_button.setEnabled(not editing)
+        self.new_button.setEnabled(not editing)
         self.preview.box_drawing_enabled = self.workflow_active
-        self.rod_button.setEnabled(bool(self.state["trained"]))
-        self.finish_button.setEnabled(bool(self.state["trained"]))
-        self.end_button.setEnabled(bool(self.state["trained"] and self.training_step_finished))
-        self.back_button.setEnabled(self.workflow_active)
-        self.mark_button.setEnabled(self.workflow_active)
-        self.next_button.setEnabled(self.workflow_active)
+        self.preview.update()
+        self.box_commands.setVisible(not overview)
+        self.edit_button.setEnabled(not editing and self.selected_box_index >= 0)
+        self.delete_button.setEnabled(not editing and self.selected_box_index >= 0)
+        self.sample_button.setEnabled(not editing)
+        self.rod_button.setEnabled(trained and not editing)
+        self.retrain_button.setEnabled(not editing and not skipped and bool(self.state["boxes"]))
+        self.end_button.setEnabled(not editing and (trained or skipped or not self.changed)
+                                   and (not self.embedded or not trained or self.training_step_finished))
+        for button in (self.back_button, self.mark_button):
+            button.setVisible(editing)
+        self.train_button.setVisible(not overview and not editing and not trained)
+        self.train_button.setEnabled(bool(self.state["boxes"]))
+        self.finish_button.setVisible(not overview and not editing and trained)
+        self.cancel_button.setVisible(not overview)
+        self.progress.setVisible(not overview and not editing)
 
 
 class FourierTrainingProgressDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, embedded=False):
         super().__init__(parent)
         self.setWindowTitle("Training Progress")
-        self.setFixedSize(430, 150)
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.setFixedSize(430, 150)
         self.paused = False
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Training Fourier Filter for selected boxes and channels..."))
+        layout.addWidget(QLabel("Training Progress" if embedded else "Training Fourier Filter for selected boxes and channels..."))
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
+        self.progress.setValue(0)
         layout.addWidget(self.progress)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -778,7 +1082,9 @@ class FourierTrainingProgressDialog(QDialog):
         layout.addLayout(buttons)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._advance)
-        self.timer.start(15)
+        self.finished.connect(lambda _result: self.timer.stop())
+        self.timer.start(50 if embedded else 15)
+        self.increment = 2 if embedded else 20
 
     def _toggle_pause(self):
         self.paused = not self.paused
@@ -787,7 +1093,7 @@ class FourierTrainingProgressDialog(QDialog):
     def _advance(self):
         if self.paused:
             return
-        value = min(100, self.progress.value() + 20)
+        value = min(100, self.progress.value() + self.increment)
         self.progress.setValue(value)
         if value >= 100:
             self.timer.stop()
@@ -795,8 +1101,18 @@ class FourierTrainingProgressDialog(QDialog):
 
 
 class FourierPreview(QWidget):
-    def __init__(self, state, on_stage_moved=None, on_box_drawn=None, parent=None):
+    def __init__(self, state, on_stage_moved=None, on_box_drawn=None, parent=None, *, die_size=(5100, 16600)):
         super().__init__(parent)
+        self.die_size = die_size
+        self.horizontal = QScrollBar(Qt.Horizontal, self)
+        self.vertical = QScrollBar(Qt.Vertical, self)
+        # The zoomed view spans three maximum widths and one and a half maximum heights.
+        for bar, length, span in zip((self.horizontal, self.vertical), die_size,
+                                     (3 * MAX_WIDTH_UM, 1.5 * MAX_HEIGHT_UM)):
+            bar.setPageStep(round(min(length, span) * 1000))
+            bar.setRange(0, round(length * 1000) - bar.pageStep())
+            bar.setSingleStep(1000)
+            bar.valueChanged.connect(self.update)
         self.state = state
         self.on_stage_moved = on_stage_moved or (lambda position: None)
         self.on_box_drawn = on_box_drawn or (lambda region: None)
@@ -811,15 +1127,34 @@ class FourierPreview(QWidget):
         return event.position() if hasattr(event, "position") else event.pos()
 
     def _normalized(self, point):
+        die = self._die_rect()
         return (
-            max(0.0, min(1.0, float(point.x()) / max(1, self.width()))),
-            max(0.0, min(1.0, float(point.y()) / max(1, self.height()))),
+            max(0.0, min(1.0, (point.x() - die.left()) / die.width())),
+            max(0.0, min(1.0, (point.y() - die.top()) / die.height())),
         )
+
+    def _die_rect(self):
+        if self.box_drawing_enabled:
+            sx = self.width() / self.horizontal.pageStep()
+            sy = self.height() / self.vertical.pageStep()
+            return QRectF(-self.horizontal.value() * sx, -self.vertical.value() * sy,
+                          self.die_size[0] * 1000 * sx, self.die_size[1] * 1000 * sy)
+        dx, dy = round(self.width() * 0.41), round(self.height() * 0.13)
+        return QRectF(self.rect().adjusted(dx, dy, -dx, -dy))
+
+    def pan_to(self, position, *, only_if_outside=False):
+        for bar, fraction, length in zip((self.horizontal, self.vertical), position, self.die_size):
+            coordinate = round(fraction * length * 1000)
+            if not only_if_outside or not bar.value() <= coordinate <= bar.value() + bar.pageStep():
+                bar.setValue(coordinate - bar.pageStep() // 4)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
-        self.drag_start = self._normalized(self._point(event))
+        point = self._point(event)
+        if not self._die_rect().contains(int(point.x()), int(point.y())):
+            return
+        self.drag_start = self._normalized(point)
         self.stage_position = self.drag_start
         self.on_stage_moved(self.stage_position)
         self.update()
@@ -841,109 +1176,178 @@ class FourierPreview(QWidget):
         self.on_stage_moved(end)
         x1, x2 = sorted((start[0], end[0]))
         y1, y2 = sorted((start[1], end[1]))
-        if self.box_drawing_enabled and x2 - x1 >= 0.01 and y2 - y1 >= 0.01:
+        die = self._die_rect()
+        if (self.box_drawing_enabled and self.first_corner is None
+                and (x2 - x1) * die.width() >= 3 and (y2 - y1) * die.height() >= 3):
             self.on_box_drawn([x1, y1, x2 - x1, y2 - y1])
         self.update()
-
-    def _draw_region(self, painter, region, pen):
-        if isinstance(region, dict):
-            values = (
-                region.get("x", 0.0),
-                region.get("y", 0.0),
-                region.get("width", 0.0),
-                region.get("height", 0.0),
-            )
-        else:
-            values = region[:4]
-        x, y, width, height = [float(value) for value in values]
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(pen)
-        painter.drawRect(
-            int(x * self.width()),
-            int(y * self.height()),
-            max(1, int(width * self.width())),
-            max(1, int(height * self.height())),
-        )
 
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#666666"))
-            die_left = int(self.width() * 0.23)
-            die_width = int(self.width() * 0.54)
-            painter.fillRect(die_left, 0, die_width, self.height(), QColor("#f7f7f5"))
+            die = self._die_rect()
+            if self.box_drawing_enabled:
+                painter.fillRect(self.rect(), QColor("#c0c0c0"))
+            else:
+                painter.fillRect(self.rect(), QColor("#666666"))
+                margin = int(self.width() * 0.33)
+                strip = self.rect().adjusted(margin, 0, -margin, 0)
+                painter.fillRect(strip, QColor("white"))
+                painter.fillRect(die, QColor("#c0c0c0"))
+                painter.setPen(QPen(QColor("#ff00ff"), 1, Qt.DashLine))
+                painter.drawRect(die)
+                painter.setPen(QColor("#4444ff"))
+                painter.drawLine(strip.left(), int(die.top()), strip.right(), int(die.top()))
+                painter.drawLine(int(die.left()), int(die.top()), int(die.left()), self.height())
+                for x in (strip.left() + 30, strip.right() - 30):
+                    for y in (int(die.top()) // 2, self.height() - int(die.top()) // 2):
+                        painter.setPen(QPen(QColor("#cccccc"), 1, Qt.DotLine))
+                        painter.drawLine(x - 6, y, x + 6, y)
+                        painter.drawLine(x, y - 6, x, y + 6)
+
+            painter.save()
+            painter.translate(die.topLeft())
+            w, h = die.width(), die.height()
+            painter.setClipRect(QRectF(0, 0, w, h))
             colors = FourierFilterTrainingDialog.BOX_COLORS
-            for index, box in enumerate(self.state.get("boxes", [])):
-                width = 3 if index == self.selected_box_index else 2
-                self._draw_region(painter, box, QPen(QColor(colors[index % len(colors)]), width))
+            for index, box in enumerate(self.state["boxes"]):
+                try:
+                    x, y, bw, bh = (int(float(box[k]) * scale) for k, scale in
+                                    zip(("x", "y", "width", "height"), (w, h, w, h)))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if not (0 <= x < w and 0 <= y < h and 0 <= bw <= w and 0 <= bh <= h):
+                    continue
+                if not self.box_drawing_enabled:
+                    if bw < 4 or bh < 4:
+                        painter.setPen(QPen(QColor("#0000ff"), 1))
+                        painter.drawLine(x - 5, y, x + 5, y)
+                        painter.drawLine(x, y - 5, x, y + 5)
+                        continue
+                    painter.fillRect(x, y, bw, bh, QColor("black"))
+                    painter.setPen(QColor("#dddd00"))
+                    for px in range(x + 5, x + bw, 10):
+                        for py in range(y + 5, y + bh, 12):
+                            painter.drawPoint(px, py)
+                width = 2 if index == self.selected_box_index else 1
+                painter.setPen(QPen(QColor(colors[index % len(colors)]), width))
+                painter.drawRect(x, y, bw, bh)
             if self.first_corner is not None:
                 x, y = self.first_corner
-                minimum = [x, y, MIN_BOX_SIZE, MIN_BOX_SIZE]
-                maximum = [x, y, min(MAX_BOX_SIZE, MAX_BOX_EDGE - x), min(MAX_BOX_SIZE, MAX_BOX_EDGE - y)]
-                painter.setBrush(QColor(0, 210, 220, 100))
-                painter.setPen(QPen(QColor("#00b9c8"), 1, Qt.DashLine))
-                painter.drawRect(
-                    int(x * self.width()),
-                    int(y * self.height()),
-                    int(minimum[2] * self.width()),
-                    int(minimum[3] * self.height()),
-                )
-                self._draw_region(painter, maximum, QPen(QColor("#00b9c8"), 1, Qt.DashLine))
-            sx = int(self.stage_position[0] * self.width())
-            sy = int(self.stage_position[1] * self.height())
+                sx, sy = w / self.die_size[0], h / self.die_size[1]
+                painter.fillRect(QRectF(x*w, y*h, MIN_WIDTH_UM*sx, MIN_HEIGHT_UM*sy), QColor("#00ffff"))
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#00ffff"), 2, Qt.DashLine))
+                painter.drawRect(QRectF(x*w, y*h, MAX_WIDTH_UM*sx, MAX_HEIGHT_UM*sy))
+            sx = int(self.stage_position[0] * w)
+            sy = int(self.stage_position[1] * h)
             painter.setPen(QPen(QColor("#164ae8"), 2))
-            painter.drawLine(sx - 10, sy, sx + 10, sy)
-            painter.drawLine(sx, sy - 10, sx, sy + 10)
+            painter.drawLine(sx - 8, sy, sx + 8, sy)
+            painter.drawLine(sx, sy - 8, sx, sy + 8)
+            painter.restore()
+            if self.first_corner is not None:
+                # At full range the 3 µm strip can be under two pixels high.
+                painter.setBrush(Qt.NoBrush)
+                painter.fillRect(10, 10, 19, 12, QColor("#00ffff"))
+                painter.setPen(QPen(QColor("#00ffff"), 2, Qt.DashLine))
+                painter.drawRect(154, 10, 19, 12)
+                painter.setPen(QColor("#222222"))
+                painter.drawText(36, 21, f"Min {MIN_WIDTH_UM} × {MIN_HEIGHT_UM} µm")
+                painter.drawText(181, 21, f"Max {MAX_WIDTH_UM} × {MAX_HEIGHT_UM} µm")
         finally:
             painter.end()
 
 
 class FourierSamplePlanDialog(QDialog):
-    def __init__(self, selected_die, parent=None):
+    def __init__(self, selected_die, parent=None, *, wafer_map=None, orientation=180, embedded=False):
         super().__init__(parent)
         self.setWindowTitle("Fourier Filter Sample Plan")
-        self.resize(820, 700)
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(908, 940)
+        self.setStyleSheet(
+            "QDialog { background: #ece9d8; }"
+            "QLabel#dieCount { background: #faf9f1; border: 2px inset #ece9d8; padding: 1px 3px; }"
+        )
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Click a die to select the Fourier Filter training die."))
-        self.canvas = TrainingDieCanvas(selected_die)
+        if embedded:
+            layout.setContentsMargins(0, 0, 0, 0)
+        self.canvas = TrainingDieCanvas(selected_die, wafer_map=wafer_map, orientation=orientation)
         layout.addWidget(self.canvas, 1)
-        self.count = QLabel("Total Number of Die Selected for Fourier Filter Training: 1")
-        layout.addWidget(self.count, 0, Qt.AlignHCenter)
-        buttons = QHBoxLayout()
+        footer = QGridLayout()
+        footer.setColumnStretch(0, 1)
+        footer.setColumnStretch(2, 1)
+        history = QHBoxLayout()
         self.undo_button = QPushButton("<< Undo")
         self.undo_button.clicked.connect(self.canvas.undo)
         self.redo_button = QPushButton("Redo >>")
         self.redo_button.clicked.connect(self.canvas.redo)
+        history.addWidget(self.undo_button)
+        history.addWidget(self.redo_button)
+        footer.addLayout(history, 0, 0, Qt.AlignCenter)
+        actions = QHBoxLayout()
+        self.finish_button = QPushButton("Finish")
+        self.finish_button.clicked.connect(self.accept)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        actions.addWidget(self.finish_button)
+        actions.addWidget(self.cancel_button)
+        footer.addLayout(actions, 0, 1, Qt.AlignCenter)
+        self.reset_button = QPushButton("Reset Zoom")
+        self.reset_button.clicked.connect(self.canvas.reset_zoom)
+        footer.addWidget(self.reset_button, 0, 2, Qt.AlignCenter)
+        for button in (self.undo_button, self.redo_button, self.finish_button,
+                       self.cancel_button, self.reset_button):
+            button.setStyleSheet("min-width: 80px; min-height: 20px; padding: 1px 3px;")
+            button.setAutoDefault(False)
+        self.finish_button.setDefault(True)
+        hint = QLabel("To zoom, hold down the 'SHIFT' key, click and drag.")
+        footer.addWidget(hint, 1, 0, 1, 3, Qt.AlignCenter)
+        total = QHBoxLayout()
+        total.addWidget(QLabel("Total Number of Die Selected for Fourier Filter Training"))
+        self.count = QLabel()
+        self.count.setObjectName("dieCount")
+        self.count.setFixedWidth(48)
+        self.count.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        total.addWidget(self.count)
+        footer.addLayout(total, 2, 0, 1, 3, Qt.AlignCenter)
+        layout.addLayout(footer)
         self.canvas.on_change = self._refresh_controls
-        buttons.addWidget(self.undo_button)
-        buttons.addWidget(self.redo_button)
-        buttons.addStretch(1)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self.accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(finish)
-        buttons.addWidget(cancel)
-        layout.addLayout(buttons)
         self._refresh_controls()
 
     def _refresh_controls(self):
         self.undo_button.setEnabled(bool(self.canvas.undo_stack))
         self.redo_button.setEnabled(bool(self.canvas.redo_stack))
+        self.reset_button.setVisible(self.canvas.zoom > 1)
+        selected = self.canvas.selected_die is not None
+        self.count.setText("1" if selected else "0")
+        self.finish_button.setEnabled(selected)
 
 
 class TrainingDieCanvas(QWidget):
-    def __init__(self, selected_die, parent=None):
+    def __init__(self, selected_die, parent=None, *, wafer_map=None, orientation=180):
         super().__init__(parent)
-        self.selected_die = tuple(selected_die or (0, 0))
+        self.grid = _training_grid(wafer_map)
+        self.orientation = orientation_degrees(orientation)
         self.reference_die = (0, 0)
+        # Fourier recipes store offsets from the origin, with rows increasing downwards.
+        ox, oy = self.grid.origin
+        self.sites = {
+            (col - ox, row - oy): self.grid.corner(col, row)
+            for col, row in self.grid.cells()
+        }
+        self.selected_die = tuple(selected_die or self.reference_die)
+        if self.selected_die not in self.sites:
+            self.selected_die = min(self.sites, key=lambda p: p[0]**2 + p[1]**2, default=None)
         self.undo_stack = []
         self.redo_stack = []
         self.on_change = lambda: None
+        self.zoom = 1.0
+        self.view_center = QPointF()
+        self.zoom_start = self.zoom_end = None
         self.setMinimumSize(480, 440)
-
-    def _snapshot(self):
-        return self.selected_die
+        self.setToolTip("Cyan: reference die. Magenta outline: Fourier Filter training die.")
 
     def undo(self):
         if not self.undo_stack:
@@ -961,57 +1365,99 @@ class TrainingDieCanvas(QWidget):
         self.update()
         self.on_change()
 
+    def _geometry(self):
+        scale = (min(self.width(), self.height()) - 40) * self.zoom / self.grid.diameter
+        center = QPointF(self.width() / 2, self.height() / 2) - self.view_center * scale
+        return center, scale
+
+    def _stage_point(self, pos):
+        center, scale = self._geometry()
+        return (pos - center) / scale
+
+    def reset_zoom(self):
+        self.zoom = 1.0
+        self.view_center = QPointF()
+        self.update()
+        self.on_change()
+
     def mousePressEvent(self, event):
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        side = min(self.width(), self.height()) - 20
-        x0 = (self.width() - side) / 2
-        y0 = (self.height() - side) / 2
-        cell = side / 17.0
-        col = int((pos.x() - x0) / cell)
-        row = int((pos.y() - y0) / cell)
-        if not 0 <= col < 17 or not 0 <= row < 17:
+        if event.button() != Qt.LeftButton:
             return
-        radius = side / 2
-        cx = (col + 0.5) * cell - radius
-        cy = (row + 0.5) * cell - radius
-        if cx * cx + cy * cy > (radius - cell / 2) ** 2:
+        pos = event.position() if hasattr(event, "position") else QPointF(event.pos())
+        if event.modifiers() & Qt.ShiftModifier:
+            self.zoom_start = self.zoom_end = pos
             return
-        selected = (col - 8, row - 8)
-        if selected != self.selected_die:
+        point = self._stage_point(pos)
+        grid = self.grid
+        col = floor((point.x() - grid.left) / grid.width)
+        row = floor((point.y() - grid.top) / grid.height)
+        selected = (col - grid.origin[0], row - grid.origin[1])
+        if selected in self.sites and selected != self.selected_die:
             self.undo_stack.append(self.selected_die)
             self.redo_stack.clear()
             self.selected_die = selected
             self.update()
             self.on_change()
 
+    def mouseMoveEvent(self, event):
+        if self.zoom_start is not None:
+            self.zoom_end = event.position() if hasattr(event, "position") else QPointF(event.pos())
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.zoom_start is None or event.button() != Qt.LeftButton:
+            return
+        pos = event.position() if hasattr(event, "position") else QPointF(event.pos())
+        rect = QRectF(self.zoom_start, pos).normalized().intersected(QRectF(self.rect()))
+        self.zoom_start = self.zoom_end = None
+        if min(rect.width(), rect.height()) >= 6:
+            factor = min(self.width() / rect.width(), self.height() / rect.height())
+            if factor > 1 and self.zoom < 32:
+                self.view_center = self._stage_point(rect.center())
+                self.zoom = min(32.0, self.zoom * factor)
+                self.on_change()
+        self.update()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#7c7c7c"))
-            side = min(self.width(), self.height()) - 20
-            x0 = (self.width() - side) // 2
-            y0 = (self.height() - side) // 2
-            cell = side / 17.0
-            radius = side / 2
-            painter.setBrush(QColor("#f7f7f5"))
-            painter.setPen(QPen(QColor("#444444"), 1))
-            painter.drawEllipse(x0, y0, int(side), int(side))
-            for row in range(17):
-                for col in range(17):
-                    cx = (col + 0.5) * cell - radius
-                    cy = (row + 0.5) * cell - radius
-                    if cx * cx + cy * cy > (radius - cell / 2) ** 2:
-                        continue
-                    die = (col - 8, row - 8)
-                    if die == self.selected_die:
-                        color = QColor("#d84ce5")
-                    elif die == self.reference_die:
-                        color = QColor("#20d8de")
-                    else:
-                        color = QColor("#d0d0d0")
-                    painter.setBrush(color)
-                    painter.setPen(QPen(QColor("#b0b0b0"), 1))
-                    painter.drawRect(int(x0 + col * cell), int(y0 + row * cell), int(cell - 1), int(cell - 1))
+            painter.fillRect(self.rect(), QColor("#808080"))
+            center, scale = self._geometry()
+            radius = self.grid.radius * scale
+            painter.save()
+            painter.translate(center)
+            painter.rotate(self.orientation)
+            wafer = QPainterPath()
+            wafer.addEllipse(QPointF(), radius, radius)
+            notch = QPainterPath()
+            notch.addEllipse(QPointF(0, -radius), radius * .011, radius * .014)
+            painter.setBrush(QColor("white"))
+            painter.setPen(QPen(QColor("#222222"), 1))
+            painter.drawPath(wafer.subtracted(notch))
+            painter.restore()
+            w, h = self.grid.width * scale, self.grid.height * scale
+            dx, dy = min(2, w * .16), min(3, h * .13)
+            painter.setPen(Qt.NoPen)
+            gray, cyan = QColor("#c0c0c0"), QColor("#00eeee")
+            for die, (left, top) in self.sites.items():
+                x, y = center.x() + left * scale, center.y() + top * scale
+                if x + w < 0 or x >= self.width() or y + h < 0 or y >= self.height():
+                    continue
+                cell = QRectF(x + dx, y + dy, w - 2*dx, h - 2*dy)
+                painter.fillRect(cell, cyan if die == self.reference_die else gray)
+                if die == self.selected_die:
+                    painter.setPen(QPen(QColor("#ff00ff"), 2, Qt.DotLine))
+                    painter.drawRect(cell)
+                    painter.setPen(Qt.NoPen)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QColor("#222222"))
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            if not self.sites:
+                painter.drawText(self.rect(), Qt.AlignCenter, "No valid training die on the current wafer map.")
+            if self.zoom_start is not None:
+                painter.setPen(QPen(QColor("#1458b8"), 1, Qt.DashLine))
+                painter.setBrush(QColor(50, 130, 240, 40))
+                painter.drawRect(QRectF(self.zoom_start, self.zoom_end).normalized())
         finally:
             painter.end()
 
@@ -1153,12 +1599,14 @@ class AdvancedFourierOptionsDialog(QDialog):
         self.setFixedSize(560, 330)
         layout = QVBoxLayout(self)
         self.user_plan = QCheckBox("User defined Fourier Filter training sample plan")
+        self.naturally_filtered = QCheckBox("Naturally Fourier filtered array (simulation)")
+        self.naturally_filtered.setChecked(bool(options.get("naturally_filtered")))
         self.force_training = QCheckBox("Force training even if the layer is naturally Fourier filtered")
         self.use_test_optics = QCheckBox("Use Test Optics for Fourier Filter Training")
         self.user_plan.setChecked(bool(options.get("user_plan")))
         self.force_training.setChecked(bool(options.get("force_training")))
         self.use_test_optics.setChecked(bool(options.get("use_test_optics")))
-        for check in (self.user_plan, self.force_training, self.use_test_optics):
+        for check in (self.user_plan, self.naturally_filtered, self.force_training, self.use_test_optics):
             layout.addWidget(check)
         deck_grid = QGridLayout()
         deck_grid.addWidget(QLabel("Preferred Deck"), 0, 0)
@@ -1187,6 +1635,7 @@ class AdvancedFourierOptionsDialog(QDialog):
     def _accept(self):
         self.result_options = {
             "user_plan": self.user_plan.isChecked(),
+            "naturally_filtered": self.naturally_filtered.isChecked(),
             "force_training": self.force_training.isChecked(),
             "use_test_optics": self.use_test_optics.isChecked(),
             "deck": self.decks[0].currentText(),
