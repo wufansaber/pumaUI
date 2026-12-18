@@ -27,6 +27,7 @@ from puma_ui.modules.inspection_tests.fourier import (
     FourierTrainingProgressDialog,
     RodPositionsDialog,
     default_fourier_state,
+    train_fourier_state,
 )
 from puma_ui.modules.inspection_tests.light_training import (
     ActiveRegionCanvas,
@@ -362,6 +363,7 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
             dict(x=0.1, y=0.1 + 0.2*i, width=0.2, height=0.1, channels=[1, 2, 3])
             for i in range(3)
         ])
+        state = train_fourier_state(state)
         dialog = self.show_dialog(FourierFilterTrainingDialog(state))
         dialog.resize(980, 640)
         process_events()
@@ -650,7 +652,7 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         box = {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2, "channels": [1, 2, 3]}
         dialog = self.show_dialog(RodPositionsDialog(state["rods"], boxes=[box], incidence_angle="Normal"))
         self.assertEqual(dialog.tabs.count(), 3)
-        self.assertEqual(dialog.pages[0].table.item(0, 0).text(), "DECK 1")
+        self.assertEqual([t.rowCount() for t in dialog.pages[0].tables], [3, 1, 3, 1, 3])
         self.assertTrue(dialog.enforce_specular.isEnabled())
         self.assertFalse(dialog.view_images.isEnabled())
         original_enabled = [
@@ -672,7 +674,9 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
             row for row, record in enumerate(dialog.pages[0].records)
             if record["enabled"]
         )
-        dialog.pages[0].table.item(enabled_row, 3).setText("0.420")
+        position = dialog.pages[0].positions[enabled_row]
+        self.assertGreater(position.lineEdit().width(), 45)
+        position.setValue(-5.76)
         click(dialog.enforce_specular)
         self.assertTrue(dialog.pages[0].chart.specular)
         chart = dialog.pages[0].chart
@@ -680,22 +684,85 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         start = chart.rect().center()
         start.setX(left + int(0.42 * width))
         end = chart.rect().center()
-        end.setX(left + int(0.55 * width))
+        end.setX(left + int(0.30 * width))
         QTest.mousePress(chart, Qt.LeftButton, Qt.NoModifier, start)
         QTest.mouseMove(chart, end)
         QTest.mouseRelease(chart, Qt.LeftButton, Qt.NoModifier, end)
         process_events()
-        self.assertAlmostEqual(
-            float(dialog.pages[0].table.item(enabled_row, 3).text()),
-            0.55,
-            places=2,
-        )
+        self.assertAlmostEqual(position.value(), -14.40, delta=0.25)
         click(visible_button(dialog, "Analyze"))
         self.assertTrue(dialog.view_images.isEnabled())
-        self.assertNotEqual(dialog.pages[0].table.item(enabled_row, 4).text(), "-")
+        self.assertGreater(float(dialog.score_table.item(0, 1).text()), 0)
         click(visible_button(dialog, "Finish"))
         self.assertTrue(dialog.analysis_valid)
         self.assertTrue(dialog.result_enforce_specular)
+
+    def test_rod_home_channel_selection_scoring_and_image_gate(self):
+        boxes = [dict(x=.1, y=.1, width=.2, height=.2, channels=[1, 2]),
+                 dict(x=.4, y=.2, width=.2, height=.2, channels=[2, 3])]
+        trained = train_fourier_state({"boxes": boxes})
+        dialog = self.show_dialog(RodPositionsDialog(trained["rods"], boxes=boxes))
+        self.assertTrue(dialog.enforce_specular.isHidden())
+        dialog.channel_selector.setCurrentIndex(2)
+        self.assertEqual(dialog.tabs.currentIndex(), 2)
+        dialog.tabs.setCurrentIndex(0)
+        self.assertEqual(dialog.channel_selector.currentIndex(), 0)
+        click(visible_button(dialog, "Analyze"))
+        before = dialog.scores[0][0]
+        self.assertGreater(before, 95)
+        self.assertIsNone(dialog.scores[1][0])
+        page = dialog.pages[0]
+        page.enables[3].click()
+        self.assertFalse(page.positions[3].isEnabled())
+        self.assertFalse(dialog.view_images.isEnabled())
+        self.assertIsNone(dialog.score_table.item(0, 1))
+        page.enables[3].click()
+        self.assertAlmostEqual(page.positions[3].value(), -32.072)
+        dialog._analyze()
+        self.assertLess(dialog.scores[0][0], before)
+        dialog.box_selector.setCurrentIndex(1)
+        def check_images(images):
+            self.assertEqual(images.box_index, 1)
+            self.assertEqual(images.scores, dialog.scores[1])
+            self.assertTrue(all(not p.grab().isNull() for p in images.previews))
+            return QDialog.Accepted
+
+        with patch.object(FourierImagesDialog, "exec", check_images):
+            dialog._view_images()
+
+    def test_embedded_rod_cancel_finish_specular_and_reopen(self):
+        boxes = [dict(x=.1, y=.1, width=.2, height=.2, channels=[1, 2, 3])]
+        optics = {"incidence_angle": "Normal"}
+        trained = train_fourier_state({"boxes": boxes}, test_optics=optics)
+        training = self.show_dialog(FourierFilterTrainingDialog(
+            trained, incidence_angle="Normal", test_optics=optics
+        ))
+        training.rod_button.click()
+        editor = training.rod_page
+        self.assertFalse(editor.isWindow())
+        self.assertIs(training.pages.currentWidget(), editor)
+        editor.pages[0].positions[3].setValue(-18.9)
+        editor._analyze()
+        editor.reject()
+        self.assertEqual(training.state["rods"], trained["rods"])
+        training.rod_button.click()
+        editor = training.rod_page
+        editor.enforce_specular.click()
+        self.assertEqual([p.chart.specular for p in editor.pages], [True, True, False])
+        editor._analyze()
+        self.assertGreater(editor.scores[0][0], trained["rod_scores"][0][0])
+        self.assertEqual(editor.scores[0][2], trained["rod_scores"][0][2])
+        editor.pages[0].positions[3].setValue(-18.9)
+        editor._analyze()
+        expected = editor.scores[0][0]
+        editor._finish()
+        self.assertIs(training.pages.currentWidget(), training.training_page)
+        self.assertEqual(float(training.score_table.item(0, 1).text()), expected)
+        training.rod_button.click()
+        self.assertAlmostEqual(training.rod_page.pages[0].positions[3].value(), -18.9)
+        self.assertFalse(training.rod_page.view_images.isEnabled())
+        training.reject()
+        self.assertIsNone(training.rod_page)
 
     def test_active_regions_and_advanced_light_manual_endpoint_gate(self):
         active = self.show_dialog(ActiveRegionsDialog([], False))

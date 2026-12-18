@@ -56,6 +56,12 @@ def edge_boundary_fraction(state, wafer_radius_um=150000.0):
     return max(0.0, min(1.0 - MIN_EDGE_UM / wafer_radius_um, fraction))
 
 
+def excluded_group(group):
+    return (group.get("kind") == "DCA" or group.get("threshold") == "Do Not Inspect"
+            or group.get("care") is False or group.get("type") in ("DCA", "Do Not Care", "DNCA")
+            or "do not" in str(group.get("name", "")).lower())
+
+
 def care_rectangles(test):
     care, excluded = [], []
     state = test.get("care_areas") or {}
@@ -65,15 +71,12 @@ def care_rectangles(test):
     for group in state.get("groups") or []:
         if not group.get("enabled", True) or "Page Break" in group.get("kind", ""):
             continue
-        # Legacy patterned recipes also use DCA for their primary Full Die group.
-        skip = ((wafer and group.get("kind") == "DCA") or group.get("threshold") == "Do Not Inspect" or group.get("care") is False
-                or group.get("type") in ("Do Not Care", "DNCA")
-                or "do not" in str(group.get("name", "")).lower())
+        skip = excluded_group(group)
         for area in group.get("areas") or []:
             if len(area) >= 4 and area[2] > 0 and area[3] > 0:
                 if wafer and wafer_care_area(area) <= 0:
                     continue
-                (excluded if skip or (wafer and "DCA" in area[4:]) else care).append(area[:4])
+                (excluded if skip or "DCA" in area[4:] else care).append(area[:4])
     return care, excluded
 
 
@@ -262,8 +265,8 @@ class InspectionGrid:
             defect.update(inner_die_x=ix, inner_die_y=iy)
         if self.partial or self.inner:
             defect["partial_die"] = self.distances(col, row)[1] > self.inspection_radius
-            if not inside_care_area(u, v, rectangles):
-                return "Do Not Inspect"
+        if not inside_care_area(u, v, rectangles):
+            return "Do Not Inspect"
         return self.mode(col, row)
 
     def area_um2(self, col, row):
@@ -317,6 +320,19 @@ def wafer_coverage(care, excluded):
 
 def wafer_layers_coverage(layers):
     """Union after applying each test's exclusions only to its own areas."""
+    return _layers_coverage(layers, wafer_care_area)
+
+
+def die_coverage(care, excluded):
+    """Fraction of a single die covered by at least one CA and no DCA."""
+    def clipped_area(rect):
+        x, y, w, h = rect
+        return max(0, min(1, x+w) - max(0, x)) * max(0, min(1, y+h) - max(0, y))
+
+    return _layers_coverage([(care, excluded)], clipped_area) if care else 0.0
+
+
+def _layers_coverage(layers, rectangle_area):
     events = []
     for index, (care, excluded) in enumerate(layers):
         for mask, rectangles in enumerate((care, excluded)):
@@ -335,7 +351,7 @@ def wafer_layers_coverage(layers):
             previous = 0
             for (y, (index, excluded_band)), change in sorted(active.items()):
                 if y > previous and any(care and not excluded for care, excluded in counts):
-                    total += wafer_care_area((left, previous, right-left, y-previous))
+                    total += rectangle_area((left, previous, right-left, y-previous))
                 counts[index][excluded_band] += change
                 previous = y
         for key, step in (((top, mask), delta), ((bottom, mask), -delta)):

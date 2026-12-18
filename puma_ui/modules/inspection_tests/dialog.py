@@ -45,7 +45,9 @@ from ..wafer_properties.dialogs import ORIENTATION_CHOICES, canonical_orientatio
 from .care_areas import CareAreasDialog, default_care_area_state, normalized_care_area_state
 from .fourier import (
     FourierFilterTrainingDialog,
+    _training_grid,
     default_fourier_state,
+    fourier_test_optics,
     normalize_fourier_state,
     skip_fourier_training,
     train_fourier_state,
@@ -77,7 +79,7 @@ from .nanopoint import (
 )
 from .sample_plan import SamplePlanDialog, default_sample_plan, normalized_sample_plan
 from .segmentation import SegmentationDialog, default_segmentation_state, validate_segmentation_regions
-from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, wafer_coverage
+from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, die_coverage, wafer_coverage
 from .sensitivity import (
     SensitivityDialog,
     default_sensitivity_state,
@@ -116,8 +118,21 @@ FOURIER_RETRAIN_FIELDS = {
 }
 
 
-def optics_change_invalidates_fourier(field: str) -> bool:
-    return field in FOURIER_RETRAIN_FIELDS
+def _imaging_modes(index, angle):
+    modes = ["DoubleDarkField", "DarkField", "BrightField"]
+    if index == 2 and angle == "Normal":
+        modes.append("EdgeField")
+    return modes
+
+
+def optics_change_invalidates_fourier(field: str, test=None) -> bool:
+    if field in FOURIER_RETRAIN_FIELDS:
+        return True
+    if not test or not test["fourier"]["options"].get("use_test_optics"):
+        return False
+    return field in test["inspection_optics"] or field in {
+        "focus_offset", "enabled", "polarization", "aperture", "numerical_aperture",
+    }
 
 
 def _inspection_profile_values(profile):
@@ -134,6 +149,11 @@ def _inspection_profile_values(profile):
             or fields["incident_polarization"] not in ("P-POL", "S-POL", "C-POL")
             or not -50 <= fields["focus_offset"] <= 50):
         raise ValueError("Review the scan line, sample rate, incidence, polarization and focus offset.")
+    for key, low, high in (("aperture", 0, 100), ("numerical_aperture", 0.10, 1.40)):
+        if key in profile:
+            fields[key] = float(profile[key])
+            if not low <= fields[key] <= high:
+                raise ValueError(f"Invalid {key.replace('_', ' ')}.")
     channels = []
     for i, row in enumerate(profile.get("channels", [])):
         if i >= 3 or len(row) != 7:
@@ -143,7 +163,7 @@ def _inspection_profile_values(profile):
             raise ValueError(f"Channel {i + 1} light level must be between 8 and 200.")
         if (row[4]["text"] not in iris_options(fields["pixel_size"], i, fields["incidence_angle"])
                 or row[2]["text"] not in ("None", "P-POL", "S-POL", "C-POL")
-                or row[5]["text"] not in ("DoubleDarkField", "DarkField", "BrightField")):
+                or row[5]["text"] not in _imaging_modes(i, fields["incidence_angle"])):
             raise ValueError(f"Review channel {i + 1} polarization, IRIS and imaging mode.")
         channels.append({
             "enabled": bool(row[1]["checked"]), "polarization": row[2]["text"],
@@ -266,9 +286,20 @@ def normalize_test(test: dict, number: int, wafer_type: str, orientation: str) -
     if "focus_offset" not in test and "focus_offset" in result["inspection_optics"]:
         result["focus_offset"] = result["inspection_optics"]["focus_offset"]
     angle = result["inspection_optics"].get("incidence_angle", "Oblique")
+    if angle != "Normal":
+        result["fourier"]["enforce_specular_block"] = False
+        if result["channels"][2]["imaging_mode"] == "EdgeField":
+            result["channels"][2]["imaging_mode"] = "DarkField"
     for index, channel in enumerate(result["channels"]):
         if channel.get("iris") not in iris_options(pixel, index, angle):
             channel["iris"] = "OPEN"
+    if _fourier_optics_changed(result):
+        result["fourier_trained"] = result["light_trained"] = False
+        result["fourier"].update(trained=False, analysis_valid=False)
+        result["light_training"]["trained"] = False
+        result["status"] = "Incomplete"
+        for channel in result["channels"]:
+            channel["use_fourier_filter"] = False
     return result
 
 
@@ -287,7 +318,14 @@ def has_inspection_area(test):
     rectangles = care_rectangles(test)
     if (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
         return wafer_coverage(*rectangles) > 0
-    return bool(rectangles[0])
+    return die_coverage(*rectangles) > 0
+
+
+def _fourier_optics_changed(test):
+    state = test.get("fourier") or {}
+    inputs = state.get("training_inputs") or {}
+    return (state.get("options", {}).get("use_test_optics") and "optics" in inputs
+            and inputs["optics"] != fourier_test_optics(test))
 
 
 def _fourier_availability(test):
@@ -295,6 +333,8 @@ def _fourier_availability(test):
     state = test.get("fourier") or {}
     if skip_fourier_training(state):
         return set(), ["Training skipped for a naturally Fourier filtered array"]
+    if _fourier_optics_changed(test):
+        return set(), ["Test Optics changed. Repeat Fourier Filter Training."]
     if not test.get("fourier_trained") or not state.get("trained"):
         return set(), ["Fourier Filter is enabled but training is incomplete"]
     errors = validate_fourier_state(state)
@@ -485,6 +525,7 @@ class TestsSetupDialog(QDialog):
         self.inner_die_defined = bool(inner_die_defined)
         self.wafer_loaded = bool(wafer_loaded)
         self.wafer_aligned = bool(wafer_aligned)
+        self.stage_ready = self.wafer_loaded and self.wafer_aligned
         self.wafer_geometry_defined = bool(wafer_geometry_defined)
         if die_size_um is None:
             die_size_um = (WAFER_DIAMETER_UM,) * 2 if wafer_type == "Blank" else (5100.0, 16600.0)
@@ -506,6 +547,7 @@ class TestsSetupDialog(QDialog):
         self.sample_plan_clipboard = None
         self.sample_plan_page = None
         self.fourier_page = None
+        self.care_area_page = None
         self.stage_orientation = (
             self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
         )
@@ -544,6 +586,27 @@ class TestsSetupDialog(QDialog):
     def _wafer_ready(self):
         return self.wafer_loaded and (self.wafer_type == "Blank" or self.wafer_aligned)
 
+    @staticmethod
+    def care_area_wafer_issue(wafer_type, wafer_loaded, wafer_aligned, wafer_geometry_defined):
+        if wafer_type == "Blank":
+            return "" if wafer_loaded else "Load a wafer before editing Care Areas."
+        if not wafer_loaded or not wafer_aligned:
+            return "Load and align the wafer before opening Care Areas."
+        if not wafer_geometry_defined:
+            return "Complete Die Values in Wafer Map before opening Care Areas."
+        return ""
+
+    def _care_area_issue(self):
+        if self.tests[self.current_test].get("mode") == "No Test":
+            return "Define a test before opening Care Areas."
+        issue = self.care_area_wafer_issue(
+            self.wafer_type, self.wafer_loaded, self.wafer_aligned and self.stage_ready,
+            self.wafer_geometry_defined,
+        )
+        if not issue and not self._orientation_matches(self.current_test):
+            return "Rotate the wafer to the Test Orientation first."
+        return issue
+
     def _retrain_hint(self):
         if self._wafer_ready():
             return ""
@@ -558,9 +621,11 @@ class TestsSetupDialog(QDialog):
         wafer_aligned: bool,
         wafer_geometry_defined: bool,
         die_size_um=None,
+        stage_ready=None,
     ):
         self.wafer_loaded = bool(wafer_loaded)
         self.wafer_aligned = bool(wafer_aligned)
+        self.stage_ready = (self.wafer_loaded and self.wafer_aligned) if stage_ready is None else bool(stage_ready)
         self.wafer_geometry_defined = bool(wafer_geometry_defined)
         if die_size_um is not None:
             self.die_size_um = [float(value) for value in die_size_um[:2]]
@@ -578,6 +643,8 @@ class TestsSetupDialog(QDialog):
                 widget.setEnabled(retrain_ready)
         if hasattr(self, "retrain_button"):
             self.retrain_button.setToolTip(self._retrain_hint())
+        if self.care_area_page is not None:
+            self.care_area_page.update_access(self._care_area_issue(), self.wafer_aligned)
         self._refresh_module_buttons()
 
     def _refresh_external_wafer_context(self):
@@ -598,6 +665,7 @@ class TestsSetupDialog(QDialog):
         self.update_wafer_context(
             wafer_loaded=context.get("wafer_loaded", self.wafer_loaded),
             wafer_aligned=context.get("wafer_aligned", self.wafer_aligned),
+            stage_ready=context.get("stage_ready"),
             wafer_geometry_defined=context.get(
                 "wafer_geometry_defined", self.wafer_geometry_defined
             ),
@@ -1073,7 +1141,7 @@ class TestsSetupDialog(QDialog):
             area = wafer_coverage(rectangles, excluded)
             normalized_area = area / (pi / 4)
         else:
-            area = normalized_area = sum(w * h for _, _, w, h in rectangles)
+            area = normalized_area = die_coverage(rectangles, excluded)
         die_width, die_height = self.die_size_um
         test_map = self.orientation_maps.get(test.get("orientation")) or {}
         die_width = float(test_map.get("die_pitch_width") or die_width)
@@ -1245,12 +1313,16 @@ class TestsSetupDialog(QDialog):
                 "Oblique",
             )
             for channel_index, channel in enumerate(self.tests[index]["channels"]):
+                if incidence_angle != "Normal" and channel["imaging_mode"] == "EdgeField":
+                    channel["imaging_mode"] = "DarkField"
                 if channel.get("iris") not in iris_options(
                     pixel_size,
                     channel_index,
                     incidence_angle,
                 ):
                     channel["iris"] = "OPEN"
+            if incidence_angle != "Normal":
+                self.tests[index]["fourier"]["enforce_specular_block"] = False
             self._invalidate_nanopoint(index, all_data=key == "pixel_size")
             self._invalidate_np_image_care_areas(index)
         elif key in {
@@ -1261,7 +1333,7 @@ class TestsSetupDialog(QDialog):
         }:
             self._invalidate_nanopoint(index, all_data=False)
             self._invalidate_np_image_care_areas(index)
-        if optics_change_invalidates_fourier(key):
+        if optics_change_invalidates_fourier(key, self.tests[index]):
             self._invalidate_optics_training(index)
         if key == "focus_mode":
             self.tests[index]["light_trained"] = False
@@ -1436,18 +1508,14 @@ class TestsSetupDialog(QDialog):
         )
         self.rotate_test_button.setVisible(mismatch)
         self.rotate_test_button.setToolTip(f"Rotate wafer to {test['orientation']}")
-        for label in ("Fourier Filter\nTraining", "Light Training", "Care Areas"):
+        for label in ("Fourier Filter\nTraining", "Light Training"):
             button = self.module_buttons[label]
-            button.setEnabled(test_defined and not mismatch)
-            button.setToolTip("Rotate the wafer to the Test Orientation first." if mismatch else "")
-        care_ready = test_defined and (
-            self.wafer_type == "Blank" or (self._wafer_ready() and self.wafer_geometry_defined)
-        )
-        if not mismatch and not care_ready:
-            self.module_buttons["Care Areas"].setToolTip(
-                "Define a test first." if not test_defined
-                else "Load and align a patterned wafer with defined die geometry first."
-            )
+            blocked = mismatch and (self.wafer_loaded or label == "Light Training")
+            button.setEnabled(test_defined and not blocked)
+            button.setToolTip("Rotate the wafer to the Test Orientation first." if blocked else "")
+        care_issue = self._care_area_issue()
+        self.module_buttons["Care Areas"].setEnabled(not care_issue)
+        self.module_buttons["Care Areas"].setToolTip(care_issue)
         nanopoint_ready = (
             test_defined
             and self.wafer_type != "Blank"
@@ -1500,7 +1568,10 @@ class TestsSetupDialog(QDialog):
                     channel["iris"],
                 ),
             )
-            self.channel_table.setCellWidget(4, column, self._channel_combo(column - 1, "imaging_mode", ["DoubleDarkField", "DarkField", "BrightField"], channel["imaging_mode"]))
+            modes = _imaging_modes(column - 1, optics["incidence_angle"])
+            self.channel_table.setCellWidget(4, column, self._channel_combo(
+                column - 1, "imaging_mode", modes, channel["imaging_mode"]
+            ))
             fourier = self._channel_check(column - 1, "use_fourier_filter", channel["use_fourier_filter"])
             self.channel_table.setCellWidget(5, column, fourier)
         self._refresh_fourier_controls()
@@ -1562,7 +1633,7 @@ class TestsSetupDialog(QDialog):
             self._invalidate_light(self.tests[self.current_test])
             self._refresh_module_buttons()
         channel[key] = value
-        if optics_change_invalidates_fourier(key):
+        if optics_change_invalidates_fourier(key, self.tests[self.current_test]):
             self._invalidate_optics_training(self.current_test)
             if key == "iris":
                 self.workflow_hint.setText(IRIS_RETRAIN)
@@ -1866,7 +1937,11 @@ class TestsSetupDialog(QDialog):
             candidate = dict(test)
             if train_filter:
                 candidate["channels"] = deepcopy(test["channels"])
-                self._apply_fourier_training(candidate, train_fourier_state(state))
+                trained = train_fourier_state(
+                    state, test_optics=fourier_test_optics(test),
+                    grid=_training_grid(self._fourier_layout(test)),
+                )
+                self._apply_fourier_training(candidate, trained)
             if run_light:
                 light = normalized_light_training_state(candidate["light_training"])
                 errors = validate_light_training_state(
@@ -1894,23 +1969,27 @@ class TestsSetupDialog(QDialog):
             + ("\nNaturally filtered arrays skipped." if len(pending) < len(indexes) else ""),
         )
 
+    def _fourier_layout(self, test):
+        layout = dict(self.orientation_maps.get(test["orientation"], self.wafer_map) or {})
+        if self.wafer_type != "Blank":
+            layout.setdefault("die_pitch_width", self.die_size_um[0])
+            layout.setdefault("die_pitch_height", self.die_size_um[1])
+        return layout
+
     def _fourier_training(self):
         if self.pages.currentWidget() is not self.summary_page:
             return
         self._refresh_external_wafer_context()
-        if not self._require_test_orientation("Fourier Filter Training", self.current_test):
+        if self.wafer_loaded and not self._require_test_orientation("Fourier Filter Training", self.current_test):
             return
         test = self.tests[self.current_test]
         if test.get("mode") == "No Test":
             QMessageBox.warning(self, "Fourier Filter Training", "Define the current test before training the Fourier Filter.")
             return
-        layout = dict(self.orientation_maps.get(test["orientation"], self.wafer_map) or {})
-        if self.wafer_type != "Blank":
-            layout.setdefault("die_pitch_width", self.die_size_um[0])
-            layout.setdefault("die_pitch_height", self.die_size_um[1])
         dialog = FourierFilterTrainingDialog(
             test.get("fourier"),
-            wafer_map=layout,
+            wafer_map=self._fourier_layout(test),
+            test_optics=fourier_test_optics(test),
             orientation=test["orientation"],
             incidence_angle=test.get("inspection_optics", {}).get("incidence_angle", "Oblique"),
             test_name=test.get("name", f"Test {self.current_test + 1}"),
@@ -1928,7 +2007,10 @@ class TestsSetupDialog(QDialog):
         if dialog is None:
             return
         if result == QDialog.Accepted and dialog.result_state is not None:
-            self._apply_fourier_training(self.tests[self.current_test], deepcopy(dialog.result_state))
+            test = self.tests[self.current_test]
+            if dialog.result_state["options"]["use_test_optics"] and "numerical_aperture" in dialog.test_optics:
+                test["inspection_optics"]["numerical_aperture"] = dialog.test_optics["numerical_aperture"]
+            self._apply_fourier_training(test, deepcopy(dialog.result_state))
             self._mark_incomplete(self.current_test)
             self._populate_channels()
             self._refresh_module_buttons()
@@ -1966,6 +2048,7 @@ class TestsSetupDialog(QDialog):
         test["fourier"] = normalize_fourier_state(test.get("fourier"))
         test["fourier"]["trained"] = False
         test["fourier"]["analysis_valid"] = False
+        test["fourier"].pop("training_inputs", None)
         if not preserve_channels:
             for channel in test.get("channels", []):
                 channel["use_fourier_filter"] = False
@@ -2005,7 +2088,7 @@ class TestsSetupDialog(QDialog):
         self.tests[index]["care_areas"] = state
 
     def _sample_plan(self):
-        if self.fourier_page is not None:
+        if self.fourier_page is not None or self.care_area_page is not None:
             return
         if self.sample_plan_page is not None:
             self.sample_plan_page.setFocus()
@@ -2061,20 +2144,14 @@ class TestsSetupDialog(QDialog):
         return {}
 
     def _care_areas(self):
+        if self.pages.currentWidget() is not self.summary_page:
+            return
         self._refresh_external_wafer_context()
-        if not self._require_test_orientation("Care Areas", self.current_test):
+        issue = self._care_area_issue()
+        if issue:
+            QMessageBox.warning(self, "Care Areas", issue)
             return
         test = self.tests[self.current_test]
-        if self.wafer_type != "Blank" and not (self._wafer_ready() and self.wafer_geometry_defined):
-            QMessageBox.warning(
-                self,
-                "Care Areas",
-                "Load and align a patterned wafer and define die geometry before editing Care Areas.",
-            )
-            return
-        if test.get("mode") == "No Test":
-            QMessageBox.warning(self, "Care Areas", "Define the current test before editing Care Areas.")
-            return
         same_orientation = [
             item for item in self.tests
             if item.get("mode") != "No Test"
@@ -2091,11 +2168,27 @@ class TestsSetupDialog(QDialog):
             defect_data=self.defect_data,
             wafer_aligned=self.wafer_aligned,
             test_name=test.get("name", "Test 1"),
-            parent=self,
+            parent=self.pages,
+            embedded=True,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self.care_area_page = dialog
+        dialog.finished.connect(self._leave_care_areas)
+        self.pages.addWidget(dialog)
+        self.pages.setCurrentWidget(dialog)
+        dialog.canvas.setFocus()
+
+    def _leave_care_areas(self, result):
+        dialog = self.care_area_page
+        if dialog is None:
+            return
+        self.care_area_page = None
+        self.pages.setCurrentWidget(self.summary_page)
+        self.pages.removeWidget(dialog)
+        dialog.deleteLater()
+        self.module_buttons["Care Areas"].setFocus()
         if result != QDialog.Accepted or dialog.result_state is None:
             return
+        test = self.tests[self.current_test]
         self._update_care_areas(test, dialog.result_state)
         if dialog.overwrite_all:
             for other in self.tests:

@@ -56,8 +56,9 @@ class InspectionSetupProcessTests(unittest.TestCase):
             return dialog.result()
 
         page._add_test()
-        with patch.object(CareAreasDialog, "exec", entire):
-            page._care_areas()
+        page._care_areas()
+        self.assertIsInstance(page.care_area_page, CareAreasDialog)
+        entire(page.care_area_page)
         with patch.object(LightTrainingDialog, "exec", train):
             page._light_training()
         page._sample_plan()

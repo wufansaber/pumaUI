@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from random import Random
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from ..die_grid import InspectionGrid, wafer_care_area
+from ..die_grid import InspectionGrid, excluded_group, wafer_care_area
 from ...qt_compat import (
     QAbstractItemView,
     QApplication,
+    QBrush,
     QCheckBox,
     QColor,
     QComboBox,
@@ -31,6 +33,7 @@ from ...qt_compat import (
     QPen,
     QPixmap,
     QPushButton,
+    QScrollBar,
     QSlider,
     QSize,
     QSplitter,
@@ -694,9 +697,12 @@ class CareAreasDialog(QDialog):
         wafer_map=None,
         wafer_aligned=False,
         test_name="Test 1",
+        embedded=False,
         parent=None,
     ):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
         self.state = normalized_care_area_state(state)
         self.blank_wafer = self.state.get("coordinate_space") == "wafer"
         self.view_name = "Wafer View" if self.blank_wafer else "Die View"
@@ -728,23 +734,25 @@ class CareAreasDialog(QDialog):
         self._loading = False
         self.setWindowTitle("Care Areas")
         self.resize(1440, 860)
-        self.setMinimumSize(1100, 680)
         self.setStyleSheet(
             "QDialog { background: #cfcbc2; font-family: Arial; font-size: 10px; }"
-            "QPushButton { background: #e8e6dd; border: 1px solid #77736b; min-height: 26px; padding: 2px 7px; }"
+            "QFrame#pane QPushButton { min-width: 0px; min-height: 22px; padding: 2px 4px; }"
+            "QFrame#pane QPushButton::menu-indicator { width: 7px; right: 2px; }"
+            "QFrame#pane QComboBox { min-height: 20px; padding: 1px 2px; }"
             "QTableWidget { background: #f0efeb; gridline-color: #aaa69d; }"
             "QHeaderView::section { background: #dad7cf; border: 1px solid #9a968d; padding: 3px; }"
             "QFrame#pane { border: 1px solid #8c8982; background: #ddd9d0; }"
         )
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(0, 0, 0, 0)
         self.view_menu_bar = QMenuBar()
         view_menu = self.view_menu_bar.addMenu("View")
+        view_menu.addAction("Reset Wafermap Zoom", self._fit_die_view)
         wafermap_image_menu = view_menu.addMenu("Wafermap Image")
-        self.acquire_macro_action = wafermap_image_menu.addAction("Acquire")
         self.macro_view_action = wafermap_image_menu.addAction(
             "Toggle WaferMap Image"
         )
+        self.acquire_macro_action = wafermap_image_menu.addAction("Acquire")
         self.macro_view_action.setCheckable(True)
         self.macro_view_action.setChecked(False)
         self.macro_view_action.setEnabled(False)
@@ -753,12 +761,16 @@ class CareAreasDialog(QDialog):
         root.addWidget(self.view_menu_bar)
         self.panes = QSplitter(Qt.Horizontal)
         self.panes.addWidget(self._die_view())
+        self.panes.widget(0).setMinimumWidth(555)
         self.right_panes = QSplitter(Qt.Vertical)
+        self.right_panes.setMinimumWidth(425)
         self.right_panes.addWidget(self._groups_pane())
         self.right_panes.addWidget(self._sensitivity_pane())
-        self.right_panes.setSizes([520, 250])
+        self.right_panes.setChildrenCollapsible(False)
+        self.right_panes.setSizes([530, 470])
         self.panes.addWidget(self.right_panes)
-        self.panes.setSizes([820, 580])
+        self.panes.setChildrenCollapsible(False)
+        self.panes.setSizes([1280, 720])
         root.addWidget(self.panes, 1)
         footer = QHBoxLayout()
         self.info = QLabel(f"Select a Care Area type, then drag over the {self.view_name}.")
@@ -767,6 +779,7 @@ class CareAreasDialog(QDialog):
             self.info.setText(f"Skipped {skipped} defects with missing or out-of-die coordinates.")
         elif self.review_rows:
             self.info.setText("Use Review to mark defects. Scroll over a defect to zoom.")
+        self.info.setWordWrap(True)
         footer.addWidget(self.review_button)
         footer.addWidget(self.info, 1)
         self.overwrite_finish_button = QPushButton("Finish && Overwrite All Tests")
@@ -787,7 +800,9 @@ class CareAreasDialog(QDialog):
         pane.setObjectName("pane")
         layout = QVBoxLayout(pane)
         self.die_view_layout = layout
+        layout.setContentsMargins(4, 4, 4, 4)
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(3)
         toolbar.addWidget(QLabel(self.view_name))
         self.zoom_out_button = QPushButton("-")
         self.zoom_out_button.setAccessibleName("Zoom out")
@@ -837,10 +852,11 @@ class CareAreasDialog(QDialog):
         self.center_stage_button.clicked.connect(self._center_stage)
         toolbar.addWidget(self.center_stage_button)
         self.macro_view_button = QPushButton("MacroView")
-        macro_menu = QMenu(self.macro_view_button)
-        macro_menu.addAction(self.acquire_macro_action)
-        macro_menu.addAction(self.macro_view_action)
-        self.macro_view_button.setMenu(macro_menu)
+        self.macro_view_button.setCheckable(True)
+        self.macro_view_button.setEnabled(False)
+        self.macro_view_button.setToolTip("Toggle WaferMap Image (View > Wafermap Image > Acquire)")
+        self.macro_view_button.toggled.connect(self.macro_view_action.setChecked)
+        self.macro_view_action.toggled.connect(self.macro_view_button.setChecked)
         self.macro_view_button.setVisible(not self.blank_wafer)
         toolbar.addWidget(self.macro_view_button)
         self.measure_button = QPushButton("Measure")
@@ -928,7 +944,12 @@ class CareAreasDialog(QDialog):
             lambda: self.zoom.setValue(self.zoom.value() + 10)
         )
         self.fit_button.clicked.connect(self._fit_die_view)
-        layout.addWidget(self.canvas, 1)
+        viewport = QGridLayout()
+        viewport.setSpacing(0)
+        viewport.addWidget(self.canvas, 0, 0)
+        viewport.addWidget(self.canvas.horizontal_scroll, 1, 0)
+        viewport.addWidget(self.canvas.vertical_scroll, 0, 1)
+        layout.addLayout(viewport, 1)
         self.edit_care_area_panel = QFrame()
         self.edit_care_area_panel.setObjectName("pane")
         edit = QGridLayout(self.edit_care_area_panel)
@@ -1039,7 +1060,10 @@ class CareAreasDialog(QDialog):
         for label, handler in more_actions:
             if self.blank_wafer and label == "Image Display Window":
                 continue
-            more_menu.addAction(label, handler)
+            action = more_menu.addAction(label, handler)
+            if label == "Image Display Window":
+                self.image_display_action = action
+                action.setEnabled(False)
         self.more_button.setMenu(more_menu)
         self.group_header = QHBoxLayout()
         self.group_header.addWidget(QLabel(f"{self.test_name} - Care Area Groups"))
@@ -1048,7 +1072,7 @@ class CareAreasDialog(QDialog):
         layout.addLayout(self.group_header)
 
         self.group_command_grid = QGridLayout()
-        self.group_command_grid.setHorizontalSpacing(5)
+        self.group_command_grid.setHorizontalSpacing(3)
         self.group_command_grid.setVerticalSpacing(5)
         primary_actions = [
             ("CA", lambda: self._new_group("CA")),
@@ -1060,8 +1084,7 @@ class CareAreasDialog(QDialog):
         for column, (label, handler) in enumerate(primary_actions):
             button = QPushButton(label)
             button.setIcon(care_area_group_icon(label))
-            button.setIconSize(QSize(24, 24))
-            button.setMinimumHeight(38)
+            button.setIconSize(QSize(18, 18))
             if label == "Derived":
                 menu = QMenu(button)
                 self.grow_action = menu.addAction("Grow / Shrink", handler)
@@ -1072,7 +1095,8 @@ class CareAreasDialog(QDialog):
             else:
                 button.clicked.connect(handler)
             self.group_buttons[label] = button
-            self.group_command_grid.addWidget(button, 0, column)
+            start, span = [(0, 1), (1, 1), (2, 2), (4, 2), (6, 1)][column]
+            self.group_command_grid.addWidget(button, 0, start, 1, span)
 
         edit_actions = [
             ("Edit", self._edit_group),
@@ -1088,10 +1112,9 @@ class CareAreasDialog(QDialog):
             button = QPushButton("" if icon_only else label)
             if label != "Register":
                 button.setIcon(care_area_command_icon(label))
-                button.setIconSize(QSize(22, 22))
+                button.setIconSize(QSize(18, 18))
             button.setAccessibleName(label)
             button.setToolTip(label)
-            button.setMinimumHeight(38)
             if label == "Paste":
                 button.setEnabled(False)
             button.clicked.connect(handler)
@@ -1101,18 +1124,16 @@ class CareAreasDialog(QDialog):
         self.promote_button.setAccessibleName("Promote")
         self.promote_button.setToolTip("Promote selected Care Area Group")
         self.promote_button.setIcon(care_area_command_icon("Promote"))
-        self.promote_button.setIconSize(QSize(24, 24))
-        self.promote_button.setFixedWidth(38)
-        self.promote_button.setMinimumHeight(38)
+        self.promote_button.setIconSize(QSize(18, 18))
+        self.promote_button.setFixedWidth(28)
         self.promote_button.clicked.connect(lambda: self._move_group(-1))
         self.group_command_grid.addWidget(self.promote_button, 0, 7)
         self.demote_button = QPushButton("")
         self.demote_button.setAccessibleName("Demote")
         self.demote_button.setToolTip("Demote selected Care Area Group")
         self.demote_button.setIcon(care_area_command_icon("Demote"))
-        self.demote_button.setIconSize(QSize(24, 24))
-        self.demote_button.setFixedWidth(38)
-        self.demote_button.setMinimumHeight(38)
+        self.demote_button.setIconSize(QSize(18, 18))
+        self.demote_button.setFixedWidth(28)
         self.demote_button.clicked.connect(lambda: self._move_group(1))
         self.group_command_grid.addWidget(self.demote_button, 1, 7)
         layout.addLayout(self.group_command_grid)
@@ -1193,6 +1214,7 @@ class CareAreasDialog(QDialog):
         if not hasattr(self, "start_area_button"):
             return
         has_group = 0 <= self.active_group < len(self.state["groups"])
+        self.edit_care_area_panel.setVisible(has_group and self.grow_shrink_editor is None)
         area_count = (
             len(self.state["groups"][self.active_group].get("areas", []))
             if has_group
@@ -1240,10 +1262,15 @@ class CareAreasDialog(QDialog):
 
     def _set_image_visibility(self, visible):
         self.canvas.show_image = bool(visible)
+        if not visible:
+            self.macro_view_action.setChecked(False)
         self.canvas.update()
 
     def _toggle_macro_image(self, visible):
+        if visible:
+            self.show_image_action.setChecked(True)
         self.canvas.macro_image_visible = bool(visible and self.canvas.image_acquired)
+        self.canvas.sync_scrollbars()
         self.canvas.update()
         self.info.setText(
             "WaferMap image displayed in MacroView."
@@ -1252,10 +1279,7 @@ class CareAreasDialog(QDialog):
         )
 
     def _open_image_display(self):
-        if not self.canvas.image_acquired:
-            self._acquire()
-            return
-        self.macro_view_action.setChecked(not self.macro_view_action.isChecked())
+        self.macro_view_action.trigger()
 
     def _stage_moved(self, position):
         if self.blank_wafer:
@@ -1439,12 +1463,16 @@ class CareAreasDialog(QDialog):
         sensitivity_layout.setContentsMargins(0, 0, 0, 0)
         sensitivity_layout.addWidget(QLabel("Sensitivity"))
         buttons = QHBoxLayout()
+        buttons.addWidget(QLabel("Threshold"))
         for label, handler in [
-            ("New Threshold", self._add_threshold),
-            ("Edit Threshold", self._edit_threshold),
-            ("Delete Threshold", self._delete_threshold),
+            ("New", self._add_threshold),
+            ("Edit", self._edit_threshold),
+            ("Delete", self._delete_threshold),
         ]:
+            if label == "Delete":
+                buttons.addStretch()
             button = QPushButton(label)
+            button.setAccessibleName(f"{label} Threshold")
             button.clicked.connect(handler)
             buttons.addWidget(button)
         sensitivity_layout.addLayout(buttons)
@@ -2285,7 +2313,10 @@ class CareAreasDialog(QDialog):
         dialog = CareAreaOptionsDialog(self.state, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
-            self.state["selected_die"] = [dialog.die_x.value(), dialog.die_y.value()]
+            selected_die = [dialog.die_x.value(), dialog.die_y.value()]
+            if selected_die != self.state["selected_die"]:
+                self.clear_macro_image()
+                self.state["selected_die"] = selected_die
             self.state["border"] = {"x": dialog.border_x.value(), "y": dialog.border_y.value()}
             self.state["image_opacity"] = dialog.opacity.value()
             self.state["always_use_default_expansion_order"] = dialog.always_default.isChecked()
@@ -2297,6 +2328,7 @@ class CareAreasDialog(QDialog):
         if rows:
             self.active_group = rows[0].row()
             self.canvas.active_group = self.active_group
+            self._update_edit_controls()
             self.canvas.update()
 
     def _group_item_changed(self, item):
@@ -2391,9 +2423,35 @@ class CareAreasDialog(QDialog):
             self.state["groups"][index]["threshold"] = value
             self.changed = True
 
+    def update_access(self, issue, aligned):
+        self.wafer_aligned = aligned
+        if issue:
+            self.clear_macro_image()
+            self.info.setText(issue)
+        elif not self.panes.isEnabled():
+            self.info.setText(f"{self.view_name} ready.")
+        self.panes.setEnabled(not issue)
+        self.acquire_macro_action.setEnabled(not issue and not self.blank_wafer)
+        self.finish_button.setEnabled(not issue)
+        self.overwrite_finish_button.setEnabled(not issue and self.can_overwrite)
+        self.review_button.setEnabled(not issue and aligned and bool(self.review_rows))
+
+    def clear_macro_image(self):
+        self.macro_view_action.setChecked(False)
+        self.macro_view_action.setEnabled(False)
+        self.macro_view_button.setEnabled(False)
+        if not self.blank_wafer:
+            self.image_display_action.setEnabled(False)
+        self.canvas.image_acquired = False
+        self.canvas.macro_image = QPixmap()
+
     def _acquire(self):
+        if self.blank_wafer or not self.isEnabled():
+            return
+        self.canvas.macro_image = self.canvas.build_macro_image()
         self.canvas.image_acquired = True
-        self.canvas.macro_image_visible = True
+        self.macro_view_button.setEnabled(True)
+        self.image_display_action.setEnabled(True)
         self.macro_view_action.setEnabled(True)
         self.macro_view_action.setChecked(True)
         self.canvas.update()
@@ -2409,6 +2467,7 @@ class CareAreasDialog(QDialog):
             self.groups.setItem(row, 0, QTableWidgetItem(group["name"]))
             threshold = QComboBox()
             threshold.addItems(names)
+            threshold.setMinimumWidth(72)
             threshold.setCurrentText(group.get("threshold", names[0]))
             threshold.currentTextChanged.connect(
                 lambda value, index=row: self._set_group_threshold(index, value)
@@ -2423,8 +2482,6 @@ class CareAreasDialog(QDialog):
             shown.setCheckState(Qt.Checked if group.get("show", True) else Qt.Unchecked)
             self.groups.setItem(row, 5, shown)
             self.groups.setItem(row, 6, QTableWidgetItem(str(len(group.get("areas", [])))))
-        self._loading = False
-        self._loading = True
         self.advanced_groups.setRowCount(len(self.state["groups"]))
         for row, group in enumerate(self.state["groups"]):
             self.advanced_groups.setItem(row, 0, QTableWidgetItem(group["name"]))
@@ -2520,8 +2577,13 @@ class CareAreaCanvas(QWidget):
         self.history = []
         self.redo_stack = []
         self.die_image = self._build_simulated_die_image(1200, 1200)
-        self.macro_image = self._build_simulated_macro_image(900, 900)
-        self.setMinimumSize(460, 460)
+        self.macro_image = QPixmap()
+        self.setMinimumSize(240, 160)
+        self.horizontal_scroll = QScrollBar(Qt.Horizontal, self)
+        self.vertical_scroll = QScrollBar(Qt.Vertical, self)
+        for bar in (self.horizontal_scroll, self.vertical_scroll):
+            bar.setRange(0, 0)
+            bar.valueChanged.connect(self._scroll_view)
 
     @staticmethod
     def _build_simulated_die_image(width, height):
@@ -2604,33 +2666,64 @@ class CareAreaCanvas(QWidget):
         painter.end()
         return image
 
-    @staticmethod
-    def _build_simulated_macro_image(width, height):
-        image = QPixmap(width, height)
-        image.fill(QColor("#1c282c"))
-        painter = QPainter(image)
-        for row in range(8):
-            for column in range(8):
-                left = 18 + column * 108
-                top = 18 + row * 108
-                base = 42 + ((row * 13 + column * 17) % 25)
-                painter.fillRect(left, top, 94, 94, QColor(base, base + 17, base + 20))
-                painter.setPen(QPen(QColor("#8ea6a5"), 1))
-                for offset in range(8, 90, 12):
-                    painter.drawLine(left + 5, top + offset, left + 89, top + offset)
-                painter.setPen(QPen(QColor("#c4d0ca"), 2))
-                painter.drawLine(left + 47, top + 18, left + 47, top + 76)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#e4ece6"), 3))
-        painter.drawEllipse(6, 6, width - 12, height - 12)
-        painter.end()
-        return image
+    def build_macro_image(self):
+        # Simulate scattered light from edges of the same die shown in live view.
+        width_um, height_um = self.state["die_size_um"]
+        scale = 384 / max(width_um, height_um, 1)
+        width, height = (max(2, round(size * scale)) for size in (width_um, height_um))
+        image = self.die_image.scaled(width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).toImage()
+        noise = Random(str(self.state["selected_die"]))
+        previous = None
+        for y in range(height):
+            row = [image.pixelColor(x, y).green() for x in range(width)]
+            for x, value in enumerate(row):
+                edge = abs(value - row[max(0, x - 1)]) + abs(value - (previous or row)[x])
+                intensity = min(255, round((value * 0.25 + 3 * edge) * noise.uniform(0.5, 1.5)))
+                image.setPixel(x, y, 0xff000000 | intensity * 0x010101)
+            previous = row
+        return QPixmap.fromImage(image)
+
+    def _view_size(self):
+        width, height = self.width(), self.height()
+        if self.state.get("coordinate_space") == "wafer":
+            width = height = min(width, height)
+        elif self.macro_image_visible:
+            fitted = self.macro_image.size().scaled(self.size(), Qt.KeepAspectRatio)
+            width, height = fitted.width(), fitted.height()
+        return max(1, width * self.zoom), max(1, height * self.zoom)
+
+    def sync_scrollbars(self):
+        center_point = []
+        for bar, center, extent, visible in zip(
+            (self.horizontal_scroll, self.vertical_scroll), self.view_center,
+            self._view_size(), (self.width(), self.height())
+        ):
+            bar.blockSignals(True)
+            bar.setRange(0, max(0, round(extent - visible)))
+            bar.setPageStep(visible)
+            # Keep subpixel precision when wheel zoom is anchored on a defect.
+            edge = min(0.5, visible / (2 * extent))
+            center = min(1 - edge, max(edge, center))
+            center_point.append(center)
+            bar.setValue(round(center * extent - visible / 2))
+            bar.blockSignals(False)
+        self.view_center = tuple(center_point)
+        self.update()
+
+    def _scroll_view(self):
+        self.view_center = tuple(
+            (bar.value() + bar.pageStep() / 2) / extent if bar.maximum() else 0.5
+            for bar, extent in zip((self.horizontal_scroll, self.vertical_scroll), self._view_size())
+        )
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_scrollbars()
 
     def set_zoom(self, value):
         self.zoom = value / 100.0
-        if self.zoom <= 1.0:
-            self.view_center = (0.5, 0.5)
-        self.update()
+        self.sync_scrollbars()
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -2639,21 +2732,16 @@ class CareAreaCanvas(QWidget):
         pos = event.position() if hasattr(event, "position") else event.pos()
         anchor = self._from_view(pos.x(), pos.y())
         self.on_zoom(round(self.zoom * (125 if delta > 0 else 80)))
-        if self.zoom > 1:
-            after = self._from_view(pos.x(), pos.y())
-            edge = 0.5 / self.zoom
-            self.view_center = tuple(
-                min(1 - edge, max(edge, center + before - now))
-                for center, before, now in zip(self.view_center, anchor, after)
-            )
-            self.update()
+        after = self._from_view(pos.x(), pos.y())
+        self.view_center = tuple(
+            center + before - now
+            for center, before, now in zip(self.view_center, anchor, after)
+        )
+        self.sync_scrollbars()
         event.accept()
 
     def _view_geometry(self):
-        width = max(1.0, self.width() * self.zoom)
-        height = max(1.0, self.height() * self.zoom)
-        if self.state.get("coordinate_space") == "wafer":
-            width = height = min(width, height)
+        width, height = self._view_size()
         return (
             self.width() / 2 - self.view_center[0] * width,
             self.height() / 2 - self.view_center[1] * height,
@@ -2693,13 +2781,11 @@ class CareAreaCanvas(QWidget):
 
     def mousePressEvent(self, event):
         pos = event.position() if hasattr(event, "position") else event.pos()
-        if (
-            event.modifiers() & Qt.ShiftModifier
-            and self.image_acquired
-            and self.macro_image_visible
-        ):
-            position = self._from_view(pos.x(), pos.y())
-            self.set_stage_position(*position)
+        if event.modifiers() & Qt.ShiftModifier:
+            if (event.button() == Qt.LeftButton and self.image_acquired
+                    and self.macro_image_visible and self.show_image
+                    and QRectF(*self._view_geometry()).contains(pos)):
+                self.set_stage_position(*self._from_view(pos.x(), pos.y()))
             return
         if self.measurement_enabled:
             self.start = (pos.x(), pos.y())
@@ -2784,7 +2870,7 @@ class CareAreaCanvas(QWidget):
             macro_visible = (
                 self.show_image and self.image_acquired and self.macro_image_visible
             )
-            painter.fillRect(self.rect(), QColor("#71848b"))
+            painter.fillRect(self.rect(), QColor("#646464" if macro_visible else "#71848b"))
             view_left, view_top, view_width, view_height = self._view_geometry()
             if self.state.get("coordinate_space") == "wafer":
                 outline = QPainterPath()
@@ -2815,6 +2901,7 @@ class CareAreaCanvas(QWidget):
                     int(view_width),
                     int(view_height),
                 )
+            if not macro_visible and self.state.get("coordinate_space") != "wafer":
                 grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
                 grid_color.setAlpha(100 if self.show_image else 255)
                 painter.setPen(QPen(grid_color, 1))
@@ -2831,7 +2918,6 @@ class CareAreaCanvas(QWidget):
                 color = QColor(GROUP_COLORS[index % len(GROUP_COLORS)])
                 opacity = max(0, min(100, int(self.state.get("care_area_opacity", 65))))
                 color.setAlpha(int(255 * opacity / 100) if index == self.active_group else int(160 * opacity / 100))
-                painter.setBrush(color)
                 painter.setPen(
                     QPen(
                         QColor(GROUP_COLORS[index % len(GROUP_COLORS)]),
@@ -2839,6 +2925,8 @@ class CareAreaCanvas(QWidget):
                     )
                 )
                 for area in group.get("areas", []):
+                    excluded = excluded_group(group) or "DCA" in area[4:]
+                    painter.setBrush(QBrush(color, Qt.BDiagPattern if excluded else Qt.SolidPattern))
                     x, y, width, height = area[:4]
                     left, top = self._to_view(x, y)
                     right, bottom = self._to_view(x + width, y + height)
@@ -2894,11 +2982,13 @@ class CareAreaCanvas(QWidget):
                     else:
                         painter.drawLine(cx - 5, cy, cx + 5, cy)
                         painter.drawLine(cx, cy - 5, cx, cy + 5)
-            if self.stage_position is not None:
-                x, y = self._to_view(*self.stage_position)
+            if self.stage_position is not None or self.state.get("coordinate_space") != "wafer":
+                x, y = self._to_view(*(self.stage_position or (0.5, 0.5)))
                 x = int(x)
                 y = int(y)
-                painter.setPen(QPen(QColor("#20df5b"), 2))
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor("#f04435"), 1))
+                painter.drawEllipse(x - 7, y - 7, 14, 14)
                 painter.drawLine(x - 12, y, x + 12, y)
                 painter.drawLine(x, y - 12, x, y + 12)
             if self.show_rulers:

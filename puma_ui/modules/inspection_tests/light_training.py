@@ -139,9 +139,9 @@ def _intersects(first, second) -> bool:
 
 
 def _training_rectangles(care_areas, group):
-    if care_areas.get("coordinate_space") == "wafer":
-        return care_rectangles({"care_areas": {"coordinate_space": "wafer", "groups": [group]}})[0]
-    return group.get("areas") or []
+    return care_rectangles({"care_areas": {
+        "coordinate_space": care_areas.get("coordinate_space"), "groups": [group],
+    }})[0]
 
 
 def eligible_light_training_groups(care_areas) -> list[str]:
@@ -196,9 +196,9 @@ def validate_light_training_state(
                     far_y = max(abs(y - 0.5), abs(y + height - 0.5))
                     if hypot(far_x, far_y) > 0.5:
                         errors.append("PILO Noise Box must remain inside the wafer")
-                    excluded = care_rectangles({"care_areas": care_areas})[1]
-                    if any(_intersects(rect, state["noise_box"]) for rect in excluded):
-                        errors.append("PILO Noise Box overlaps an excluded area")
+                excluded = care_rectangles({"care_areas": care_areas})[1]
+                if any(_intersects(rect, state["noise_box"]) for rect in excluded):
+                    errors.append("PILO Noise Box overlaps an excluded area")
                 group_name = state.get("noise_box_group", "")
                 eligible = eligible_light_training_groups(care_areas)
                 if not group_name and len(eligible) == 1:

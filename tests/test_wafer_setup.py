@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from puma_ui.qt_compat import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -707,7 +708,7 @@ class WaferSetupTests(unittest.TestCase):
         self.assertFalse(window.apply_optics_button.isEnabled())
         self.assertTrue(window.engage_optics_button.isHidden())
         self.assertFalse(window.illumination_spin.isEnabled())
-        self.assertTrue(window.wafermap_image_button.isEnabled())
+        self.assertFalse(window.wafermap_image_button.isEnabled())
         self.assertTrue(window.rotate_wafer_button.isEnabled())
 
         original_aperture = window.optics_applied_settings["aperture"]
@@ -930,6 +931,7 @@ class WaferSetupTests(unittest.TestCase):
 
     def test_recipe_overview_test_headings_open_specific_modules(self):
         window = PumaMainWindow()
+        window.current_recipe["wafer_map"] = {"die_pattern_defined": True}
         window.wafer_runtime_state["wafer_loaded"] = True
         window.wafer_runtime_state["wafer_aligned"] = True
         with patch.object(window, "open_tests_setup") as open_tests:
@@ -950,6 +952,7 @@ class WaferSetupTests(unittest.TestCase):
         second = default_test(2)
         second["name"] = "Edge Scan"
         second["inspection_optics"]["pixel_size"] = "sL990"
+        recipe["wafer_map"] = {"die_pattern_defined": True}
         recipe["tests"] = [first, second]
         window.selected_test_index = 1
         window.wafer_runtime_state["wafer_loaded"] = True
@@ -1390,8 +1393,8 @@ class WaferSetupTests(unittest.TestCase):
         recipe["tests"] = [test]
         window._set_current_recipe(recipe)
 
-        self.assertTrue(window.wafermap_image_acquired)
-        self.assertTrue(window.wafermap_image_button.isEnabled())
+        self.assertFalse(window.wafermap_image_acquired)
+        self.assertFalse(window.wafermap_image_button.isEnabled())
         self.assertEqual(window.die_layout_labels["Die Width"].text(), "4321.500 um")
         self.assertEqual(window.die_layout_labels["Die Height"].text(), "8765.400 um")
         self.assertEqual(window.die_layout_labels["Street Size"].text(), "88.200 um x 91.300 um")
@@ -1562,6 +1565,7 @@ class WaferSetupTests(unittest.TestCase):
 
         window.wafer_runtime_state["wafer_loaded"] = True
         window.wafer_runtime_state["wafer_aligned"] = True
+        window.current_recipe["wafer_map"] = {"die_pattern_defined": True}
         with patch.object(window, "open_alignment_menu") as open_alignment, \
                 patch.object(window, "open_wafer_map") as open_map, \
                 patch.object(window, "open_tests_setup") as open_tests:
@@ -3267,9 +3271,10 @@ class WaferSetupTests(unittest.TestCase):
             care._finish(False)
             return care.result()
 
-        with patch.object(CareAreasDialog, "exec", edit), patch.object(ReviewWorkspace, "exec", mark), \
+        with patch.object(ReviewWorkspace, "exec", mark), \
                 patch.object(HotSpotInstructionsDialog, "exec", return_value=QDialog.Accepted):
             tests._care_areas()
+            edit(tests.care_area_page)
         tests.tests[1]["light_trained"] = True
         tests.tests[1]["fourier_trained"] = True
 
@@ -3706,8 +3711,8 @@ class WaferSetupTests(unittest.TestCase):
             "CA": (0, 0),
             "DCA": (0, 1),
             "ACA": (0, 2),
-            "Derived": (0, 3),
-            "Entire Die": (0, 4),
+            "Derived": (0, 4),
+            "Entire Die": (0, 6),
             "Edit": (1, 0),
             "Delete": (1, 1),
             "Cut": (1, 2),
@@ -3770,15 +3775,16 @@ class WaferSetupTests(unittest.TestCase):
         )
         self.assertEqual(
             [action.text() for action in wafermap_action.menu().actions()],
-            ["Acquire", "Toggle WaferMap Image"],
+            ["Toggle WaferMap Image", "Acquire"],
         )
         care.acquire_macro_action.trigger()
         self.assertTrue(care.macro_view_action.isEnabled())
         self.assertTrue(care.canvas.image_acquired)
         self.assertTrue(care.canvas.macro_image_visible)
         target = care.canvas.rect().center()
-        target.setX(int(care.canvas.width() * 0.72))
-        target.setY(int(care.canvas.height() * 0.31))
+        x, y = care.canvas._to_view(.72, .31)
+        target.setX(round(x))
+        target.setY(round(y))
         expected_position = care.canvas._from_view(target.x(), target.y())
         QTest.mouseClick(care.canvas, Qt.LeftButton, Qt.ShiftModifier, target)
         self.assertAlmostEqual(
@@ -3819,7 +3825,7 @@ class WaferSetupTests(unittest.TestCase):
             wafer_aligned=False,
             wafer_geometry_defined=True,
         )
-        self.assertTrue(tests.module_buttons["Care Areas"].isEnabled())
+        self.assertFalse(tests.module_buttons["Care Areas"].isEnabled())
         with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning:
             tests._care_areas()
         warning.assert_called_once()
@@ -4304,7 +4310,7 @@ class WaferSetupTests(unittest.TestCase):
         dialog = CareAreasDialog()
         canvas = dialog.canvas
         self.assertFalse(canvas.die_image.isNull())
-        self.assertFalse(canvas.macro_image.isNull())
+        self.assertTrue(canvas.macro_image.isNull())
         die_pixels = canvas.die_image.toImage()
         samples = {
             die_pixels.pixelColor(x, y).name()
@@ -4323,8 +4329,8 @@ class WaferSetupTests(unittest.TestCase):
         self.assertNotEqual(live, hidden)
 
         canvas.show_image = True
-        canvas.image_acquired = True
-        canvas.macro_image_visible = True
+        dialog.acquire_macro_action.trigger()
+        self.assertFalse(canvas.macro_image.isNull())
         canvas.update()
         QApplication.processEvents()
         macro = canvas.grab().toImage().pixelColor(160, 130).name()
@@ -5802,18 +5808,156 @@ EndOfFile;
         )
         self.assertTrue(dialog.matrix.cellWidget(group_row, 1).isEnabled())
 
-    def test_fourier_box_page_opens_and_advanced_options_store_each_channel_deck(self):
+    def test_fourier_advanced_uses_one_deck_and_preserves_mixed_legacy_settings(self):
         box_page = FourierBoxDialog([])
         self.assertEqual(box_page.table.columnCount(), 5)
 
         advanced = AdvancedFourierOptionsDialog({
             "decks": {"1": "DECK 0", "2": "DECK 1", "3": "DECK 2"}
         })
+        self.assertEqual(len(advanced.findChildren(QCheckBox)), 3)
+        self.assertEqual(len(advanced.findChildren(QComboBox)), 1)
+        self.assertEqual(advanced.deck.currentIndex(), -1)
         advanced._accept()
         self.assertEqual(
             advanced.result_options["decks"],
             {"1": "DECK 0", "2": "DECK 1", "3": "DECK 2"},
         )
+        common = AdvancedFourierOptionsDialog(advanced.result_options)
+        common.deck.setCurrentText("DECK 0")
+        common._accept()
+        self.assertEqual(common.result_options["decks"], dict.fromkeys("123", "DECK 0"))
+
+    def test_fourier_advanced_cancel_save_and_reopen_before_training(self):
+        page = TestsSetupDialog([default_test(1)])
+        self.addCleanup(page.deleteLater)
+        page._fourier_training()
+        editor = page.fourier_page
+        original = deepcopy(editor.state)
+        def edit(dialog):
+            self.assertEqual(dialog.deck.currentText(), "DECK 0")
+            dialog.deck.setCurrentText("DECK 1")
+            dialog.force_training.setChecked(True)
+            dialog.user_plan.setChecked(True)
+            dialog.use_test_optics.setChecked(True)
+            if commit:
+                dialog._accept()
+            else:
+                dialog.reject()
+            return dialog.result()
+        with patch.object(AdvancedFourierOptionsDialog, "exec", edit):
+            commit = False
+            editor._advanced()
+            self.assertEqual(editor.state, original)
+            self.assertFalse(editor.changed)
+            commit = True
+            editor._advanced()
+        self.assertTrue(editor.end_button.isEnabled())
+        editor.end_button.click()
+        self.assertFalse(page.tests[0]["fourier_trained"])
+        page._fourier_training()
+        reopened = AdvancedFourierOptionsDialog(page.fourier_page.state["options"])
+        self.assertEqual(reopened.deck.currentText(), "DECK 1")
+        self.assertTrue(all(check.isChecked() for check in reopened.findChildren(QCheckBox)))
+
+    def test_care_area_button_tracks_wafer_alignment_geometry_and_test(self):
+        page = TestsSetupDialog([default_test(1)])
+        self.addCleanup(page.deleteLater)
+        button = page.module_buttons["Care Areas"]
+        for loaded, aligned, geometry in ((False, True, True), (True, False, True), (True, True, False)):
+            page.update_wafer_context(wafer_loaded=loaded, wafer_aligned=aligned,
+                                      wafer_geometry_defined=geometry)
+            self.assertFalse(button.isEnabled())
+            self.assertTrue(button.toolTip())
+            button.click()
+        self.assertIsNone(page.care_area_page)
+        page.update_wafer_context(wafer_loaded=True, wafer_aligned=True, wafer_geometry_defined=True)
+        self.assertTrue(button.isEnabled())
+        self.assertFalse(button.toolTip())
+        button.click()
+        self.assertIsNotNone(page.care_area_page)
+        page.care_area_page.reject()
+        page.tests[0]["mode"] = "No Test"
+        page._refresh_module_buttons()
+        self.assertFalse(button.isEnabled())
+
+    def test_fourier_offline_rod_editor_and_normal_imaging_modes(self):
+        from puma_ui.modules.inspection_tests.fourier import train_fourier_state
+
+        test = default_test(1)
+        test["care_areas"]["groups"] = [dict(name="Region", kind="CA", areas=[[.1, .1, .2, .2]])]
+        test["inspection_optics"]["incidence_angle"] = "Normal"
+        test["fourier"]["boxes"] = [dict(x=.1, y=.1, width=.2, height=.2, channels=[1, 2, 3])]
+        test["fourier"] = train_fourier_state(test["fourier"], test_optics=test["inspection_optics"])
+        test["fourier_trained"] = True
+        page = TestsSetupDialog([test], wafer_loaded=False)
+        self.addCleanup(page.deleteLater)
+        self.assertGreaterEqual(page.channel_table.cellWidget(4, 3).findText("EdgeField"), 0)
+        self.assertEqual(page.channel_table.cellWidget(4, 1).findText("EdgeField"), -1)
+        self.assertFalse(page.module_buttons["Care Areas"].isEnabled())
+        with patch.object(QDialog, "exec", side_effect=AssertionError("Offline editor opened")), \
+                patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning:
+            page._care_areas()
+        warning.assert_called_once()
+        page._fourier_training()
+        training = page.fourier_page
+        training.rod_button.click()
+        editor = training.rod_page
+        editor.enforce_specular.click()
+        editor.numerical_aperture.setValue(.8)
+        editor._finish()
+        training._end()
+        self.assertEqual(page.tests[0]["fourier"]["rod_na"], .8)
+        self.assertTrue(page.tests[0]["fourier"]["enforce_specular_block"])
+        page.channel_table.cellWidget(4, 3).setCurrentText("EdgeField")
+        self.assertFalse(page.tests[0]["fourier"]["trained"])
+        page._set_value(0, "incidence_angle", "Oblique")
+        self.assertFalse(page.tests[0]["fourier"]["enforce_specular_block"])
+        self.assertEqual(page.tests[0]["channels"][2]["imaging_mode"], "DarkField")
+
+    def test_fourier_advanced_inputs_match_for_interactive_and_batch_training(self):
+        test = default_test(1)
+        test["inspection_optics"].update(numerical_aperture=.75, aperture=60)
+        state = test["fourier"]
+        state["training_die"] = [1, -1]
+        state["options"].update(user_plan=True, naturally_filtered=True, force_training=True,
+                                use_test_optics=True, deck="DECK 1")
+        state["boxes"] = [dict(x=.1, y=.1, width=.2, height=.2, channels=[1, 2, 3])]
+        page = TestsSetupDialog([test], wafer_loaded=True, wafer_aligned=True)
+        self.addCleanup(page.deleteLater)
+        page._fourier_training()
+        editor = page.fourier_page
+        editor._train()
+        editor.training_progress.accept()
+        editor._complete_training_step()
+        editor._end()
+        trained = deepcopy(page.tests[0]["fourier"])
+        self.assertEqual(trained["training_inputs"]["die"], [1, -1])
+        self.assertEqual(trained["training_inputs"]["optics"]["numerical_aperture"], .75)
+        # DECK 1 is preferred for positive positions. The negative trough is below its lower limit.
+        self.assertEqual([r["deck"] for r in trained["rods"] if r["enabled"]], [1, 2] * 3)
+        page.retrain_fourier.setChecked(True)
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
+            page._retrain()
+        self.assertEqual(page.tests[0]["fourier"], trained)
+        page._set_value(0, "numerical_aperture", .8)
+        self.assertFalse(page.tests[0]["fourier_trained"])
+        self.assertFalse(page.channel_table.cellWidget(5, 1).isEnabled())
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
+            page._retrain()
+        self.assertTrue(page.tests[0]["fourier_trained"])
+        page._set_value(0, "aperture", 50)
+        self.assertFalse(page.tests[0]["fourier"]["trained"])
+        page.tests[0]["fourier"]["options"].update(user_plan=False, use_test_optics=False)
+        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
+            page._retrain()
+        default = page.tests[0]["fourier"]
+        self.assertEqual(default["training_inputs"], {"die": [0, 0], "optics": {}})
+        self.assertEqual(default["training_die"], [1, -1])
+        self.assertNotEqual(default["rods"], trained["rods"])
+        page._set_value(0, "aperture", 40)
+        page._set_value(0, "numerical_aperture", .7)
+        self.assertTrue(page.tests[0]["fourier_trained"])
 
     def test_blank_wafer_test_setup_does_not_require_alignment_or_wafermap(self):
         with tempfile.TemporaryDirectory() as temp_dir:

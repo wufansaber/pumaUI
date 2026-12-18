@@ -73,7 +73,6 @@ class ManualEntryGateTests(unittest.TestCase):
             "Alarm": self.window.alarm_button,
             "Run One Wafer": self.window.run_wafer_button,
             "Review Wafer": self.window.review_wafer_button,
-            "Wafermap Image": self.window.wafermap_image_button,
             "Wafermap Zoom": self.window.wafermap_zoom_button,
             "Rotate Wafer": self.window.rotate_wafer_button,
         }
@@ -225,7 +224,7 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertTrue(self.window._tests_setup_ready)
         close_workspace_page(self.window, "End")
 
-    def test_completed_alignment_and_map_unlock_test_development_tools(self):
+    def test_completed_setup_allows_offline_tests_but_care_areas_need_a_wafer(self):
         self._wafer_ready()
         self.recipe["tests"] = [default_test(1)]
         self.window._set_current_recipe(self.recipe)
@@ -238,15 +237,37 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertTrue(opened.wafer_loaded)
         self.assertTrue(opened.wafer_aligned)
         self.assertTrue(opened.wafer_geometry_defined)
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.CareAreasDialog") as care_dialog,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            care_dialog.return_value.exec.return_value = 0
-            opened._care_areas()
-        warning.assert_not_called()
-        care_dialog.assert_called_once()
+        button = opened.module_buttons["Care Areas"]
+        self.assertFalse(button.isEnabled())
+        self.window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=False)
+        self.window._refresh_wafer_status()
+        self.assertFalse(button.isEnabled())
+        self.window.wafer_runtime_state.update(wafer_aligned=True)
+        self.window._refresh_wafer_status()
+        self.assertTrue(button.isEnabled())
+        opened._care_areas()
+        self.assertIsNotNone(opened.care_area_page)
+        self.assertIs(opened.pages.currentWidget(), opened.care_area_page)
+        opened.care_area_page.reject()
+        self.window.wafer_runtime_state.update(wafer_loaded=False, wafer_aligned=False)
+        self.window._refresh_wafer_status()
+        self.assertFalse(button.isEnabled())
         close_workspace_page(self.window, "End")
+
+    def test_care_area_shortcuts_require_die_values(self):
+        self._wafer_ready()
+        self.window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True)
+        self.window.current_recipe["wafer_map"] = {}
+        self.window._refresh_care_area_action()
+        self.assertFalse(self.window.edit_care_areas_action.isEnabled())
+        self.assertFalse(self.window.open_tests_setup(initial_module="care_areas"))
+        with patch.object(self.window, "open_tests_setup") as open_tests:
+            self.window.overview_action_labels["Care Areas"].activate()
+            open_tests.assert_not_called()
+        self.assertIn("Die Values", self.window.statusBar().currentMessage())
+        self.window.current_recipe["wafer_map"] = {"die_pattern_defined": True}
+        self.window._refresh_care_area_action()
+        self.assertTrue(self.window.edit_care_areas_action.isEnabled())
 
     def test_loaded_recipe_unlocks_development_after_load_and_alignment(self):
         loaded = self.store.save_recipe({
@@ -268,14 +289,10 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertIsInstance(opened, TestsSetupDialog)
         self.assertTrue(opened.wafer_loaded)
         self.assertTrue(opened.wafer_aligned)
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.CareAreasDialog") as care_dialog,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            care_dialog.return_value.exec.return_value = 0
-            opened._care_areas()
-        warning.assert_not_called()
-        care_dialog.assert_called_once()
+        opened._care_areas()
+        self.assertIsNotNone(opened.care_area_page)
+        self.assertIs(opened.pages.currentWidget(), opened.care_area_page)
+        opened.care_area_page.reject()
         close_workspace_page(self.window, "End")
 
     def test_loaded_wafer_can_open_alignment_before_it_is_aligned(self):
@@ -338,15 +355,10 @@ class ManualEntryGateTests(unittest.TestCase):
         }
         alignment_page._refresh_action_states()
 
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.CareAreasDialog") as care_dialog,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            care_dialog.return_value.exec.return_value = 0
-            tests_page._care_areas()
-
-        warning.assert_not_called()
-        care_dialog.assert_called_once()
+        tests_page._care_areas()
+        self.assertIsNotNone(tests_page.care_area_page)
+        self.assertIs(tests_page.pages.currentWidget(), tests_page.care_area_page)
+        tests_page.care_area_page.reject()
         self.assertTrue(tests_page.wafer_loaded)
         self.assertTrue(tests_page.wafer_aligned)
         self.assertTrue(tests_page.wafer_geometry_defined)
@@ -655,7 +667,6 @@ class ManualEntryGateTests(unittest.TestCase):
             "Design Registration": self.window.design_registration_action.isEnabled(),
             "DBC Setup": self.window.dbc_setup_action.isEnabled(),
             "DBB Setup": self.window.dbb_setup_action.isEnabled(),
-            "Wafermap Image": self.window.wafermap_image_button.isEnabled(),
         }
         self.assertEqual(
             [name for name, enabled in jointly_available.items() if not enabled],
@@ -673,23 +684,89 @@ class ManualEntryGateTests(unittest.TestCase):
         self.assertTrue(self.window.design_registration_action.isEnabled())
         self.assertTrue(self.window.dbb_setup_action.isEnabled())
 
-    def test_wafermap_image_entry_stays_open_and_ignores_unavailable_toggle(self):
-        self.assertTrue(self.window.wafermap_image_button.isEnabled())
-        click(self.window.wafermap_image_button)
+    def test_care_areas_embedded_macroview_controls_and_navigation(self):
+        from manual_ui_helpers import QTest
+
+        self._wafer_ready()
+        self._apply(tests=[default_test(1)])
+        self.window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True)
+        page = self.window.open_tests_setup()
+        page.module_buttons["Care Areas"].click()
+        process_events()
+        editor = page.care_area_page
+        self.assertIs(page.pages.currentWidget(), editor)
+        self.assertFalse(editor.isWindow())
+        self.assertFalse(editor.view_menu_bar.isVisible())
+        toggle = self.window.toggle_wafermap_image_action
+        button = self.window.wafermap_image_button
+        self.assertFalse(toggle.isEnabled())
+        self.assertFalse(button.isEnabled())
+        self.assertFalse(editor.macro_view_button.isEnabled())
+        self.window.acquire_wafermap_image_action.trigger()
+        canvas = editor.canvas
+        self.assertTrue(canvas.macro_image_visible)
+        self.assertTrue(button.isChecked())
+        self.assertTrue(toggle.isEnabled())
+        toggle.trigger()
+        self.assertFalse(canvas.macro_image_visible)
+        self.assertFalse(button.isChecked())
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, canvas.rect().center())
+        self.assertIsNone(canvas.stage_position)
+        button.click()
+        self.assertTrue(canvas.macro_image_visible)
+        self.assertTrue(toggle.isChecked())
+        editor.zoom.setValue(300)
+        canvas.vertical_scroll.setValue(canvas.vertical_scroll.maximum() // 4)
+        target = canvas.rect().center()
+        expected = canvas._from_view(target.x(), target.y())
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, target)
+        self.assertEqual(canvas.stage_position, expected)
+        self.assertLess(expected[1], 0.4)
+        self.window.reset_wafermap_zoom()
+        self.assertEqual(canvas.view_center, (0.5, 0.5))
+        editor.macro_view_button.click()
+        self.assertFalse(toggle.isChecked())
+        from puma_ui.modules.inspection_tests.care_areas import CareAreaOptionsDialog
+
+        def change_die(options):
+            options.die_x.setValue(2)
+            return CareAreaOptionsDialog.Accepted
+
+        with patch.object(CareAreaOptionsDialog, "exec", change_die):
+            editor._more()
+        self.assertFalse(toggle.isEnabled())
+        self.assertTrue(canvas.macro_image.isNull())
+        self.window.acquire_wafermap_image_action.trigger()
+        self.assertTrue(canvas.macro_image_visible)
+        self.window.wafer_runtime_state.update(wafer_loaded=False, wafer_aligned=False)
+        self.window._refresh_wafer_status()
+        self.assertFalse(self.window.acquire_wafermap_image_action.isEnabled())
+        self.assertFalse(toggle.isEnabled())
+        self.assertFalse(editor.panes.isEnabled())
+        self.assertFalse(editor.finish_button.isEnabled())
+        editor.cancel_button.click()
+        self.assertIsNone(page.care_area_page)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        self.assertFalse(toggle.isEnabled())
+        self.assertFalse(button.isEnabled())
+
+    def test_wafermap_image_requires_acquisition_even_with_die_values(self):
+        self.assertFalse(self.window.wafermap_image_button.isEnabled())
         self.assertFalse(self.window.wafermap_image_visible)
         self.assertFalse(self.window.wafermap_image_button.isChecked())
 
         self.recipe["wafer_map"] = {"die_pattern_defined": True}
         self.window._set_current_recipe(self.recipe)
+        self.assertFalse(self.window.wafermap_image_button.isEnabled())
+        self.window.acquire_wafermap_image_action.trigger()
         self.assertTrue(self.window.wafermap_image_button.isEnabled())
-        click(self.window.wafermap_image_button)
         self.assertTrue(self.window.wafermap_image_visible)
         click(self.window.wafermap_image_button)
         self.assertFalse(self.window.wafermap_image_visible)
 
-        self.recipe["wafer_map"] = {"die_pattern_defined": False}
+        self.recipe["wafer_map"] = {"die_pattern_defined": False, "die_pitch_width": 3456}
         self.window._set_current_recipe(self.recipe)
-        self.assertTrue(self.window.wafermap_image_button.isEnabled())
+        self.assertFalse(self.window.wafermap_image_button.isEnabled())
         self.assertFalse(self.window.wafermap_image_button.isChecked())
 
 

@@ -4,6 +4,7 @@ from copy import deepcopy
 from math import exp, floor, isfinite, sin
 
 from ...qt_compat import (
+    QAction,
     QAbstractItemView,
     QCheckBox,
     QColor,
@@ -24,6 +25,7 @@ from ...qt_compat import (
     QProgressBar,
     QPushButton,
     QRectF,
+    QScrollArea,
     QScrollBar,
     QSpinBox,
     QStackedWidget,
@@ -37,12 +39,42 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...simulation_imaging import paint_simulated_die
 from .. import stage_link
 from ..die_grid import InspectionGrid
 from ..klarf_output import orientation_degrees
 
 MAX_RODS_PER_CHANNEL = 11
+DECK_OPTIONS = tuple(f"DECK {i}" for i in range(6))
+DECK_COLORS = ("#123ae4", "#ce00ce", "#008000", "#00838b", "#cb1414")
+# Figures 4-28 and 4-31. Both side channels use the side-channel travel limits.
+SIDE_LIMITS = ((-6.500, 32.072), (-32.072, 1.000), (-32.072, 4.500),
+               (-1.500, 32.072), (-32.072, 32.072))
+CENTER_LIMITS = ((-7.500, 32.760), (-32.760, 0.500), (-32.760, 1.500),
+                 (-4.000, 32.760), (-32.760, 32.760))
+
+
+def rod_limits(channel, deck):
+    return (CENTER_LIMITS if channel == 3 else SIDE_LIMITS)[deck - 1]
+
+
+def rod_span(channel):
+    return 66.0 if channel == 3 else 72.0
+
+
+def rod_value(channel, position):
+    """Keep recipe coordinates normalized and expose signed chart units to the operator."""
+    return (position - 0.5) * rod_span(channel)
+
+
+def rod_fraction(channel, value):
+    return 0.5 + value / rod_span(channel)
+
+
+def rod_home(channel, deck):
+    low, high = rod_limits(channel, deck)
+    return low if deck in (2, 3) else high
+
+
 MIN_WIDTH_UM, MAX_WIDTH_UM = 5, 128
 MIN_HEIGHT_UM, MAX_HEIGHT_UM = 3, 620
 
@@ -81,7 +113,7 @@ def _box_error(x, y, width, height, die_size):
 
 def spectral_energy_at(channel, position, box_index=0):
     normalized = max(0.0, min(1.0, float(position)))
-    box_shift = max(0, int(box_index)) * 0.07
+    box_shift = (max(0, int(box_index)) % 10) * 0.035
     dip_a = exp(-((normalized - 0.28 - box_shift) ** 2) / 0.0008)
     dip_b = exp(-((normalized - 0.73 + box_shift / 2) ** 2) / 0.0012)
     ripple = sin(normalized * 78.0 + int(channel)) * 0.015
@@ -157,7 +189,8 @@ def automatic_rod_positions(channel, boxes=None, numerical_aperture=0.90):
         else:
             merged.append(position)
     scale = 0.90 / max(0.10, float(numerical_aperture))
-    mapped = [max(0.0, min(1.0, 0.5 + (position - 0.5) * scale)) for position in merged]
+    low, high = (rod_fraction(channel, edge) for edge in rod_limits(channel, 5))
+    mapped = [max(low, min(high, 0.5 + (position - 0.5) * scale)) for position in merged]
     unique = []
     for position in mapped:
         if not unique or abs(position - unique[-1]) >= 0.015:
@@ -165,12 +198,14 @@ def automatic_rod_positions(channel, boxes=None, numerical_aperture=0.90):
     return unique[:MAX_RODS_PER_CHANNEL]
 
 
-def recalculate_rod_records(rods, boxes=None, numerical_aperture=0.90):
+def recalculate_rod_records(rods, boxes=None, numerical_aperture=0.90, *, decks=None):
     state = normalize_fourier_state({"rods": rods})
     result = deepcopy(state["rods"])
     for channel in range(1, 4):
         records = [record for record in result if int(record["channel"]) == channel]
         positions = automatic_rod_positions(channel, boxes, numerical_aperture)
+        preference = (decks or {}).get(str(channel), "DECK 0")
+        preferred = DECK_OPTIONS.index(preference) if preference in DECK_OPTIONS else 0
         for record in records:
             record["enabled"] = False
             record["score"] = "-"
@@ -181,19 +216,24 @@ def recalculate_rod_records(rods, boxes=None, numerical_aperture=0.90):
                 else (4, 1, 5, 3, 2) if position > 0.54
                 else (5, 3, 1, 2, 4)
             )
+            # DECK 0 retains automatic placement. A preferred deck can run out of rods.
+            if preferred:
+                preferred_decks = (preferred, *(d for d in preferred_decks if d != preferred))
+            target = rod_value(channel, position)
             record = next(
                 (
                     candidate
                     for deck in preferred_decks
+                    if rod_limits(channel, deck)[0] <= target <= rod_limits(channel, deck)[1]
                     for candidate in records
                     if int(candidate.get("deck", 1)) == deck and candidate["rod"] not in used
                 ),
                 None,
             )
             if record is None:
-                break
+                continue
             record["enabled"] = True
-            record["position"] = round(position, 3)
+            record["position"] = position
             used.add(record["rod"])
     return result
 
@@ -205,13 +245,38 @@ def _default_rods():
             "channel": channel,
             "rod": rod,
             "deck": deck_by_rod[rod - 1],
-            "enabled": rod <= 3,
-            "position": round(0.08 + (rod - 1) * 0.07, 3),
+            "enabled": False,
+            "position": rod_fraction(channel, rod_home(channel, deck_by_rod[rod - 1])),
             "score": "-",
         }
         for channel in range(1, 4)
         for rod in range(1, MAX_RODS_PER_CHANNEL + 1)
     ]
+
+
+def analyze_rod_scores(rods, boxes, na, normal, specular):
+    """Simulate suppression from the distance to each box's diffraction minima."""
+    scores = []
+    for index, box in enumerate(boxes):
+        row = []
+        for channel in range(1, 4):
+            if str(channel) not in {str(c) for c in box.get("channels", [])}:
+                row.append(None)
+                continue
+            active = [r["position"] for r in rods if r["channel"] == channel and r["enabled"]]
+            targets = find_spectral_troughs(spectral_energy_samples(channel, index))
+            low, high = rod_limits(channel, 5)
+            values = [max(low, min(high, rod_value(channel, p) * 0.90 / na)) for p in targets]
+            if normal and channel < 3:
+                values.append(0.0)
+                if specular:
+                    active.append(0.5)
+            # A simulated rod attenuates nearby lines most strongly at its center.
+            coverage = [max((exp(-((rod_value(channel, p) - v) / 1.6) ** 2)
+                             for p in active), default=0.0) for v in values]
+            row.append(round(100 * sum(coverage) / max(1, len(coverage)), 2))
+        scores.append(row)
+    return scores
 
 
 def fourier_box_channel_score(state, row: int, channel: int) -> str:
@@ -228,7 +293,13 @@ def fourier_box_channel_score(state, row: int, channel: int) -> str:
             continue
     if channel not in selected:
         return "0.00"
-    return f"{98.5 - row * 0.8 - channel * 0.35:.2f}"
+    scores = state.get("rod_scores")
+    if scores is None:
+        # Older saved recipes do not include per-box analysis.
+        scores = analyze_rod_scores(state.get("rods", []), boxes, 0.90, False, False)
+    if row >= len(scores) or len(scores[row]) < channel:
+        return "0.00"
+    return f"{scores[row][channel - 1] or 0.0:.2f}"
 
 
 def fourier_channel_training_score(state, channel: int) -> str:
@@ -239,9 +310,9 @@ def fourier_channel_training_score(state, channel: int) -> str:
     """
     state = state if isinstance(state, dict) else {}
     scores = [
-        score
-        for row in range(len(state.get("boxes") or []))
-        if (score := fourier_box_channel_score(state, row, channel)) != "0.00"
+        fourier_box_channel_score(state, row, channel)
+        for row, box in enumerate(state.get("boxes") or [])
+        if state.get("trained") and str(channel) in {str(c) for c in box.get("channels", [])}
     ]
     return " / ".join(scores) if scores else "0.00"
 
@@ -259,10 +330,22 @@ def default_fourier_state():
             "decks": {"1": "DECK 0", "2": "DECK 0", "3": "DECK 0"},
         },
         "rods": _default_rods(),
+        "rod_na": 0.90,
         "enforce_specular_block": False,
         "analysis_valid": False,
         "trained": False,
     }
+
+
+def _deck_preferences(options):
+    common = options.get("deck", "DECK 0")
+    saved = options.get("decks")
+    if not isinstance(saved, dict):
+        saved = {}
+    # A legacy setup can contain three distinct preferences. Never flatten it on open.
+    if "deck" in options and len(set(map(str, saved.values()))) <= 1:
+        return dict.fromkeys(("1", "2", "3"), str(common))
+    return {str(i): str(saved.get(str(i), common)) for i in (1, 2, 3)}
 
 
 def normalize_fourier_state(state):
@@ -277,17 +360,19 @@ def normalize_fourier_state(state):
         if not isinstance(box.get("channels"), (list, tuple, set)):
             box["channels"] = []
         result["boxes"].append(box)
-    result["options"].update(deepcopy(state.get("options") or {}))
-    legacy_deck = str(result["options"].get("deck") or "DECK 0")
-    saved_decks = result["options"].get("decks")
-    if not isinstance(saved_decks, dict):
-        saved_decks = {}
-    result["options"]["decks"] = {
-        str(channel): str(saved_decks.get(str(channel), legacy_deck))
-        for channel in range(1, 4)
-    }
+    options = state.get("options") or {}
+    result["options"].update(deepcopy(options))
+    decks = _deck_preferences(options)
+    result["options"].update(deck=decks["1"], decks=decks)
+    if "user_plan" not in options and result["training_die"] != [0, 0]:
+        result["options"]["user_plan"] = True
+    if "training_inputs" in state:
+        result["training_inputs"] = deepcopy(state["training_inputs"])
     result["enforce_specular_block"] = bool(state.get("enforce_specular_block", False))
     result["analysis_valid"] = bool(state.get("analysis_valid", False))
+    result["rod_na"] = state.get("rod_na", 0.90)
+    if "rod_scores" in state:
+        result["rod_scores"] = deepcopy(state["rod_scores"])
     result["trained"] = bool(state.get("trained", False))
     saved = {}
     for record in state.get("rods") or []:
@@ -304,7 +389,7 @@ def normalize_fourier_state(state):
         record.update(saved.get((default["channel"], default["rod"]), {}))
         record["channel"] = default["channel"]
         record["rod"] = default["rod"]
-        record["deck"] = int(record.get("deck", default["deck"]))
+        record["deck"] = default["deck"]
         result["rods"].append(record)
     return result
 
@@ -314,13 +399,52 @@ def skip_fourier_training(state):
     return bool(options.get("naturally_filtered") and not options.get("force_training"))
 
 
-def train_fourier_state(state):
+def effective_training_die(state, grid=None):
+    if state["options"]["user_plan"]:
+        return list(state["training_die"])
+    if grid is None or grid.eligible(*grid.origin):
+        return [0, 0]
+    ox, oy = grid.origin
+    candidates = ((x - ox, y - oy) for x, y in grid.cells())
+    return list(min(candidates, key=lambda p: p[0]**2 + p[1]**2, default=(0, 0)))
+
+
+def fourier_test_optics(test):
+    """Capture test inputs only. Light training outputs and FF switches are downstream."""
+    optics = deepcopy(test.get("inspection_optics") or {})
+    optics["focus_offset"] = test.get("focus_offset", optics.get("focus_offset", 0.0))
+    optics["channels"] = [
+        {k: channel[k] for k in ("enabled", "iris", "imaging_mode", "polarization", "aperture", "numerical_aperture")
+         if k in channel}
+        for channel in test.get("channels", [])
+    ]
+    return optics
+
+
+def train_fourier_state(state, *, test_optics=None, grid=None):
     """Calculate a fresh filter for a validated setup, without changing the input."""
     result = normalize_fourier_state(state)
     result["trained"] = not skip_fourier_training(result)
     result["analysis_valid"] = False
+    result["rod_scores"] = []
+    result.pop("training_inputs", None)
     if result["trained"]:
-        result["rods"] = recalculate_rod_records(result["rods"], result["boxes"], 0.90)
+        options = result["options"]
+        optics = deepcopy(test_optics or {}) if options["use_test_optics"] else {}
+        result["training_inputs"] = {
+            "die": effective_training_die(result, grid),
+            "optics": optics,
+        }
+        result["rod_na"] = optics.get("numerical_aperture", 0.90)
+        normal = (test_optics or {}).get("incidence_angle") == "Normal"
+        result["enforce_specular_block"] &= normal
+        result["rods"] = recalculate_rod_records(
+            result["rods"], result["boxes"], result["rod_na"],
+            decks=options["decks"],
+        )
+        result["rod_scores"] = analyze_rod_scores(
+            result["rods"], result["boxes"], result["rod_na"], normal, result["enforce_specular_block"]
+        )
     return result
 
 
@@ -387,6 +511,7 @@ class FourierFilterTrainingDialog(QDialog):
         wafer_map=None,
         orientation=180,
         embedded=False,
+        test_optics=None,
     ):
         super().__init__(parent)
         self.embedded = embedded
@@ -398,11 +523,15 @@ class FourierFilterTrainingDialog(QDialog):
         self.wafer_map = wafer_map
         self.orientation = orientation
         self.sample_plan_page = None
+        self.rod_page = None
         self.state = normalize_fourier_state(state)
+        self.original_options = deepcopy(self.state["options"])
         if skip_fourier_training(self.state) or validate_fourier_state(self.state):
             self.state["trained"] = False
             self.state["analysis_valid"] = False
         self.incidence_angle = incidence_angle
+        self.test_optics = deepcopy(test_optics or {})
+        self.test_optics.setdefault("incidence_angle", incidence_angle)
         self.test_name = str(test_name or "Test 1")
         self.result_state = None
         self.changed = False
@@ -599,8 +728,15 @@ class FourierFilterTrainingDialog(QDialog):
         details.addWidget(log, 1)
         tools = QHBoxLayout()
         tools.addStretch()
-        for label, handler in (("Advanced...", self._advanced), ("Legend", self._legend)):
-            button = QPushButton(label)
+        self.advanced_button = QPushButton("Advanced...")
+        self.advanced_button.setContextMenuPolicy(Qt.ActionsContextMenu)
+        self.advanced_button.setToolTip("Advanced Fourier Filter Options. Right-click to simulate a naturally filtered layer.")
+        self.natural_layer = QAction("Naturally Fourier filtered array (simulation)", self)
+        self.natural_layer.setCheckable(True)
+        self.natural_layer.setChecked(bool(self.state["options"]["naturally_filtered"]))
+        self.natural_layer.toggled.connect(self._set_natural_layer)
+        self.advanced_button.addAction(self.natural_layer)
+        for button, handler in ((self.advanced_button, self._advanced), (QPushButton("Legend"), self._legend)):
             button.setMinimumWidth(72)
             button.clicked.connect(handler)
             tools.addWidget(button)
@@ -611,6 +747,7 @@ class FourierFilterTrainingDialog(QDialog):
     def _invalidate_training(self):
         self.state["trained"] = False
         self.state["analysis_valid"] = False
+        self.state.pop("training_inputs", None)
         self.training_step_finished = False
         self.changed = True
 
@@ -639,6 +776,7 @@ class FourierFilterTrainingDialog(QDialog):
         self.sample_button.setFocus()
         if result == QDialog.Accepted and selected is not None and list(selected) != self.state["training_die"]:
             self.state["training_die"] = list(selected)
+            self.state["options"]["user_plan"] = True
             self._invalidate_training()
             self._refresh()
 
@@ -647,6 +785,8 @@ class FourierFilterTrainingDialog(QDialog):
             self.training_progress.reject()
         elif self.sample_plan_page is not None:
             self.sample_plan_page.reject()
+        elif self.rod_page is not None:
+            self.rod_page.reject()
         else:
             super().reject()
 
@@ -701,7 +841,7 @@ class FourierFilterTrainingDialog(QDialog):
         self._refresh()
 
     def _stage_origin(self):
-        dx, dy = self.state["training_die"]
+        dx, dy = effective_training_die(self.state, self.grid)
         return self.grid.corner(self.grid.origin[0] + dx, self.grid.origin[1] + dy)
 
     def _start_marking(self):
@@ -856,15 +996,31 @@ class FourierFilterTrainingDialog(QDialog):
         self._invalidate_training()
         self._refresh_results()
 
+    def _set_natural_layer(self, checked):
+        self._apply_options(dict(self.state["options"], naturally_filtered=checked))
+
     def _advanced(self):
         dialog = AdvancedFourierOptionsDialog(self.state["options"], self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted and self.state["options"] != dialog.result_options:
-            self.state["options"] = dialog.result_options
-            self._invalidate_training()
-            self._refresh()
+        if result == QDialog.Accepted:
+            self._apply_options(dialog.result_options)
+
+    def _apply_options(self, options):
+        if options == self.state["options"]:
+            return
+        previous_die = effective_training_die(self.state, self.grid)
+        self.state["options"] = options
+        self._invalidate_training()
+        if self.workflow_active and previous_die != effective_training_die(self.state, self.grid):
+            self.first_corner = self.preview.first_corner = None
+            self._start_marking()
+        self._refresh()
+        if self.workflow_active:
+            self._stage_moved(self.stage_position, publish=False)
 
     def _rod_positions(self):
+        if self.rod_page is not None:
+            return
         if not self.state["trained"]:
             QMessageBox.warning(
                 self,
@@ -872,19 +1028,42 @@ class FourierFilterTrainingDialog(QDialog):
                 "Train the Fourier Filter before adjusting Rod Positions.",
             )
             return
+        use_optics = self.state["options"]["use_test_optics"]
+        na = self.test_optics.get("numerical_aperture", 0.90) if use_optics else self.state["rod_na"]
         dialog = RodPositionsDialog(
             self.state["rods"],
             boxes=self.state["boxes"],
             incidence_angle=self.incidence_angle,
             enforce_specular_block=self.state["enforce_specular_block"],
-            analysis_valid=self.state["analysis_valid"],
-            parent=self,
+            scores=self.state.get("rod_scores"),
+            numerical_aperture=na,
+            decks=self.state["options"]["decks"],
+            parent=self.pages, embedded=True,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
+        self.rod_page = dialog
+        dialog.finished.connect(self._leave_rods)
+        self.pages.addWidget(dialog)
+        self.pages.setCurrentWidget(dialog)
+        self.setWindowTitle(dialog.windowTitle())
+
+    def _leave_rods(self, result):
+        dialog = self.rod_page
+        self.pages.setCurrentWidget(self.training_page)
+        self.pages.removeWidget(dialog)
+        self.rod_page = None
+        dialog.deleteLater()
+        self.setWindowTitle("Fourier Filter Training")
+        self.rod_button.setFocus()
+        if result == QDialog.Accepted and (dialog.modified or dialog.analysis_valid):
             self.state["rods"] = dialog.result_rods
             self.state["enforce_specular_block"] = dialog.result_enforce_specular
+            self.state["rod_scores"] = dialog.scores
+            self.state["rod_na"] = dialog.numerical_aperture.value()
             self.state["analysis_valid"] = dialog.analysis_valid
+            if (self.state["options"]["use_test_optics"]
+                    and self.state["rod_na"] != self.test_optics.get("numerical_aperture", 0.90)):
+                self.test_optics["numerical_aperture"] = self.state["rod_na"]
+                self._invalidate_training()
             self.changed = True
             self._refresh()
 
@@ -927,7 +1106,7 @@ class FourierFilterTrainingDialog(QDialog):
         if result != QDialog.Accepted:
             self.instructions.setText("Training canceled. Previous results retained.")
             return
-        self.state = train_fourier_state(self.state)
+        self.state = train_fourier_state(self.state, test_optics=self.test_optics, grid=self.grid)
         self.training_step_finished = False
         self.changed = True
         self.instructions.setText(
@@ -950,11 +1129,20 @@ class FourierFilterTrainingDialog(QDialog):
         self.instructions.setText("Fourier Filter setup finished. Click End to retain the result.")
         self._refresh_controls()
 
+    def _can_end(self):
+        if self.workflow_active:
+            return False
+        if self.state["trained"]:
+            return not self.embedded or self.training_step_finished
+        # An operator may save the advanced settings before defining training boxes.
+        return (not self.changed or skip_fourier_training(self.state)
+                or self.state["options"] != self.original_options)
+
     def _end(self):
         if not self.changed:
             self.reject()
             return
-        if not self.state["trained"] and not skip_fourier_training(self.state):
+        if not self._can_end():
             QMessageBox.warning(self, "Fourier Filter Training", "Complete training before End.")
             return
         self.result_state = deepcopy(self.state)
@@ -994,10 +1182,10 @@ class FourierFilterTrainingDialog(QDialog):
         self._refresh_results()
 
     def _refresh_results(self):
-        die = self.state["training_die"]
+        die = effective_training_die(self.state, self.grid)
         trained = self.state["trained"]
         skipped = skip_fourier_training(self.state)
-        status = "Skipped" if skipped else "OK" if trained else "Not trained"
+        status = "Skipped" if skipped else "OK" if trained else "Untrained"
         self.training_status.setText(f"Current Training Result : {status}")
         if skipped:
             self.instructions.setText("Naturally filtered array. Use Advanced to force training.")
@@ -1011,6 +1199,11 @@ class FourierFilterTrainingDialog(QDialog):
             )
         self.summary.setText(
             f"Training Die: Row {die[1]}, Column {die[0]}    Training Boxes: {len(self.state['boxes'])}"
+        )
+        self.summary.setToolTip(
+            ("User defined sample plan" if self.state["options"]["user_plan"] else "Default sample plan")
+            + (" | Test Optics" if self.state["options"]["use_test_optics"] else " | Default optics")
+            + " | " + " / ".join(self.state["options"]["decks"].values())
         )
         self.progress.setValue(100 if trained else 0)
         self.score_table.setRowCount(max(11, len(self.state["boxes"])))
@@ -1045,8 +1238,7 @@ class FourierFilterTrainingDialog(QDialog):
         self.sample_button.setEnabled(not editing)
         self.rod_button.setEnabled(trained and not editing)
         self.retrain_button.setEnabled(not editing and not skipped and bool(self.state["boxes"]))
-        self.end_button.setEnabled(not editing and (trained or skipped or not self.changed)
-                                   and (not self.embedded or not trained or self.training_step_finished))
+        self.end_button.setEnabled(self._can_end())
         for button in (self.back_button, self.mark_button):
             button.setVisible(editing)
         self.train_button.setVisible(not overview and not editing and not trained)
@@ -1596,443 +1788,425 @@ class AdvancedFourierOptionsDialog(QDialog):
         options = options or {}
         self.result_options = None
         self.setWindowTitle("Advanced Fourier Filter Options")
-        self.setFixedSize(560, 330)
+        self.original = deepcopy(options)
+        self.setMinimumSize(530, 322)
+        self.setStyleSheet(
+            "QDialog { background: #ece9d8; }"
+            "QCheckBox, QLabel, QComboBox, QPushButton { font-size: 14px; }"
+        )
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(48, 32, 42, 32)
+        layout.setSpacing(12)
         self.user_plan = QCheckBox("User defined Fourier Filter training sample plan")
-        self.naturally_filtered = QCheckBox("Naturally Fourier filtered array (simulation)")
-        self.naturally_filtered.setChecked(bool(options.get("naturally_filtered")))
-        self.force_training = QCheckBox("Force training even if the layer is naturally Fourier filtered")
+        self.force_training = QCheckBox("Force Fourier Filter training even if the layer is naturally FF'ed")
         self.use_test_optics = QCheckBox("Use Test Optics for Fourier Filter Training")
-        self.user_plan.setChecked(bool(options.get("user_plan")))
-        self.force_training.setChecked(bool(options.get("force_training")))
-        self.use_test_optics.setChecked(bool(options.get("use_test_optics")))
-        for check in (self.user_plan, self.naturally_filtered, self.force_training, self.use_test_optics):
+        for key, check in (("user_plan", self.user_plan), ("force_training", self.force_training),
+                           ("use_test_optics", self.use_test_optics)):
+            check.setChecked(bool(options.get(key)))
             layout.addWidget(check)
-        deck_grid = QGridLayout()
-        deck_grid.addWidget(QLabel("Preferred Deck"), 0, 0)
-        saved_decks = options.get("decks") if isinstance(options.get("decks"), dict) else {}
-        legacy_deck = options.get("deck", "DECK 0")
-        self.decks = []
-        for channel in range(1, 4):
-            deck_grid.addWidget(QLabel(f"Channel {channel}:"), channel, 0)
-            deck = QComboBox()
-            deck.addItems(["DECK 0", "DECK 1", "DECK 2"])
-            deck.setCurrentText(saved_decks.get(str(channel), legacy_deck))
-            deck_grid.addWidget(deck, channel, 1)
-            self.decks.append(deck)
-        layout.addLayout(deck_grid)
-        layout.addStretch(1)
+        layout.addSpacing(12)
+        note = QLabel("Note: If Test Optics is used for training, any aperture or NA\n"
+                      "change will invalidate Fourier Filter results")
+        layout.addWidget(note)
+        layout.addSpacing(6)
+        row = QHBoxLayout()
+        label = QLabel("Preferred deck for all channels")
+        row.addWidget(label)
+        self.deck = QComboBox()
+        label.setBuddy(self.deck)
+        self.deck.setMinimumWidth(122)
+        self.deck.addItems(DECK_OPTIONS)
+        decks = _deck_preferences(options)
+        self.deck.setPlaceholderText("Mixed")
+        self.deck.setCurrentIndex(self.deck.findText(decks["1"]) if len(set(decks.values())) == 1 else -1)
+        if self.deck.currentIndex() == -1:
+            self.deck.setToolTip("Choose a deck to replace the existing channel preferences.")
+        row.addWidget(self.deck)
+        row.addStretch()
+        layout.addLayout(row)
+        layout.addStretch()
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
+        buttons.addStretch()
         ok = QPushButton("OK")
+        ok.setDefault(True)
         ok.clicked.connect(self._accept)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        buttons.addWidget(ok)
-        buttons.addWidget(cancel)
+        for button in (ok, cancel):
+            button.setMinimumWidth(98)
+            buttons.addWidget(button)
+            buttons.addStretch()
         layout.addLayout(buttons)
 
     def _accept(self):
-        self.result_options = {
-            "user_plan": self.user_plan.isChecked(),
-            "naturally_filtered": self.naturally_filtered.isChecked(),
-            "force_training": self.force_training.isChecked(),
-            "use_test_optics": self.use_test_optics.isChecked(),
-            "deck": self.decks[0].currentText(),
-            "decks": {
-                str(channel): deck.currentText()
-                for channel, deck in enumerate(self.decks, start=1)
-            },
-        }
+        self.result_options = dict(
+            self.original,
+            user_plan=self.user_plan.isChecked(),
+            force_training=self.force_training.isChecked(),
+            use_test_optics=self.use_test_optics.isChecked(),
+        )
+        if self.deck.currentIndex() >= 0:
+            common = self.deck.currentText()
+            self.result_options.update(deck=common, decks=dict.fromkeys(("1", "2", "3"), common))
         self.accept()
 
 
 class RodPositionsDialog(QDialog):
+    CHANNELS = ("1 (Left)", "2 (Right)", "3 (Center)")
+
     def __init__(
-        self,
-        rods,
-        boxes=None,
-        incidence_angle="Oblique",
-        enforce_specular_block=False,
-        analysis_valid=False,
-        parent=None,
+        self, rods, boxes=None, incidence_angle="Oblique", enforce_specular_block=False,
+        analysis_valid=False, parent=None, *, numerical_aperture=0.90, decks=None,
+        scores=None, embedded=False,
     ):
         super().__init__(parent)
-        state = normalize_fourier_state({"rods": rods})
-        self.result_rods = deepcopy(state["rods"])
-        self.result_enforce_specular = bool(enforce_specular_block)
-        self.analysis_valid = bool(analysis_valid)
-        self.boxes = deepcopy(boxes or [])
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.resize(1150, 850)
         self.setWindowTitle("Fourier Filter Rod Positions")
-        self.resize(1120, 700)
+        self.setObjectName("rodPositions")
+        self.setStyleSheet(
+            "#rodPositions, #rodPositions QTabWidget::pane { background: #d3d0c8; }"
+            "#rodPositions QTabBar::tab { min-width: 96px; font-weight: bold; }"
+            "#rodPositions QHeaderView::section { background: #d3d0c8; font-weight: bold; }"
+            "#rodPositions QTableWidget { background: white; gridline-color: #aaa79f; }"
+            "#rodPositions QDoubleSpinBox { min-height: 16px; padding: 0px; }"
+        )
+        self.decks = decks
+        self.boxes = deepcopy(boxes or [])
+        self.result_rods = normalize_fourier_state({"rods": rods})["rods"]
+        self.normal = incidence_angle == "Normal"
+        self.result_enforce_specular = self.normal and bool(enforce_specular_block)
+        # The image comparison requires a fresh analysis in this editing session.
+        self.analysis_valid = False
+        self.modified = False
+        self.scores = deepcopy(scores) if scores is not None else analyze_rod_scores(
+            self.result_rods, self.boxes, numerical_aperture, self.normal, self.result_enforce_specular
+        )
+
         layout = QVBoxLayout(self)
-        aperture_controls = QHBoxLayout()
-        aperture_controls.addWidget(QLabel("Numerical Aperture:"))
+        layout.setContentsMargins(6, 5, 6, 6)
+        body = QHBoxLayout()
+        layout.addLayout(body, 1)
+        self.tabs = QTabWidget()
+        body.addWidget(self.tabs, 1)
+        side = QVBoxLayout()
+        side.setSpacing(4)
+        body.addLayout(side)
+        side.addWidget(QLabel("Rod Positions"))
+        self.channel_selector = QComboBox()
+        self.channel_selector.addItems(self.CHANNELS)
+        side.addWidget(self.channel_selector)
+        panels = QStackedWidget()
+        panels.setFixedWidth(304)
+        side.addWidget(panels, 1)
+        self.pages = []
+        for channel, label in enumerate(self.CHANNELS, 1):
+            records = [r for r in self.result_rods if r["channel"] == channel]
+            page = RodChannelPage(channel, records, self.boxes, self.result_enforce_specular and channel < 3,
+                                  self._rods_changed, numerical_aperture)
+            self.pages.append(page)
+            self.tabs.addTab(page.chart, label)
+            panels.addWidget(page)
+        self.channel_selector.currentIndexChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.channel_selector.setCurrentIndex)
+        self.tabs.currentChanged.connect(panels.setCurrentIndex)
+        self.score_table = QTableWidget(len(self.boxes), 4)
+        self.score_table.setHorizontalHeaderLabels(["Box", "ch1", "ch2", "ch3"])
+        self.score_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.score_table.verticalHeader().hide()
+        self.score_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.score_table.setFixedHeight(110)
+        side.addWidget(self.score_table)
+        self._show_scores()
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Numerical Aperture"))
         self.numerical_aperture = QDoubleSpinBox()
         self.numerical_aperture.setRange(0.10, 1.40)
-        self.numerical_aperture.setDecimals(2)
+        self.numerical_aperture.setDecimals(3)
         self.numerical_aperture.setSingleStep(0.05)
-        self.numerical_aperture.setValue(0.90)
-        self.numerical_aperture.valueChanged.connect(self._aperture_changed)
-        aperture_controls.addWidget(self.numerical_aperture)
-        aperture_controls.addWidget(
-            QLabel("Changing NA automatically recalculates enabled rod positions.")
-        )
-        aperture_controls.addStretch(1)
-        layout.addLayout(aperture_controls)
-        self.tabs = QTabWidget()
-        self.pages = []
-        for channel in range(1, 4):
-            records = [
-                deepcopy(item)
-                for item in self.result_rods
-                if int(item["channel"]) == channel
-            ]
-            page = RodChannelPage(
-                channel,
-                records,
-                self.boxes,
-                enforce_specular_block and incidence_angle == "Normal",
-                self._rods_changed,
-            )
-            self.pages.append(page)
-            self.tabs.addTab(page, ("1 (Left)", "2 (Right)", "3 (Center)")[channel - 1])
-        self.table = self.pages[0].table
-        layout.addWidget(self.tabs, 1)
-
+        self.numerical_aperture.setValue(numerical_aperture)
+        self.numerical_aperture.setKeyboardTracking(False)
+        self.numerical_aperture.valueChanged.connect(self._recalc_rods)
+        controls.addWidget(self.numerical_aperture)
         self.auto_summary = QLabel()
-        self.auto_summary.setWordWrap(True)
-        layout.addWidget(self.auto_summary)
-
-        self.enforce_specular = QCheckBox("Enforce Specular Block in Channel 1 and 2")
+        controls.addWidget(self.auto_summary)
+        controls.addStretch(1)
+        self.enforce_specular = QCheckBox("Enforce Specular Block in Channel 1 && 2")
         self.enforce_specular.setChecked(self.result_enforce_specular)
-        self.enforce_specular.setEnabled(incidence_angle == "Normal")
+        self.enforce_specular.setVisible(self.normal)
+        self.enforce_specular.setEnabled(self.normal)
         self.enforce_specular.toggled.connect(self._specular_changed)
-        layout.addWidget(self.enforce_specular)
-        if incidence_angle != "Normal":
-            layout.addWidget(QLabel("Specular blocking is available only with Normal incidence angle."))
+        controls.addWidget(self.enforce_specular)
+        layout.addLayout(controls)
 
         buttons = QHBoxLayout()
-        analyze = QPushButton("Analyze")
-        analyze.clicked.connect(self._analyze)
-        self.recalc_button = QPushButton("Recalc Rods")
-        self.recalc_button.clicked.connect(self._recalc_rods)
+        buttons.addStretch(1)
         self.box_selector = QComboBox()
-        self.box_selector.addItems(
-            [f"Training Box {index + 1}" for index in range(len(self.boxes))]
-        )
+        self.box_selector.addItems([f"Box {i + 1}" for i in range(len(self.boxes))])
         self.box_selector.currentIndexChanged.connect(self._box_changed)
         self.view_images = QPushButton("View Images")
-        self.view_images.setEnabled(self.analysis_valid and bool(self.boxes))
+        self.view_images.setEnabled(False)
         self.view_images.clicked.connect(self._view_images)
-        zoom = QPushButton("Zoom")
-        zoom.clicked.connect(self._zoom)
-        legend = QPushButton("Legend")
-        legend.clicked.connect(self._legend)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        for button in (analyze, self.recalc_button):
+        self.recalc_button = QPushButton("Recalc Rods")
+        self.recalc_button.clicked.connect(self._recalc_rods)
+        for label, action in (("Finish", self._finish), ("Cancel", self.reject),
+                              ("Analyze", self._analyze), ("Zoom", self._zoom), ("Legend", self._legend)):
+            if label == "Zoom":
+                buttons.addWidget(self.recalc_button)
+                buttons.addWidget(self.box_selector)
+                buttons.addWidget(self.view_images)
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.clicked.connect(action)
             buttons.addWidget(button)
-        buttons.addWidget(self.box_selector)
-        buttons.addWidget(self.view_images)
-        buttons.addWidget(zoom)
-        buttons.addWidget(legend)
-        buttons.addStretch(1)
-        buttons.addWidget(finish)
-        buttons.addWidget(cancel)
+        for button in (self.view_images, self.recalc_button):
+            button.setAutoDefault(False)
         layout.addLayout(buttons)
         self._update_auto_summary()
 
-    def _invalidate_analysis(self):
-        self.analysis_valid = False
-        self.view_images.setEnabled(False)
+    def _show_scores(self):
+        self.score_table.clearContents()
+        for row in range(len(self.boxes)):
+            self.score_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
+            if row < len(self.scores):
+                for column, score in enumerate(self.scores[row], 1):
+                    text = "—" if score is None else f"{score:.2f}"
+                    self.score_table.setItem(row, column, QTableWidgetItem(text))
 
     def _rods_changed(self):
-        self._invalidate_analysis()
+        self.modified = True
+        self.analysis_valid = False
+        self.view_images.setEnabled(False)
+        if self.scores:
+            self.scores = []
+            self._show_scores()
         self._update_auto_summary()
 
     def _update_auto_summary(self):
-        counts = [
-            sum(bool(record.get("enabled")) for record in page.records)
+        self.auto_summary.setText("   |   ".join(
+            f"CH{page.channel}: {sum(bool(r['enabled']) for r in page.records)} rods"
             for page in self.pages
-        ]
-        self.auto_summary.setText(
-            "Curve result: "
-            + " | ".join(
-                f"CH{channel}: {count} rod{'s' if count != 1 else ''}"
-                for channel, count in enumerate(counts, start=1)
-            )
-        )
+        ))
 
     def _specular_changed(self, checked):
-        for index, page in enumerate(self.pages):
-            page.set_specular(bool(checked and index < 2))
-        self._invalidate_analysis()
+        for page in self.pages[:2]:
+            page.chart.specular = checked
+            page.chart.update()
+        self._rods_changed()
 
     def _box_changed(self, index):
         for page in self.pages:
-            page.chart.box_index = max(0, index)
+            page.chart.box_index = index
             page.chart.update()
 
+    def _records(self):
+        return [dict(record) for page in self.pages for record in page.records]
+
+    def _compute_scores(self):
+        return analyze_rod_scores(
+            self._records(), self.boxes, self.numerical_aperture.value(), self.normal,
+            self.normal and self.enforce_specular.isChecked(),
+        )
+
     def _analyze(self):
-        if not self._collect_rods():
-            return
-        for page in self.pages:
-            page.analyze()
-        self._collect_rods()
+        self.scores = self._compute_scores()
+        self._show_scores()
         self.analysis_valid = True
         self.view_images.setEnabled(bool(self.boxes))
 
     def _recalc_rods(self):
+        na = self.numerical_aperture.value()
+        rods = recalculate_rod_records(self._records(), self.boxes, na, decks=self.decks)
         for page in self.pages:
-            page.recalculate(self.numerical_aperture.value())
-        self._rods_changed()
-
-    def _aperture_changed(self, value):
-        for page in self.pages:
-            page.recalculate(value)
+            page.refresh([r for r in rods if r["channel"] == page.channel], na)
         self._rods_changed()
 
     def _view_images(self):
-        dialog = FourierImagesDialog(self.box_selector.currentIndex(), self)
-        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        index = self.box_selector.currentIndex()
+        if self.analysis_valid and 0 <= index < len(self.scores):
+            dialog = FourierImagesDialog(index, self, scores=self.scores[index], box=self.boxes[index])
+            dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
     def _zoom(self):
         for page in self.pages:
-            page.chart.zoomed = not page.chart.zoomed
-            page.chart.update()
+            page.chart.toggle_zoom()
 
     def _legend(self):
-        QMessageBox.information(
-            self,
-            "Spectral Energy Chart Legend",
-            "Green: spectral energy\nRed: background energy\n"
-            "Colored vertical lines: enabled rods\nBlue: fixed specular-block rod",
-        )
-
-    def _collect_rods(self):
-        records = []
-        for page in self.pages:
-            channel_records = page.collect()
-            if channel_records is None:
-                return False
-            records.extend(channel_records)
-        self.result_rods = records
-        return True
+        colors = FourierFilterTrainingDialog.BOX_COLORS
+        rows = [f'<span style="color:{colors[i % len(colors)]}">■</span> FF BOX {i + 1}'
+                for i in range(len(self.boxes))]
+        rows += [f'<span style="color:{color}">┆</span> DECK {i}' for i, color in enumerate(DECK_COLORS, 1)]
+        if self.normal:
+            rows.append("Solid blue line — fixed specular block on channels 1 and 2")
+        QMessageBox.information(self, "Spectral Energy Chart Legend", "<br>".join(rows))
 
     def _finish(self):
-        if not self._collect_rods():
-            return
-        self.result_enforce_specular = (
-            self.enforce_specular.isEnabled() and self.enforce_specular.isChecked()
-        )
+        if self.modified and not self.analysis_valid:
+            self.scores = self._compute_scores()
+        self.result_rods = self._records()
+        self.result_enforce_specular = self.normal and self.enforce_specular.isChecked()
         self.accept()
 
 
-class RodChannelPage(QWidget):
-    def __init__(self, channel, records, boxes, specular, on_changed, parent=None):
-        super().__init__(parent)
+class RodChannelPage(QScrollArea):
+    def __init__(self, channel, records, boxes, specular, on_changed, na):
+        super().__init__()
         self.channel = channel
-        self.records = deepcopy(records)
         self.on_changed = on_changed
-        self._loading = False
-        layout = QHBoxLayout(self)
-        self.chart = SpectralEnergyChart(
-            channel,
-            self.records,
-            boxes,
-            specular,
-            self._rod_dragged,
-        )
-        layout.addWidget(self.chart, 1)
-        side = QVBoxLayout()
-        side.addWidget(QLabel(f"Rod Positions - Channel {channel}"))
-        self.auto_status = QLabel()
-        self.auto_status.setWordWrap(True)
-        side.addWidget(self.auto_status)
-        self.table = QTableWidget(len(self.records), 5)
-        self.table.setHorizontalHeaderLabels(
-            ["Deck", "Rod", "Enable", "Position", "Training Score"]
-        )
-        self.table.verticalHeader().setVisible(False)
-        self.table.itemChanged.connect(self._item_changed)
-        side.addWidget(self.table, 1)
-        layout.addLayout(side)
-        self._refresh_table()
+        self.chart = SpectralEnergyChart(channel, boxes, specular, self._move_rod)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setStyleSheet("background-color: #d3d0c8;")
+        self.setWidget(content)
+        side = QVBoxLayout(content)
+        side.setContentsMargins(4, 0, 5, 0)
+        side.setSpacing(3)
+        self.tables = []
+        self.enables = {}
+        self.positions = {}
+        for deck, color in enumerate(DECK_COLORS, 1):
+            low, high = rod_limits(channel, deck)
+            title = QLabel(f"DECK {deck} [{low:.3f}, {high:.3f}]")
+            title.setStyleSheet(f"color: {color}; font-weight: bold;")
+            side.addWidget(title)
+            indexes = [i for i, record in enumerate(records) if record["deck"] == deck]
+            table = QTableWidget(len(indexes), 3)
+            table.setHorizontalHeaderLabels(["Rod #", "Enable", "Position"])
+            table.verticalHeader().hide()
+            table.verticalHeader().setMinimumSectionSize(20)
+            table.verticalHeader().setDefaultSectionSize(22)
+            table.horizontalHeader().setFixedHeight(23)
+            table.horizontalHeader().setStretchLastSection(True)
+            table.setColumnWidth(0, 62)
+            table.setColumnWidth(1, 68)
+            table.setFixedHeight(27 + 22 * len(indexes))
+            table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            table.setSelectionMode(QAbstractItemView.NoSelection)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.tables.append(table)
+            side.addWidget(table)
+            for row, i in enumerate(indexes):
+                number = QTableWidgetItem(str(row + 1))
+                number.setBackground(QColor("#d3d0c8"))
+                table.setItem(row, 0, number)
+                holder = QWidget()
+                holder.setStyleSheet("background: white;")
+                cell = QHBoxLayout(holder)
+                cell.setContentsMargins(0, 0, 0, 0)
+                enable = QCheckBox()
+                enable.setAccessibleName(f"Deck {deck} Rod {row + 1} Enable")
+                enable.toggled.connect(lambda checked, idx=i: self._toggle(idx, checked))
+                cell.addWidget(enable, 0, Qt.AlignCenter)
+                table.setCellWidget(row, 1, holder)
+                self.enables[i] = enable
+                position = QDoubleSpinBox()
+                position.setAccessibleName(f"Deck {deck} Rod {row + 1} Position")
+                position.setDecimals(3)
+                position.setRange(low, high)
+                position.setSingleStep(0.01)
+                position.setAlignment(Qt.AlignRight)
+                position.setKeyboardTracking(False)
+                position.setToolTip(f"Home {rod_home(channel, deck):.3f}")
+                position.setStyleSheet("QDoubleSpinBox {background: white;} "
+                                       "QDoubleSpinBox::up-button:!focus, QDoubleSpinBox::down-button:!focus { width: 0px; }"
+                                       "QDoubleSpinBox:disabled {background: #838383; color: #838383;}")
+                position.valueChanged.connect(lambda value, idx=i: self._move_rod(idx, value))
+                table.setCellWidget(row, 2, position)
+                self.positions[i] = position
+        side.addStretch(1)
+        self.refresh(deepcopy(records), na)
 
-    def _refresh_table(self):
-        self._loading = True
-        self.table.setRowCount(len(self.records))
-        for row, record in enumerate(self.records):
-            deck = QTableWidgetItem(f"DECK {int(record.get('deck', 1))}")
-            deck.setFlags(deck.flags() & ~Qt.ItemIsEditable)
-            rod = QTableWidgetItem(str(record["rod"]))
-            rod.setFlags(rod.flags() & ~Qt.ItemIsEditable)
-            enabled = QTableWidgetItem("")
-            enabled.setCheckState(Qt.Checked if record.get("enabled") else Qt.Unchecked)
-            score = QTableWidgetItem(str(record.get("score", "-")))
-            score.setFlags(score.flags() & ~Qt.ItemIsEditable)
-            self.table.setItem(row, 0, deck)
-            self.table.setItem(row, 1, rod)
-            self.table.setItem(row, 2, enabled)
-            self.table.setItem(row, 3, QTableWidgetItem(f"{float(record['position']):.3f}"))
-            self.table.setItem(row, 4, score)
-        self._loading = False
-        self._update_status()
-
-    def _update_status(self):
-        enabled_count = sum(bool(record.get("enabled")) for record in self.records)
-        self.auto_status.setText(
-            f"Enabled rods: {enabled_count} of {MAX_RODS_PER_CHANNEL}"
-        )
-
-    def _item_changed(self, item):
-        if self._loading or not 0 <= item.row() < len(self.records):
-            return
-        row = item.row()
-        if item.column() == 2:
-            self.records[row]["enabled"] = item.checkState() == Qt.Checked
-        elif item.column() == 3:
-            try:
-                position = float(item.text())
-            except ValueError:
-                return
-            if 0.0 <= position <= 1.0:
-                self.records[row]["position"] = position
-        self.records[row]["score"] = "-"
-        self.chart.rods = self.records
-        self.chart.update()
-        self._update_status()
-        self.on_changed()
-
-    def _rod_dragged(self, row, position):
-        self.records[row]["position"] = position
-        self.records[row]["score"] = "-"
-        self._loading = True
-        self.table.item(row, 3).setText(f"{position:.3f}")
-        self.table.item(row, 4).setText("-")
-        self._loading = False
-        self.on_changed()
-
-    def set_specular(self, enabled):
-        self.chart.specular = enabled
-        self.chart.update()
-
-    def collect(self):
-        records = []
-        for row, record in enumerate(self.records):
-            try:
-                position = float(self.table.item(row, 3).text())
-            except (AttributeError, TypeError, ValueError):
-                QMessageBox.warning(self, "Rod Positions", "Rod positions must be numeric.")
-                return None
-            if not 0.0 <= position <= 1.0:
-                QMessageBox.warning(
-                    self,
-                    "Rod Positions",
-                    "Rod positions must be between 0.000 and 1.000.",
-                )
-                return None
-            records.append(
-                {
-                    "rod": int(record["rod"]),
-                    "deck": int(record.get("deck", 1)),
-                    "enabled": self.table.item(row, 2).checkState() == Qt.Checked,
-                    "channel": self.channel,
-                    "position": position,
-                    "score": self.table.item(row, 4).text(),
-                }
-            )
+    def refresh(self, records, na):
         self.records = records
-        self.chart.rods = self.records
-        return deepcopy(records)
-
-    def analyze(self):
-        if self.collect() is None:
-            return
-        samples = spectral_energy_samples(
-            self.channel,
-            self.chart.box_index,
-        )
-        baseline = max(value for _position, value, _background in samples)
-        maximum_depth = max(
-            0.01,
-            baseline - min(value for _position, value, _background in samples),
-        )
-        self._loading = True
-        for row, record in enumerate(self.records):
-            energy, _background = spectral_energy_at(
-                self.channel,
-                record["position"],
-                self.chart.box_index,
-            )
-            depth_ratio = max(0.0, min(1.0, (baseline - energy) / maximum_depth))
-            score = f"{70.0 + depth_ratio * 29.0:.1f}" if record["enabled"] else "-"
-            record["score"] = score
-            self.table.item(row, 4).setText(score)
-        self._loading = False
+        self.chart.rods = records
+        self.chart.na = na
+        for i, record in enumerate(records):
+            enabled = bool(record["enabled"])
+            self.enables[i].blockSignals(True)
+            self.enables[i].setChecked(enabled)
+            self.enables[i].blockSignals(False)
+            self.positions[i].setEnabled(enabled)
+            self._display(i, rod_value(self.channel, record["position"]))
         self.chart.update()
 
-    def recalculate(self, numerical_aperture=0.90):
-        channel_rods = recalculate_rod_records(
-            self.records,
-            self.chart.boxes,
-            numerical_aperture,
-        )
-        self.records = [
-            record for record in channel_rods
-            if int(record["channel"]) == self.channel
-        ]
-        self.chart.rods = self.records
-        self._refresh_table()
+    def _display(self, index, value):
+        spin = self.positions[index]
+        spin.blockSignals(True)
+        spin.setValue(value)
+        spin.blockSignals(False)
+
+    def _toggle(self, index, checked):
+        record = self.records[index]
+        record["enabled"] = checked
+        self.positions[index].setEnabled(checked)
+        self._move_rod(index, rod_home(self.channel, record["deck"]))
+
+    def _move_rod(self, index, value):
+        self._display(index, value)
+        self.records[index]["position"] = rod_fraction(self.channel, self.positions[index].value())
+        self.records[index]["score"] = "-"
         self.chart.update()
+        self.on_changed()
 
 
 class SpectralEnergyChart(QWidget):
-    ROD_COLORS = ["#2857e8", "#ed3ad2", "#189940", "#00c9d8", "#e12d2d"]
-
-    def __init__(self, channel, rods, boxes, specular, on_dragged, parent=None):
-        super().__init__(parent)
+    def __init__(self, channel, boxes, specular, on_dragged):
+        super().__init__()
         self.channel = channel
-        self.rods = rods
+        self.rods = []
+        self.na = 0.90
         self.boxes = boxes
         self.box_index = 0
         self.specular = specular
         self.on_dragged = on_dragged
         self.drag_row = None
-        self.zoomed = False
-        self.setMinimumSize(570, 430)
+        self.view_start, self.view_width = 0.0, 1.0
+        self.setMinimumSize(420, 310)
+
+    def toggle_zoom(self):
+        if self.view_width < 1.0:
+            self.view_start, self.view_width = 0.0, 1.0
+        else:
+            focus = next((r["position"] for r in self.rods if r["enabled"]), 0.5)
+            self.view_start, self.view_width = max(0.0, min(0.5, focus - 0.25)), 0.5
+        self.update()
 
     def _plot_rect(self):
-        return (48, 28, max(1, self.width() - 70), max(1, self.height() - 76))
+        return (64, 34, self.width() - 88, self.height() - 92)
+
+    def _x(self, position):
+        left, _, width, _ = self._plot_rect()
+        return left + round((position - self.view_start) / self.view_width * width)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
         pos = event.position() if hasattr(event, "position") else event.pos()
-        left, _top, width, _height = self._plot_rect()
-        nearest = None
-        distance = 12.0
-        for row, record in enumerate(self.rods):
-            if not record.get("enabled"):
-                continue
-            x = left + float(record["position"]) * width
-            if abs(pos.x() - x) < distance:
-                distance = abs(pos.x() - x)
-                nearest = row
-        self.drag_row = nearest
+        self.drag_row = None
+        _, top, _, height = self._plot_rect()
+        if self.specular and abs(pos.x() - self._x(0.5)) <= 3 and pos.y() < top + height - 5:
+            return
+        # Several rods can share a Home position. Each still has its own spin control.
+        distance = 10
+        for i, record in enumerate(self.rods):
+            delta = abs(pos.x() - self._x(record["position"]))
+            if record["enabled"] and delta <= distance:
+                distance = delta
+                self.drag_row = i
 
     def mouseMoveEvent(self, event):
         if self.drag_row is None:
             return
         pos = event.position() if hasattr(event, "position") else event.pos()
-        left, _top, width, _height = self._plot_rect()
-        position = max(0.0, min(1.0, (pos.x() - left) / width))
-        self.rods[self.drag_row]["position"] = position
-        self.on_dragged(self.drag_row, position)
-        self.update()
+        left, _, width, _ = self._plot_rect()
+        p = self.view_start + max(0, min(1, (pos.x() - left) / width)) * self.view_width
+        self.on_dragged(self.drag_row, rod_value(self.channel, p))
 
     def mouseReleaseEvent(self, event):
         self.drag_row = None
@@ -2042,46 +2216,87 @@ class SpectralEnergyChart(QWidget):
         try:
             painter.fillRect(self.rect(), QColor("#d3d0c8"))
             left, top, width, height = self._plot_rect()
-            painter.setPen(QPen(QColor("#333333"), 1))
-            painter.drawLine(left, top + height, left + width, top + height)
-            painter.drawLine(left, top, left, top + height)
-            painter.drawText(8, 20, "Energy")
-            painter.drawText(left + width // 2 - 24, self.height() - 12, "Position")
-            scale = 1.45 if self.zoomed else 1.0
-            previous_green = None
-            previous_red = None
-            for pixel in range(width + 1):
-                normalized = pixel / max(1, width)
-                green, red = spectral_energy_at(self.channel, normalized, self.box_index)
-                x = left + pixel
-                green_point = (x, top + height - int(green * height * 0.92 * scale))
-                red_point = (x, top + height - int(red * height * 0.92 * scale))
-                if previous_green:
-                    painter.setPen(QPen(QColor("#00b928"), 1))
-                    painter.drawLine(previous_green[0], previous_green[1], green_point[0], green_point[1])
-                    painter.setPen(QPen(QColor("#e12b2b"), 1))
-                    painter.drawLine(previous_red[0], previous_red[1], red_point[0], red_point[1])
-                previous_green = green_point
-                previous_red = red_point
-            for row, record in enumerate(self.rods):
-                if not record.get("enabled"):
+            bottom = top + height
+            painter.setPen(QColor("#151515"))
+            painter.drawLine(left, bottom, left + width, bottom)
+            painter.drawLine(left, top, left, bottom)
+            font = painter.font()
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(QRectF(left, 2, width, 24), Qt.AlignCenter, "Spectral Energy Chart")
+            painter.drawText(QRectF(left, bottom + 30, width, 24), Qt.AlignCenter, "Position")
+            painter.save()
+            painter.translate(15, top + height / 2)
+            painter.rotate(-90)
+            painter.drawText(QRectF(-50, -12, 100, 24), Qt.AlignCenter, "Energy")
+            painter.restore()
+            font.setBold(False)
+            font.setPixelSize(11)
+            painter.setFont(font)
+            limit = int(rod_span(self.channel) / 2)
+            step = 3 if width >= 600 else 6
+            for value in range(-limit, limit + 1, step):
+                x = self._x(rod_fraction(self.channel, value))
+                if not left <= x <= left + width:
                     continue
-                color = QColor(self.ROD_COLORS[(int(record.get("deck", 1)) - 1) % len(self.ROD_COLORS)])
-                x = left + int(float(record["position"]) * width)
-                painter.setPen(QPen(color, 2))
-                painter.drawLine(x, top, x, top + height)
-            if self.specular and self.channel in (1, 2):
-                x = left + width // 2
-                painter.setPen(QPen(QColor("#1a4aa5"), 3))
-                painter.drawLine(x, top, x, top + height)
+                painter.drawLine(x, bottom, x, bottom + 4)
+                painter.drawText(QRectF(x - 15, bottom + 5, 30, 15), Qt.AlignCenter, str(value))
+            painter.drawText(left + width - 24, bottom + 32, "Home")
+            ceiling = 2400
+            for value in range(0, ceiling + 1, 100 if height > 540 else 200):
+                y = bottom - round(value * height / ceiling)
+                painter.drawLine(left - 4, y, left, y)
+                painter.drawText(QRectF(21, y - 9, 36, 18), Qt.AlignCenter, str(value))
+            painter.save()
+            painter.setClipRect(left, top, width + 1, height + 1)
+            colors = FourierFilterTrainingDialog.BOX_COLORS
+            indexes = [i for i, box in enumerate(self.boxes)
+                       if str(self.channel) in {str(c) for c in box.get("channels", [])}]
+            if not indexes:
+                painter.drawText(QRectF(left, top, width, height), Qt.AlignCenter,
+                                 "No training boxes assigned to this channel")
+            for n, index in enumerate(indexes):
+                path = QPainterPath()
+                low, high = rod_limits(self.channel, 5)
+                for pixel in range(width + 1):
+                    p = self.view_start + pixel / width * self.view_width
+                    value = rod_value(self.channel, p)
+                    if not low <= value <= high:
+                        continue
+                    energy, _ = spectral_energy_at(self.channel, 0.5 + (p - 0.5) * self.na / 0.90, index)
+                    # Separate the simulated box traces, retaining the troughs of each spectrum.
+                    baseline = 2050 if len(indexes) == 1 else 350 + 1800 * n / (len(indexes) - 1)
+                    y = bottom - max(0, baseline * energy / 0.86) * height / ceiling
+                    if path.elementCount():
+                        path.lineTo(left + pixel, y)
+                    else:
+                        path.moveTo(left + pixel, y)
+                painter.setPen(QPen(QColor(colors[index % len(colors)]), 2 if index == self.box_index else 1))
+                painter.drawPath(path)
+            painter.restore()
+            painter.setClipRect(left - 5, top, width + 11, height + 6)
+            for record in self.rods:
+                if record["enabled"]:
+                    color = QColor(DECK_COLORS[record["deck"] - 1])
+                    x = self._x(record["position"])
+                    painter.setPen(QPen(color, 1, Qt.DashLine))
+                    painter.drawLine(x, top, x, bottom)
+                    painter.fillRect(x - 5, bottom - 5, 10, 10, color)
+            if self.specular and self.channel < 3:
+                painter.setPen(QPen(QColor("#153fbc"), 3))
+                painter.drawLine(self._x(0.5), top, self._x(0.5), bottom)
         finally:
             painter.end()
 
 
 class FourierImagesDialog(QDialog):
-    def __init__(self, box_index, parent=None):
+    def __init__(self, box_index, parent=None, *, scores=None, box=None):
         super().__init__(parent)
         self.box_index = max(0, int(box_index))
+        self.scores = list(scores) if scores is not None else [100.0] * 3
+        box = box or {}
+        phase = self.box_index + sum((i + 1) * float(box.get(key, 0))
+                                     for i, key in enumerate(("x", "y", "width", "height")))
         self.previews = []
         self.setWindowTitle("AIT Char - Fourier Filter Images")
         self.resize(1180, 760)
@@ -2101,14 +2316,18 @@ class FourierImagesDialog(QDialog):
         images.setSpacing(3)
         images.addWidget(QLabel(""), 0, 0)
         for channel in range(1, 4):
+            images.setColumnStretch(channel, 1)
             channel_label = QLabel(f"Channel {channel}")
             channel_label.setAlignment(Qt.AlignCenter)
             images.addWidget(channel_label, 0, channel)
         images.addWidget(QLabel("Without FF"), 1, 0)
         images.addWidget(QLabel("With FF"), 2, 0)
         for row, filtered in enumerate((False, True), start=1):
+            images.setRowStretch(row, 1)
             for channel in range(1, 4):
                 preview = FourierPatternPreview(filtered, channel)
+                preview.phase = phase
+                preview.suppression = self.scores[channel - 1]
                 self.previews.append(preview)
                 images.addWidget(preview, row, channel)
         layout.addLayout(images, 1)
@@ -2239,18 +2458,11 @@ class FourierImagesDialog(QDialog):
         self._append_log("Before/after FF images registered by channel and training box.")
 
     def _analyze_images(self):
-        scores = []
-        for channel in range(1, 4):
-            samples = spectral_energy_samples(channel, self.box_index)
-            energies = [energy for _position, energy, _background in samples]
-            baseline = max(energies)
-            suppression = 100.0 * (baseline - min(energies)) / max(0.01, baseline)
-            scores.append(suppression)
         self.analysis_result.setText(
             "FF suppression: "
             + " | ".join(
-                f"CH{channel} {score:.1f}%"
-                for channel, score in enumerate(scores, start=1)
+                f"CH{channel} {score:.2f}%" if score is not None else f"CH{channel} —"
+                for channel, score in enumerate(self.scores, start=1)
             )
         )
         self._append_log("Fourier-filter suppression analysis completed.")
@@ -2294,6 +2506,8 @@ class FourierPatternPreview(QWidget):
         super().__init__(parent)
         self.filtered = filtered
         self.channel = channel
+        self.phase = 0
+        self.suppression = 100.0
         self.lut_low = 0
         self.lut_high = 4095
         self.palette = "Spectrum"
@@ -2319,13 +2533,22 @@ class FourierPatternPreview(QWidget):
             painter.translate(self.width() / 2, self.height() / 2)
             painter.scale(zoom_scale, zoom_scale)
             painter.translate(-self.width() / 2, -self.height() / 2)
-            paint_simulated_die(
-                painter,
-                self.rect(),
-                channel=self.channel,
-                filtered=self.filtered,
-                grayscale=grayscale,
-            )
+            # AIT Char uses a 12-bit pseudo-color ramp. Keep the pattern identical
+            # across both rows and attenuate only the repeated signal after FF.
+            if self.suppression is not None:
+                gain = 1 - self.suppression / 100 if self.filtered else 1.0
+                for y in range(self.height()):
+                    phase = y * (1.2 + self.channel * 0.14) + self.phase * 3
+                    signal = (0.60 + 0.24 * sin(phase) + 0.13 * sin(phase * 2.2))
+                    value = signal * (2600, 1450, 1850)[self.channel - 1] * gain
+                    level = max(0.0, min(1.0, (value - self.lut_low) / max(1, self.lut_high - self.lut_low)))
+                    color = (QColor.fromRgbF(level, level, level) if grayscale else
+                             QColor.fromHsvF((1 - level) * 5 / 6, 1.0, 1.0))
+                    painter.setPen(color)
+                    painter.drawLine(0, y, self.width(), y)
+            else:
+                painter.setPen(QColor("white"))
+                painter.drawText(self.rect(), Qt.AlignCenter, "Channel not assigned to this box")
             painter.restore()
             if self.show_grid:
                 painter.setPen(QPen(QColor(245, 245, 245, 150), 1))

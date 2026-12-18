@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ...machine_profile import SCAN_LINES, collection_optics, iris_options
 from ..iris import set_iris_choices
-from ..die_grid import InspectionGrid, inspection_geometry, inspection_layout
+from ..die_grid import InspectionGrid, care_rectangles, inspection_geometry, inspection_layout
 from ..reticle import reticle_indices
 from ..optics_files import OpticsFiles, validate_name
 from ..optics import OpticsControls, PIXEL_SIZES, draw_sizing_ruler, magnification, shade_preview
@@ -13043,13 +13043,9 @@ class ReviewWorkspace(QDialog):
     def _care_area_rects(self):
         care, dont_care = [], []
         for test in (self.current_recipe or {}).get("tests") or []:
-            for group in (test.get("care_areas") or {}).get("groups") or []:
-                name = str(group.get("name") or "")
-                kind = str(group.get("type") or group.get("care") or "")
-                target = dont_care if "do not" in name.lower() or kind in ("False", "Do Not Care", "DNCA") else care
-                for area in group.get("areas") or []:
-                    if len(area) >= 4:
-                        target.append(area[:4])
+            included, excluded = care_rectangles(test)
+            care.extend(included)
+            dont_care.extend(excluded)
         if not care and not dont_care:
             care = [[0.35, 0.35, 0.12, 0.08], [0.52, 0.48, 0.1, 0.1]]
             dont_care = [[0.62, 0.32, 0.10, 0.08]]

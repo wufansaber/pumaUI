@@ -109,7 +109,7 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
         test["care_areas"]["groups"] = [
             {
                 "name": "Full Die",
-                "kind": "DCA",
+                "kind": "CA",
                 "threshold": "Default",
                 "status": "OK",
                 "enabled": True,
@@ -121,6 +121,16 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
             }
         ]
         prepared["tests"] = [test]
+
+    # Older simulator demos labeled the generated inspection rectangle as DCA.
+    # Limit migration to that specific template, never a user-named DCA alone.
+    if wafer_properties["type"] != "Blank":
+        for test in prepared.get("tests") or []:
+            for group in (test.get("care_areas") or {}).get("groups") or []:
+                if (group.get("kind") == "DCA" and group.get("name") == "Full Die"
+                        and group.get("threshold") == "Default" and group.get("cag_code") == 1
+                        and group.get("areas") == [[0.05, 0.05, 0.90, 0.90]]):
+                    group["kind"] = "CA"
 
     test_names = [
         test.get("name", f"Test {index + 1}")

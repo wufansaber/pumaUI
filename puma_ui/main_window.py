@@ -26,7 +26,7 @@ from .modules.inspection_matching import InspectionMatchingUtilityDialog
 from .modules.inspection_tests import SamplePlanColorsDialog, TestsSetupDialog
 from .modules.inspection_tests.fourier import fourier_channel_training_score
 from .modules.inspection_tests.light_training import light_channel_metrics
-from .modules.die_grid import InspectionGrid, inspection_layout
+from .modules.die_grid import InspectionGrid, care_rectangles, inspection_layout
 from .modules.inspection_tests.sample_plan import inspectable_die_count, paint_sample_grid
 from .modules.lot_plan import LotPlanDialog, update_lot_plan_tests, validate_lot_plan
 from .modules.results_review import (
@@ -170,6 +170,7 @@ from .qt_compat import (
     QPrinter,
     QPropertyAnimation,
     QPushButton,
+    QRectF,
     QScrollArea,
     QSize,
     QSizePolicy,
@@ -371,45 +372,42 @@ class CareAreasPreview(QWidget):
         self.show_magnifier = show_magnifier
         self.setFixedSize(width, height)
         self.setMouseTracking(True)
+        self.rectangles = ([], [])
+        self.wafer = False
+        self.aspect = 1.0
 
-    def paintEvent(self, event):  # noqa: N802 - Qt override
+    def set_test(self, test):
+        state = test.get("care_areas") or {}
+        self.rectangles = care_rectangles(test)
+        self.wafer = state.get("coordinate_space") == "wafer"
+        width, height = state.get("die_size_um") or (5100, 16600)
+        self.aspect = 1.0 if self.wafer else max(1, float(width)) / max(1, float(height))
+        self.update()
+
+    def paintEvent(self, event):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing)
-            magnifier_gap = 28 if self.show_magnifier else 8
-            card_width = max(36, int(self.width() * 0.30))
-            card_height = max(48, self.height() - 8)
-            card_x = max(4, (self.width() - magnifier_gap - card_width) // 2)
-            card = self.rect().__class__(card_x, 2, card_width, card_height)
-            painter.fillRect(card, QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#d0d0d0"), 1))
-            painter.drawRect(card)
-
-            def place(x_ratio, y_ratio, w_ratio, h_ratio):
-                return (
-                    card.left() + int(card.width() * x_ratio),
-                    card.top() + int(card.height() * y_ratio),
-                    max(6, int(card.width() * w_ratio)),
-                    max(6, int(card.height() * h_ratio)),
-                )
-
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#00c000"))
-            painter.drawRect(*place(0.22, 0.05, 0.46, 0.13))
-            painter.setBrush(QColor("#c48a12"))
-            painter.drawRect(*place(0.16, 0.40, 0.42, 0.16))
-            hatch_x, hatch_y, hatch_w, hatch_h = place(0.52, 0.66, 0.30, 0.11)
-            painter.setBrush(QColor("#8d9a22"))
-            painter.drawRect(hatch_x, hatch_y, hatch_w, hatch_h)
+            available = self.width() - (28 if self.show_magnifier else 8)
+            height = min(self.height() - 8, available / self.aspect)
+            width = height * self.aspect
+            left, top = (available - width) / 2 + 4, (self.height() - height) / 2
+            outline = QPainterPath()
+            bounds = QRectF(left, top, width, height)
+            if self.wafer:
+                outline.addEllipse(bounds)
+            else:
+                outline.addRect(bounds)
+            painter.fillPath(outline, QColor("#ffffff"))
             painter.save()
-            painter.setClipRect(hatch_x, hatch_y, hatch_w, hatch_h)
-            painter.setPen(QPen(QColor("#5c6810"), 1))
-            step = max(3, min(hatch_w, hatch_h) // 4)
-            for line_x in range(hatch_x, hatch_x + hatch_w, step):
-                painter.drawLine(line_x, hatch_y, line_x, hatch_y + hatch_h)
-            for line_y in range(hatch_y, hatch_y + hatch_h, step):
-                painter.drawLine(hatch_x, line_y, hatch_x + hatch_w, line_y)
+            painter.setClipPath(outline)
+            for rectangles, color in zip(self.rectangles, ("#919508", "#424846")):
+                for x, y, w, h in rectangles:
+                    painter.fillRect(QRectF(left + x * width, top + y * height,
+                                            max(1, w * width), max(1, h * height)), QColor(color))
             painter.restore()
+            painter.setPen(QPen(QColor("#888888"), 1))
+            painter.drawPath(outline)
             if self.show_magnifier:
                 painter.setBrush(Qt.NoBrush)
                 painter.setPen(QPen(QColor("#8a8a8a"), 1.4))
@@ -928,10 +926,6 @@ class PumaMainWindow(QMainWindow):
         reset_zoom.triggered.connect(self.reset_wafermap_zoom)
         view_menu.addAction(reset_zoom)
         self.wafermap_image_menu = view_menu.addMenu("Wafermap Image")
-        self.acquire_wafermap_image_action = self.wafermap_image_menu.addAction(
-            "Acquire",
-            self.acquire_wafermap_image,
-        )
         self.toggle_wafermap_image_action = self.wafermap_image_menu.addAction(
             "Toggle WaferMap Image"
         )
@@ -939,6 +933,9 @@ class PumaMainWindow(QMainWindow):
         self.toggle_wafermap_image_action.setEnabled(False)
         self.toggle_wafermap_image_action.triggered.connect(
             self.toggle_wafermap_image_from_menu
+        )
+        self.acquire_wafermap_image_action = self.wafermap_image_menu.addAction(
+            "Acquire", self.acquire_wafermap_image
         )
         view_menu.addAction("Images", self.open_last_alignment_swath_image)
         toolbars_menu = view_menu.addMenu("Toolbars")
@@ -997,10 +994,11 @@ class PumaMainWindow(QMainWindow):
         click_and_mark.triggered.connect(self.open_click_and_mark_configuration)
         view_menu.addAction(click_and_mark)
         view_menu.addAction("Camera Image", self.open_image_display)
-        view_menu.addAction(
+        self.edit_care_areas_action = view_menu.addAction(
             "Edit Care Areas Toolbar",
             lambda: self._navigate_to("test_care_areas"),
         )
+        view_menu.aboutToShow.connect(self._refresh_care_area_action)
         view_logs = view_menu.addMenu("Logs")
         self._populate_log_menu(view_logs)
         view_menu.addSeparator()
@@ -1655,15 +1653,22 @@ class PumaMainWindow(QMainWindow):
         self._toolbar_status(f"Ruler {'ON' if self.ruler_visible else 'OFF'}")
 
     def _toggle_wafermap_image(self):
-        if not self.wafermap_image_acquired:
-            self.wafermap_image_button.setChecked(False)
-            self._toolbar_status("Acquire a wafermap image before displaying it")
-            return
-        self.wafermap_image_visible = self.wafermap_image_button.isChecked()
+        self.toggle_wafermap_image_from_menu(self.wafermap_image_button.isChecked())
+
+    def _active_care_editor(self):
+        stack = getattr(self, "workspace_stack", None)
+        page = stack.currentWidget() if stack is not None else None
+        return page.care_area_page if isinstance(page, TestsSetupDialog) else None
+
+    def _tests_page_changed(self, page):
+        if page.care_area_page is not None:
+            editor = page.care_area_page
+            editor.view_menu_bar.hide()
+            editor.macro_view_action.changed.connect(self._sync_wafermap_image_controls)
+            editor.acquire_macro_action.changed.connect(self._sync_wafermap_image_controls)
         self._sync_wafermap_image_controls()
-        self._toolbar_status(
-            f"Wafermap image {'ON' if self.wafermap_image_visible else 'OFF'}"
-        )
+        if self._active_route_key == "tests":
+            self._update_navigation_strip("tests")
 
     def _set_navigation_bar_visible(self, visible: bool):
         if hasattr(self, "navigation_strip_widget"):
@@ -1677,6 +1682,7 @@ class PumaMainWindow(QMainWindow):
             action.setVisible(bool(visible))
         for widget in getattr(self, "setup_toolbar_widgets", []):
             widget.setVisible(bool(visible))
+        self._sync_wafermap_image_controls()
 
     def _set_setup_toolbar_user_visible(self, visible: bool):
         self.setup_toolbar_user_visible = bool(visible)
@@ -1705,6 +1711,9 @@ class PumaMainWindow(QMainWindow):
             workspace.set_review_image_toolbar_visible(visible)
 
     def reset_wafermap_zoom(self):
+        editor = self._active_care_editor()
+        if editor:
+            editor._fit_die_view()
         if hasattr(self, "wafermap_zoom_combo"):
             self.wafermap_zoom_combo.setCurrentText("100")
         self.statusBar().showMessage("Wafermap zoom reset to 100%", 4000)
@@ -1716,17 +1725,31 @@ class PumaMainWindow(QMainWindow):
             return
         if percent <= 0:
             return
+        editor = self._active_care_editor()
+        if editor:
+            editor.zoom.setValue(round(percent))
+            return
         page = getattr(self, "workspace_pages", {}).get("wafer_map")
         if page is not None and hasattr(page, "set_map_zoom"):
             page.set_map_zoom(100.0 / percent)
 
     def acquire_wafermap_image(self):
+        editor = self._active_care_editor()
+        if editor:
+            editor.acquire_macro_action.trigger()
+            return
         self.wafermap_image_acquired = True
         self.wafermap_image_visible = True
         self._sync_wafermap_image_controls()
         self.statusBar().showMessage("Wafermap MacroView image acquired and displayed", 4000)
 
     def toggle_wafermap_image_from_menu(self, checked=None):
+        editor = self._active_care_editor()
+        if editor:
+            action = editor.macro_view_action
+            if action.isEnabled():
+                action.setChecked(checked if isinstance(checked, bool) else not action.isChecked())
+            return
         if not self.wafermap_image_acquired:
             self.wafermap_image_visible = False
             self._sync_wafermap_image_controls()
@@ -1747,14 +1770,20 @@ class PumaMainWindow(QMainWindow):
         )
 
     def _sync_wafermap_image_controls(self):
+        editor = self._active_care_editor()
+        available = editor.macro_view_action.isEnabled() if editor else self.wafermap_image_acquired
+        visible = editor.macro_view_action.isChecked() if editor else self.wafermap_image_visible
+        if hasattr(self, "acquire_wafermap_image_action"):
+            self.acquire_wafermap_image_action.setEnabled(not editor or editor.acquire_macro_action.isEnabled())
         if hasattr(self, "wafermap_image_button"):
             self.wafermap_image_button.blockSignals(True)
-            self.wafermap_image_button.setChecked(self.wafermap_image_visible)
+            self.wafermap_image_button.setEnabled(available)
+            self.wafermap_image_button.setChecked(visible)
             self.wafermap_image_button.blockSignals(False)
         if hasattr(self, "toggle_wafermap_image_action"):
             self.toggle_wafermap_image_action.blockSignals(True)
-            self.toggle_wafermap_image_action.setEnabled(self.wafermap_image_acquired)
-            self.toggle_wafermap_image_action.setChecked(self.wafermap_image_visible)
+            self.toggle_wafermap_image_action.setEnabled(available)
+            self.toggle_wafermap_image_action.setChecked(visible)
             self.toggle_wafermap_image_action.blockSignals(False)
 
     def _change_toolbar_magnification(self, direction: int):
@@ -1871,7 +1900,7 @@ class PumaMainWindow(QMainWindow):
         }
 
     def _navigate_to(self, route_key: str, *, record: bool = True):
-        if route_key in ("test_sample_plan", "test_fourier_filter"):
+        if route_key in ("test_sample_plan", "test_fourier_filter", "test_care_areas"):
             return self.open_tests_setup(initial_module=route_key.removeprefix("test_"))
         if route_key == "select_inspection":
             return self.open_inspection_recipe()
@@ -1929,7 +1958,7 @@ class PumaMainWindow(QMainWindow):
         page.show()
         self._active_route_key = route_key
         if hasattr(self, "left_navigation"):
-            self.left_navigation.setVisible(route_key not in {"home", "run_commands"})
+            self.left_navigation.setVisible(route_key not in {"home", "run_commands"} and not self._active_care_editor())
         self._set_setup_toolbar_visible(route_key not in {"home", "run_commands"})
         self._update_wafer_drawer_selection(route_key)
         if route_key == "setup_run":
@@ -2025,6 +2054,10 @@ class PumaMainWindow(QMainWindow):
                 route_key = "test_sample_plan"
             elif route_key == "tests" and getattr(page, "fourier_page", None) is not None:
                 route_key = "test_fourier_filter"
+            elif route_key == "tests" and getattr(page, "care_area_page", None) is not None:
+                route_key = "test_care_areas"
+            if hasattr(self, "left_navigation"):
+                self.left_navigation.setVisible(route_key not in {"home", "run_commands", "test_care_areas"})
             self._sync_test_edit_actions(route_key)
         self.home_button.setChecked(route_key == "home")
         self._rebuild_breadcrumb(route_key)
@@ -2128,7 +2161,7 @@ class PumaMainWindow(QMainWindow):
     def _close_active_test_editor(self):
         page = self.workspace_stack.currentWidget()
         if isinstance(page, TestsSetupDialog):
-            editor = page.fourier_page or page.sample_plan_page
+            editor = page.fourier_page or page.sample_plan_page or page.care_area_page
             if editor is not None:
                 editor.reject()
                 return True
@@ -2384,7 +2417,7 @@ class PumaMainWindow(QMainWindow):
             self._toggle_wafermap_image,
         )
         self.wafermap_image_button.setCheckable(True)
-        self.wafermap_image_button.setEnabled(True)
+        self.wafermap_image_button.setEnabled(False)
         self.wafermap_zoom_button = self._add_tool_button(
             toolbar,
             "wafermap_zoom",
@@ -2470,6 +2503,7 @@ class PumaMainWindow(QMainWindow):
         self.overview_scroll.setWidget(self._recipe_overview())
         self.home_page = self._main_menu_home()
         self.workspace_stack = QStackedWidget()
+        self.workspace_stack.currentChanged.connect(self._sync_wafermap_image_controls)
         self.workspace_stack.setObjectName("workspaceStack")
         self.workspace_stack.addWidget(self.home_page)
         self.workspace_stack.addWidget(self.overview_scroll)
@@ -3089,6 +3123,8 @@ class PumaMainWindow(QMainWindow):
             tip = f"Open {display_text or title}"
             if title == "Alignment":
                 tip += ". Available after a wafer is loaded. Blank wafers skip alignment."
+            elif title == "Care Areas":
+                tip += ". Patterned wafers require loading, alignment and Die Values."
             elif title in self._LOADED_ALIGNED_OVERVIEW_LINKS:
                 tip += ". Patterned wafers must be loaded and aligned."
             label.setToolTip(tip)
@@ -3534,9 +3570,10 @@ class PumaMainWindow(QMainWindow):
         title = self._overview_heading("Care Areas")
         layout.addWidget(title)
         preview = CareAreasPreview(
-            zoom_callback=self.open_care_area_zoom
+            zoom_callback=lambda index=context["index"]: self.open_care_area_zoom(index)
         )
-        preview.setToolTip("Click the magnifier to view the enlarged Care Area image")
+        context["care_preview"] = preview
+        preview.setToolTip("Olive = Care Area, gray = Don't Care Area. Click the magnifier to enlarge.")
         self.overview_care_previews.append(preview)
         layout.addWidget(preview, alignment=Qt.AlignLeft | Qt.AlignTop)
         border_label, group_count_label = self._add_overview_metric_form(
@@ -4732,9 +4769,13 @@ class PumaMainWindow(QMainWindow):
             f"background: {'#63c96b' if server_status == 'Active (simulated)' else '#e0b55a' if server_status == 'Inactive' else '#d56a62'}; "
             "border: 1px solid #7c786f;"
         )
-        self.wafermap_image_acquired = bool(wafer_map.get("die_pattern_defined"))
-        self.wafermap_image_button.setEnabled(True)
-        if not self.wafermap_image_acquired:
+        image_key = (recipe.get("id"), recipe.get("device"), recipe.get("step"), recipe.get("inspection"),
+                     wafer_type, wafer_map.get("die_pattern_defined"),
+                     wafer_map.get("die_pitch_width"), wafer_map.get("die_pitch_height"),
+                     self._active_orientation_key(recipe))
+        if image_key != getattr(self, "_wafermap_image_key", None):
+            self._wafermap_image_key = image_key
+            self.wafermap_image_acquired = False
             self.wafermap_image_visible = False
         self._sync_wafermap_image_controls()
         self._tests_setup_ready = self._tests_setup_access_ready(self.current_recipe)
@@ -4901,6 +4942,9 @@ class PumaMainWindow(QMainWindow):
             "stage_orientation": self._test_stage_orientation(recipe),
             "wafer_loaded": ready,
             "wafer_aligned": ready,
+            # A completed setup permits offline development, but cannot stand in
+            # for a loaded, aligned wafer when opening the Care Areas editor.
+            "stage_ready": runtime_ready,
             "wafer_geometry_defined": geometry_ready,
             "wafer_map": inspection_layout({**recipe, "wafer_map": wafer_map}),
             "orientation_maps": {
@@ -4917,6 +4961,20 @@ class PumaMainWindow(QMainWindow):
 
     def _test_development_wafer_ready(self, recipe=None):
         return bool(self._test_development_context(recipe)["wafer_aligned"])
+
+    def _care_area_wafer_issue(self):
+        context = self._test_development_context()
+        return TestsSetupDialog.care_area_wafer_issue(
+            self._current_wafer_properties().get("type", "Patterned"),
+            context["wafer_loaded"],
+            context["wafer_aligned"] and context.get("stage_ready", False),
+            context["wafer_geometry_defined"],
+        )
+
+    def _refresh_care_area_action(self):
+        issue = self._care_area_wafer_issue()
+        self.edit_care_areas_action.setEnabled(not issue)
+        self.edit_care_areas_action.setStatusTip(issue)
 
     def _refresh_home_status(self):
         if not hasattr(self, "home_status_labels"):
@@ -4992,7 +5050,12 @@ class PumaMainWindow(QMainWindow):
         initial_module: str | None = None,
         initial_test_index: int | None = None,
     ):
-        if initial_module in ("sample_plan", "fourier_filter"):
+        if initial_module == "care_areas":
+            issue = self._care_area_wafer_issue()
+            if issue:
+                self.statusBar().showMessage(issue)
+                return False
+        if initial_module in ("sample_plan", "fourier_filter", "care_areas"):
             # The overview and the Tests menu share one set of pending test edits.
             page = self._navigate_to("tests")
             if isinstance(page, TestsSetupDialog):
@@ -5003,6 +5066,8 @@ class PumaMainWindow(QMainWindow):
                     page._refresh_current_test()
                 if initial_module == "fourier_filter":
                     page._fourier_training()
+                elif initial_module == "care_areas":
+                    page._care_areas()
                 else:
                     page._sample_plan()
             return page
@@ -5047,17 +5112,13 @@ class PumaMainWindow(QMainWindow):
             ),
             parent=self,
         )
+        dialog.pages.currentChanged.connect(lambda _index: self._tests_page_changed(dialog))
         if initial_module is None:
             dialog.on_edit_state_changed = self._sync_test_edit_actions
-            dialog.pages.currentChanged.connect(
-                lambda _index: self._update_navigation_strip("tests")
-                if self._active_route_key == "tests" else None
-            )
         route_key = {
             "light_level": "test_light_level",
             "sensitivity": "test_sensitivity",
             "defect_filters": "test_defect_filters",
-            "care_areas": "test_care_areas",
         }.get(initial_module, "tests")
         page = self._show_workspace_dialog(
             route_key,
@@ -7270,6 +7331,11 @@ class PumaMainWindow(QMainWindow):
         self._refresh_alarm_alert_state()
 
     def _refresh_wafer_status(self):
+        if hasattr(self, "edit_care_areas_action") and hasattr(self, "workspace_pages"):
+            self._refresh_care_area_action()
+        for page in getattr(self, "workspace_pages", {}).values():
+            if isinstance(page, TestsSetupDialog):
+                page._refresh_external_wafer_context()
         if not hasattr(self, "wafer_status_symbol"):
             return
         loaded = bool(self.wafer_runtime_state.get("wafer_loaded"))
@@ -7719,10 +7785,15 @@ class PumaMainWindow(QMainWindow):
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self.statusBar().showMessage("PILO Noise Box images closed")
 
-    def open_care_area_zoom(self):
+    def open_care_area_zoom(self, index=0):
+        source = self.test_overview_contexts[index]["care_preview"]
+        preview = CareAreasPreview(460, 460, show_magnifier=False)
+        preview.rectangles = source.rectangles
+        preview.wafer = source.wafer
+        preview.aspect = source.aspect
         dialog = OverviewPreviewDialog(
-            "Care Area Image",
-            CareAreasPreview(260, 430, show_magnifier=False),
+            f"Test {index + 1} - Care Areas (Read Only)",
+            preview,
             self,
         )
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
@@ -8016,6 +8087,12 @@ class PumaMainWindow(QMainWindow):
 
     def _guard_loaded_aligned_link(self, title: str, callback):
         def open_link(*_args, title=title, callback=callback):
+            if title == "Care Areas":
+                issue = self._care_area_wafer_issue()
+                if issue:
+                    self.statusBar().showMessage(issue)
+                    return
+                return callback()
             if (self.current_recipe.get("wafer_properties") or {}).get("type") == "Blank":
                 return callback()
             if not self._wafer_is_loaded_and_aligned():
@@ -8213,6 +8290,7 @@ class PumaMainWindow(QMainWindow):
 
     def _apply_test_to_overview(self, test, test_index=0):
         context = self.test_overview_contexts[test_index]
+        context["care_preview"].set_test(test)
         present = bool(test)
         optics = test.get("inspection_optics") or {}
         channels = list(test.get("channels") or [])

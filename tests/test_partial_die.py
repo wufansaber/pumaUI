@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from puma_ui.modules.die_grid import InspectionGrid
+from puma_ui.modules.die_grid import InspectionGrid, care_rectangles, die_coverage
 from puma_ui.modules.inspection_tests.sample_plan import (
     SamplePlanDialog, default_sample_plan, inspectable_die_count,
 )
@@ -111,6 +111,24 @@ class PartialDieTests(unittest.TestCase):
         self.assertIsNone(grid.locate(0, 0))
         self.assertEqual(grid.locate(.02, .3)[:2], (5, 2))
         self.assertEqual(grid.key(5, 2), "1,1")
+
+    def test_patterned_care_and_dont_care_apply_to_full_and_partial_die(self):
+        self.test["care_areas"] = {"groups": [
+            {"kind": "CA", "areas": [[.125, 0, .625, 1], [.5, 0, .375, 1], [.25, 0, .125, 1, "DCA"]]},
+            {"kind": "DCA", "areas": [[.625, 0, .125, 1]]},
+            {"kind": "DCA", "enabled": False, "areas": [[0, 0, 1, 1]]},
+        ]}
+        self.assertAlmostEqual(die_coverage(*care_rectangles(self.test)), .50)
+        grid = InspectionGrid(self.plan, self.layout)
+        left, top = grid.corner(5, 4)
+        for mode in ("Full Die", "Partial Die"):
+            self.plan["inspection_type"] = mode
+            defects = [{"id": i, "test": "T", "x": (left + grid.width*u) / grid.radius,
+                        "y": -(top + grid.height*.5) / grid.radius}
+                       for i, u in enumerate([0, .125, .25, .375, .625, .75, .875])]
+            kept, report = apply_sample_plans(defects, [self.test], self.layout)
+            self.assertEqual([d["id"] for d in kept], [1, 3, 5])
+            self.assertEqual(report["T"]["do_not_inspect"], 4)
 
     def test_care_area_and_boundary_filter_points_in_same_die(self):
         self.test["care_areas"] = {"groups": [
