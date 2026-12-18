@@ -1727,7 +1727,7 @@ class PumaMainWindow(QMainWindow):
             return
         editor = self._active_care_editor()
         if editor:
-            editor.zoom.setValue(round(percent))
+            editor.set_zoom_percent(round(percent))
             return
         page = getattr(self, "workspace_pages", {}).get("wafer_map")
         if page is not None and hasattr(page, "set_map_zoom"):

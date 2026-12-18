@@ -715,7 +715,7 @@ class ManualEntryGateTests(unittest.TestCase):
         button.click()
         self.assertTrue(canvas.macro_image_visible)
         self.assertTrue(toggle.isChecked())
-        editor.zoom.setValue(300)
+        editor.set_zoom_percent(300)
         canvas.vertical_scroll.setValue(canvas.vertical_scroll.maximum() // 4)
         target = canvas.rect().center()
         expected = canvas._from_view(target.x(), target.y())

@@ -277,8 +277,11 @@ Run `scripts\build_windows.ps1`. The script runs the full unit test suite, build
 `dist\Puma9980UI\Puma9980UI.exe`, and creates `release\Puma9980UI-Windows.zip`.
 It separately builds the administrator-only generator at
 `dist\Puma9980KeyGenerator\Puma9980KeyGenerator.exe` and packages it as
-`release\Puma9980-KeyGenerator-Windows.zip`. Do not distribute the generator
-archive with the operator application.
+`release\Puma9980-KeyGenerator-Windows.zip`. The combined administrator package
+`release\Puma9980UI-Admin-Windows.zip` includes `Puma9980UI.exe` and
+`Puma9980KeyGenerator\Puma9980KeyGenerator.exe`. Extract the entire archive
+to preserve both runtime directories. Distribute only `Puma9980UI-Windows.zip`
+to operators who should not be able to generate startup keys.
 
 For an isolated packaged functional check, set `LOCALAPPDATA` to a temporary directory and run:
 

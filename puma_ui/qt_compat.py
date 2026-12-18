@@ -67,6 +67,7 @@ try:
         QTreeWidgetItem,
         QVBoxLayout,
         QWidget,
+        QWidgetAction,
     )
 
     QT_BINDING = "PySide6"
@@ -139,6 +140,7 @@ except ImportError as pyside_error:
             QTreeWidgetItem,
             QVBoxLayout,
             QWidget,
+            QWidgetAction,
         )
 
         QT_BINDING = "PyQt5"

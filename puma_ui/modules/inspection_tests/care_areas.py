@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import math
 from random import Random
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from ..die_grid import InspectionGrid, excluded_group, wafer_care_area
+from .die_view_show import DieViewShowMenu, paint_rulers
+from .measuring_tape import TapeLegend, TapeReading, paint_tape, wafer_origin_um
 from ...qt_compat import (
     QAbstractItemView,
+    QAction,
     QApplication,
     QBrush,
     QCheckBox,
@@ -42,6 +46,8 @@ from ...qt_compat import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
+    QToolTip,
     Qt,
     QVBoxLayout,
     QWidget,
@@ -49,6 +55,74 @@ from ...qt_compat import (
 
 
 GROUP_COLORS = ["#20b9ca", "#e2b313", "#dc5c74", "#7bcb55", "#8f76d7", "#e88432"]
+
+
+def die_view_icon(name):
+    pixmap = QPixmap(48, 48)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    if name in ("Zoom In", "Zoom Out"):
+        painter.setPen(QPen(QColor("#ae5633"), 4, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(4, 20, 10, 14)
+        painter.setPen(QPen(QColor("#e59666"), 1))
+        painter.drawLine(3, 19, 9, 13)
+        painter.setPen(QPen(QColor("#477992"), 1))
+        painter.setBrush(QColor("#a8dfff"))
+        painter.drawEllipse(8, 2, 14, 14)
+        painter.setPen(QPen(QColor("#f2fbff"), 1))
+        painter.drawArc(10, 4, 10, 10, 60 * 16, 95 * 16)
+        painter.setPen(QPen(QColor("#27577a"), 2))
+        painter.drawLine(11, 9, 19, 9)
+        if name == "Zoom In":
+            painter.drawLine(15, 5, 15, 13)
+    elif name == "Zoom to Fit":
+        painter.setBrush(QColor("#373737"))
+        painter.setPen(QPen(QColor("#777777"), 1))
+        painter.drawEllipse(2, 2, 20, 20)
+        painter.setPen(QPen(QColor("#39c532"), 2))
+        painter.drawLine(6, 18, 18, 6)
+        for x, y, step in ((6, 18, 4), (18, 6, -4)):
+            painter.drawLine(x, y, x + step, y)
+            painter.drawLine(x, y, x, y - step)
+    elif name in ("Undo", "Redo"):
+        if name == "Redo":
+            painter.translate(24, 0)
+            painter.scale(-1, 1)
+        path = QPainterPath()
+        path.moveTo(2, 10)
+        path.lineTo(11, 2)
+        path.lineTo(11, 7)
+        path.cubicTo(22, 7, 23, 15, 20, 21)
+        path.quadTo(18, 13, 11, 13)
+        path.lineTo(11, 18)
+        path.closeSubpath()
+        painter.fillPath(path, QColor("#466a9f"))
+    elif name == "Measuring Tape Tool":
+        painter.setPen(QPen(QColor("#39342b"), 1))
+        painter.setBrush(QColor("#f2c216"))
+        painter.drawRect(12, 16, 10, 4)
+        painter.drawLine(22, 15, 22, 22)
+        painter.setBrush(QColor("#d83419"))
+        painter.drawRoundedRect(2, 4, 15, 16, 6, 6)
+        painter.setBrush(QColor("#292929"))
+        painter.drawEllipse(4, 7, 10, 10)
+        painter.drawRect(11, 2, 4, 4)
+        painter.setPen(QPen(QColor("#9ea4aa"), 1))
+        painter.drawLine(6, 10, 12, 14)
+    elif name == "Show":
+        painter.setPen(QPen(QColor("#494837"), 1))
+        painter.setBrush(QColor("#929200"))
+        painter.drawRect(1, 2, 14, 14)
+        painter.setBrush(QColor("#f7f7fa"))
+        painter.drawEllipse(4, 10, 19, 11)
+        painter.setBrush(QColor("#879dcc"))
+        painter.drawEllipse(9, 11, 9, 9)
+        painter.setBrush(QColor("#252535"))
+        painter.drawEllipse(12, 14, 3, 3)
+    painter.end()
+    return QIcon(pixmap)
 
 
 def care_area_hand_icon():
@@ -207,9 +281,9 @@ def default_care_area_state() -> dict:
         "die_size_um": [5100.0, 16600.0],
         "always_use_default_expansion_order": True,
         "expansion_order": ["Default"],
-        "image_opacity": 65,
-        "die_image_opacity": 65,
-        "care_area_opacity": 65,
+        "image_opacity": 100,
+        "die_image_opacity": 100,
+        "care_area_opacity": 100,
         "defect_opacity": 100,
         "setup_review_defects": [],
     }
@@ -687,6 +761,8 @@ class HotSpotInstructionsDialog(QDialog):
 
 
 class CareAreasDialog(QDialog):
+    ZOOM_PERCENTAGES = (25, 50, 75, 100, 150, 200, 300, 400, 800, 1600, 3200, 6400, 12800, 20900)
+
     def __init__(
         self,
         state=None,
@@ -801,33 +877,118 @@ class CareAreasDialog(QDialog):
         layout = QVBoxLayout(pane)
         self.die_view_layout = layout
         layout.setContentsMargins(4, 4, 4, 4)
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(3)
+        self.die_toolbar = QFrame()
+        self.die_toolbar.setObjectName("dieToolbar")
+        self.die_toolbar.setStyleSheet(
+            "QFrame#dieToolbar { border: 1px solid #aaa69e; background: "
+            "qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #f1efe9,stop:1 #cecac2); }"
+            "QToolButton { padding: 1px; }"
+        )
+        toolbar = QHBoxLayout(self.die_toolbar)
+        toolbar.setContentsMargins(5, 1, 3, 1)
+        toolbar.setSpacing(2)
         toolbar.addWidget(QLabel(self.view_name))
-        self.zoom_out_button = QPushButton("-")
-        self.zoom_out_button.setAccessibleName("Zoom out")
-        self.zoom_out_button.setToolTip("Zoom Out")
-        toolbar.addWidget(self.zoom_out_button)
-        self.zoom = QSlider(Qt.Horizontal)
-        self.zoom.setRange(25, 3200)
-        self.zoom.setValue(100)
-        toolbar.addWidget(self.zoom, 1)
+        toolbar.addSpacing(6)
+        toolbar.addWidget(QLabel("Zoom:"))
+
+        def tool(name):
+            button = QToolButton()
+            button.setAutoRaise(True)
+            button.setIcon(die_view_icon(name))
+            button.setIconSize(QSize(23, 23))
+            button.setFixedSize(28, 28)
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            toolbar.addWidget(button)
+            return button
+
+        self.zoom_out_button = tool("Zoom Out")
+        # Use equal slider travel for each doubling, including at high magnification.
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setAccessibleName("Die View zoom")
+        self.zoom_slider.setRange(
+            math.floor(100 * math.log2(self.ZOOM_PERCENTAGES[0] / 100)),
+            math.ceil(100 * math.log2(self.ZOOM_PERCENTAGES[-1] / 100)),
+        )
+        self.zoom_slider.setMaximumWidth(150)
+        self.zoom_slider.setMinimumWidth(55)
+        toolbar.addWidget(self.zoom_slider, 1)
+        self.zoom_in_button = tool("Zoom In")
         self.zoom_value = QComboBox()
-        self.zoom_value.addItems(["25%", "50%", "75%", "100%", "150%", "200%", "300%",
-                                  "400%", "800%", "1600%", "3200%"])
+        self.zoom_value.setAccessibleName("Zoom value")
         self.zoom_value.setEditable(True)
         self.zoom_value.lineEdit().setReadOnly(True)
-        self.zoom_value.setCurrentText("100%")
-        self.zoom_value.setToolTip("Use the mouse wheel over a defect to zoom at its position.")
-        self.zoom_value.setFixedWidth(66)
+        self.zoom_value.setFixedWidth(76)
+        self.zoom_value.addItems([f"{percent}%" for percent in self.ZOOM_PERCENTAGES])
         toolbar.addWidget(self.zoom_value)
-        self.zoom_in_button = QPushButton("+")
-        self.zoom_in_button.setAccessibleName("Zoom in")
-        self.zoom_in_button.setToolTip("Zoom In")
-        toolbar.addWidget(self.zoom_in_button)
-        self.fit_button = QPushButton("Fit")
-        self.fit_button.setToolTip("Zoom to Fit")
-        toolbar.addWidget(self.fit_button)
+        self.fit_button = tool("Zoom to Fit")
+        self.undo_button = tool("Undo")
+        self.redo_button = tool("Redo")
+        self.undo_button.clicked.connect(self._undo)
+        self.redo_button.clicked.connect(self._redo)
+        toolbar.addStretch(2)
+        self.measure_button = tool("Measuring Tape Tool")
+        self.measure_button.setCheckable(True)
+        self.measure_button.toggled.connect(self._toggle_measurement)
+        self.show_button = QToolButton()
+        self.show_button.setIcon(die_view_icon("Show"))
+        self.show_button.setIconSize(QSize(23, 23))
+        self.show_button.setText("Show")
+        self.show_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.show_button.setPopupMode(QToolButton.InstantPopup)
+        self.show_button.setAutoRaise(True)
+        self.acquire_macro_action.setEnabled(not self.blank_wafer)
+        self.show_button.setMenu(self._show_menu())
+        toolbar.addWidget(self.show_button)
+        self.review_button = QPushButton("Review")
+        self.review_button.setEnabled(bool(self.review_rows) and self.wafer_aligned)
+        if not self.defect_data:
+            self.review_button.setToolTip("Attach defect data before opening Setup-Review.")
+        elif not self.review_rows:
+            self.review_button.setToolTip("No attached defects have usable die coordinates.")
+        elif not self.wafer_aligned:
+            self.review_button.setToolTip("Align the wafer before opening Setup-Review.")
+        self.review_button.clicked.connect(self._open_setup_review)
+        layout.addWidget(self.die_toolbar)
+        self.canvas = CareAreaCanvas(
+            self.state,
+            self._area_added,
+            self._area_selected,
+            self._measurement_completed,
+            wafer_map=self.wafer_map,
+            defects=self._display_defects(),
+            on_zoom=self.set_zoom_percent,
+            on_stage_moved=self._stage_moved,
+            on_position_inspected=self._position_inspected,
+        )
+        self.zoom_slider.valueChanged.connect(
+            lambda tick: self.set_zoom_percent(round(100 * 2 ** (tick / 100)))
+        )
+        self.zoom_value.currentTextChanged.connect(self._select_zoom)
+        self.zoom_out_button.clicked.connect(lambda: self.set_zoom_percent(round(self.canvas.zoom * 80)))
+        self.zoom_in_button.clicked.connect(lambda: self.set_zoom_percent(round(self.canvas.zoom * 125)))
+        self.set_zoom_percent(100)
+        self.fit_button.clicked.connect(self._fit_die_view)
+        viewport = QGridLayout()
+        viewport.setSpacing(0)
+        viewport.addWidget(self.canvas, 0, 0)
+        viewport.addWidget(self.canvas.horizontal_scroll, 1, 0)
+        viewport.addWidget(self.canvas.vertical_scroll, 0, 1)
+        layout.addLayout(viewport, 1)
+        self.navigation_info = QLabel(
+            "Wheel  ·  zoom      Middle drag  ·  pan      Ctrl + click  ·  snap to point"
+            + ("" if self.blank_wafer else "      Shift + click  ·  move stage in MacroView")
+        )
+        self.navigation_info.setWordWrap(True)
+        layout.addWidget(self.navigation_info)
+        self.tape_legend = TapeLegend()
+        self.tape_legend.hide()
+        layout.addWidget(self.tape_legend)
+        self.stage_controls = QWidget()
+        stage = QHBoxLayout(self.stage_controls)
+        stage.setContentsMargins(0, 0, 0, 0)
+        stage.setSpacing(3)
+        stage.addWidget(QLabel("Stage"))
         self.move_stage_buttons = {}
         for direction, icon, dx, dy in (
             ("Left", QStyle.SP_ArrowLeft, -0.01, 0.0),
@@ -844,13 +1005,14 @@ class CareAreasDialog(QDialog):
                 lambda checked=False, move_x=dx, move_y=dy: self._nudge_stage(move_x, move_y)
             )
             self.move_stage_buttons[direction] = button
-            toolbar.addWidget(button)
+            stage.addWidget(button)
         self.center_stage_button = QPushButton("Center")
         self.center_stage_button.setFixedWidth(52)
         self.center_stage_button.setAccessibleName("Center stage")
         self.center_stage_button.setToolTip("Move stage to die center")
         self.center_stage_button.clicked.connect(self._center_stage)
-        toolbar.addWidget(self.center_stage_button)
+        stage.addWidget(self.center_stage_button)
+        stage.addStretch()
         self.macro_view_button = QPushButton("MacroView")
         self.macro_view_button.setCheckable(True)
         self.macro_view_button.setEnabled(False)
@@ -858,98 +1020,8 @@ class CareAreasDialog(QDialog):
         self.macro_view_button.toggled.connect(self.macro_view_action.setChecked)
         self.macro_view_action.toggled.connect(self.macro_view_button.setChecked)
         self.macro_view_button.setVisible(not self.blank_wafer)
-        toolbar.addWidget(self.macro_view_button)
-        self.measure_button = QPushButton("Measure")
-        self.measure_button.setCheckable(True)
-        self.measure_button.setToolTip("Measuring Tape Tool")
-        self.measure_button.toggled.connect(self._toggle_measurement)
-        toolbar.addWidget(self.measure_button)
-        self.show_button = QPushButton("Show")
-        show_menu = QMenu(self.show_button)
-        self.show_rulers_action = show_menu.addAction("Show rulers")
-        self.show_rulers_action.setCheckable(True)
-        self.show_rulers_action.setChecked(True)
-        self.show_tooltips_action = show_menu.addAction("Show position tool tips")
-        self.show_tooltips_action.setCheckable(True)
-        self.show_tooltips_action.setChecked(True)
-        self.show_info_action = show_menu.addAction("Show the information bar")
-        self.show_info_action.setCheckable(True)
-        self.show_info_action.setChecked(True)
-        self.show_image_action = show_menu.addAction("Show Die Image")
-        self.show_image_action.setVisible(not self.blank_wafer)
-        self.acquire_macro_action.setEnabled(not self.blank_wafer)
-        self.show_image_action.setCheckable(True)
-        self.show_image_action.setChecked(True)
-        self.show_care_areas_action = show_menu.addAction("Show Care Areas")
-        self.show_care_areas_action.setCheckable(True)
-        self.show_care_areas_action.setChecked(True)
-        self.show_defects_action = show_menu.addAction("Show Defects")
-        self.show_defects_action.setCheckable(True)
-        self.show_defects_action.setChecked(self.state.get("show_defects", True))
-        show_menu.addSeparator()
-        self.opacity_controls_action = show_menu.addAction("Layer Opacity Controls")
-        self.opacity_controls_action.setCheckable(True)
-        for title, layer in (
-            ("Die Image Opacity", "die_image"),
-            ("Care Area Opacity", "care_area"),
-            ("Defect Opacity", "defect"),
-        ):
-            opacity_menu = show_menu.addMenu(title)
-            for opacity in (25, 50, 75, 100):
-                opacity_menu.addAction(
-                    f"{opacity}%",
-                    lambda checked=False, value=opacity, target=layer: self._set_layer_opacity(value, target),
-                )
-        self.show_image_action.toggled.connect(self._set_image_visibility)
-        self.show_care_areas_action.toggled.connect(self._set_care_area_visibility)
-        self.show_defects_action.toggled.connect(self._set_defect_visibility)
-        self.show_rulers_action.toggled.connect(self._set_ruler_visibility)
-        self.show_tooltips_action.toggled.connect(self._set_tooltip_visibility)
-        self.show_info_action.toggled.connect(lambda visible: self.info.setVisible(visible))
-        self.show_button.setMenu(show_menu)
-        toolbar.addWidget(self.show_button)
-        self.review_button = QPushButton("Review")
-        self.review_button.setEnabled(bool(self.review_rows) and self.wafer_aligned)
-        if not self.defect_data:
-            self.review_button.setToolTip("Attach defect data before opening Setup-Review.")
-        elif not self.review_rows:
-            self.review_button.setToolTip("No attached defects have usable die coordinates.")
-        elif not self.wafer_aligned:
-            self.review_button.setToolTip("Align the wafer before opening Setup-Review.")
-        self.review_button.clicked.connect(self._open_setup_review)
-        layout.addLayout(toolbar)
-        self.opacity_panel = self._layer_opacity_panel()
-        self.opacity_panel.setVisible(False)
-        self.opacity_controls_action.toggled.connect(self.opacity_panel.setVisible)
-        layout.addWidget(self.opacity_panel)
-        self.canvas = CareAreaCanvas(
-            self.state,
-            self._area_added,
-            self._area_selected,
-            self._measurement_completed,
-            defects=self._display_defects(),
-            on_zoom=self.zoom.setValue,
-            on_stage_moved=self._stage_moved,
-            on_position_inspected=self._position_inspected,
-        )
-        self.zoom.valueChanged.connect(self.canvas.set_zoom)
-        self.zoom.valueChanged.connect(lambda value: self.zoom_value.setCurrentText(f"{value}%"))
-        self.zoom_value.currentTextChanged.connect(
-            lambda value: self.zoom.setValue(int(value.rstrip("%"))) if value else None
-        )
-        self.zoom_out_button.clicked.connect(
-            lambda: self.zoom.setValue(self.zoom.value() - 10)
-        )
-        self.zoom_in_button.clicked.connect(
-            lambda: self.zoom.setValue(self.zoom.value() + 10)
-        )
-        self.fit_button.clicked.connect(self._fit_die_view)
-        viewport = QGridLayout()
-        viewport.setSpacing(0)
-        viewport.addWidget(self.canvas, 0, 0)
-        viewport.addWidget(self.canvas.horizontal_scroll, 1, 0)
-        viewport.addWidget(self.canvas.vertical_scroll, 0, 1)
-        layout.addLayout(viewport, 1)
+        stage.addWidget(self.macro_view_button)
+        layout.addWidget(self.stage_controls)
         self.edit_care_area_panel = QFrame()
         self.edit_care_area_panel.setObjectName("pane")
         edit = QGridLayout(self.edit_care_area_panel)
@@ -1014,28 +1086,40 @@ class CareAreasDialog(QDialog):
         self._update_edit_controls()
         return pane
 
-    def _layer_opacity_panel(self):
-        panel = QFrame()
-        panel.setObjectName("pane")
-        controls = QHBoxLayout(panel)
-        controls.setContentsMargins(6, 3, 6, 3)
-        self.opacity_sliders = {}
-        for label, layer, state_key in (
-            ("Die Image", "die_image", "die_image_opacity"),
-            ("Care Areas", "care_area", "care_area_opacity"),
-            ("Defects", "defect", "defect_opacity"),
-        ):
-            controls.addWidget(QLabel(label))
-            slider = QSlider(Qt.Horizontal)
-            slider.setRange(0, 100)
-            slider.setValue(int(self.state.get(state_key, 100)))
-            slider.setToolTip(f"{label} opacity")
-            slider.valueChanged.connect(
-                lambda value, target=layer: self._set_layer_opacity(value, target)
-            )
-            self.opacity_sliders[layer] = slider
-            controls.addWidget(slider, 1)
-        return panel
+    def _show_menu(self):
+        def toggle(title, callback, checked=True):
+            action = QAction(title, self.show_button)
+            action.setCheckable(True)
+            action.setChecked(checked)
+            action.toggled.connect(callback)
+            return action
+
+        self.show_rulers_action = toggle("Show rulers", self._set_ruler_visibility, False)
+        self.show_tooltips_action = toggle("Show position tool tips", self._set_tooltip_visibility)
+        self.show_info_action = toggle("Show information bar", self._update_information_bar)
+        self.show_image_action = toggle("Show Die Image", self._set_image_visibility, not self.blank_wafer)
+        self.show_image_action.setEnabled(not self.blank_wafer)
+        self.show_care_areas_action = toggle("Show Care Areas", self._set_care_area_visibility)
+        self.show_defects_action = toggle(
+            "Show Defects", self._set_defect_visibility, self.state.get("show_defects", True)
+        )
+        menu = DieViewShowMenu(
+            self.show_button,
+            [("rulers", self.show_rulers_action), ("tips", self.show_tooltips_action),
+             ("info", self.show_info_action)],
+            [("die_image", "Die Image", self.show_image_action),
+             ("care_area", "Care Area", self.show_care_areas_action),
+             ("defect", "Defects", self.show_defects_action)],
+            self.state, self._set_layer_opacity,
+        )
+        self.opacity_sliders = menu.sliders
+        return menu
+
+    def _update_information_bar(self):
+        visible = self.show_info_action.isChecked()
+        measuring = self.canvas.measurement_enabled
+        self.navigation_info.setVisible(visible and not measuring)
+        self.tape_legend.setVisible(visible and measuring)
 
     def _groups_pane(self):
         pane = QFrame()
@@ -1227,6 +1311,8 @@ class CareAreasDialog(QDialog):
         )
         self.undo_area_button.setEnabled(bool(self.canvas.history))
         self.redo_area_button.setEnabled(bool(self.canvas.redo_stack))
+        self.undo_button.setEnabled(bool(self.canvas.history))
+        self.redo_button.setEnabled(bool(self.canvas.redo_stack))
         self.fill_button.setEnabled(has_group and area_count > 0)
         self.fill_settings_button.setEnabled(has_group and area_count > 0)
         fill_matches = (
@@ -1241,29 +1327,30 @@ class CareAreasDialog(QDialog):
 
     def _toggle_measurement(self, enabled):
         self.canvas.measurement_enabled = bool(enabled)
+        self.canvas.start = self.canvas.current = None
+        self.canvas.clear_tape()
+        self._update_information_bar()
+        self.stage_controls.setVisible(not enabled)
+        self.canvas.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
         if enabled:
             self.canvas.drawing_enabled = False
-            self.canvas.last_measurement = None
-            self.info.setText(f"Measuring Tape active. Drag across the {self.view_name} to measure.")
-        elif self.area_started:
-            self.canvas.drawing_enabled = True
+            self.canvas.setFocus()
+        else:
+            self.canvas.drawing_enabled = self.area_started
+            self.info.setText(self.edit_instruction.text() if self.area_started else f"{self.view_name} ready.")
         self.canvas.update()
 
-    def _measurement_completed(self, start, end):
-        width = abs(end[0] - start[0]) * self.state["die_size_um"][0]
-        height = abs(end[1] - start[1]) * self.state["die_size_um"][1]
-        distance = (width ** 2 + height ** 2) ** 0.5
-        import math
-        angle = math.degrees(math.atan2(height, width)) if distance else 0.0
-        self.info.setText(
-            f"Height {height:.2f} um | Width {width:.2f} um | Area {width * height:.2f} um2 | "
-            f"Distance {distance:.2f} um | Angle {angle:.1f} deg"
-        )
+    def _measurement_completed(self, reading):
+        self.tape_legend.set_reading(reading)
+        if reading is None:
+            self.info.setText("Click two points or drag to measure.")
+        elif not reading.distance:
+            self.info.setText("Click the second point to finish measuring.")
+        else:
+            self.info.setText(f"Distance {reading.distance:.2f} µm")
 
     def _set_image_visibility(self, visible):
         self.canvas.show_image = bool(visible)
-        if not visible:
-            self.macro_view_action.setChecked(False)
         self.canvas.update()
 
     def _toggle_macro_image(self, visible):
@@ -1289,16 +1376,7 @@ class CareAreasDialog(QDialog):
         self.info.setText(f"Stage position: X {x_um:.2f} um, Y {y_um:.2f} um")
 
     def _position_inspected(self, position):
-        if self.blank_wafer:
-            self._stage_moved(position)
-            return
-        die_x, die_y = self.state.get("selected_die", [0, 0])
-        x_um = position[0] * self.state["die_size_um"][0]
-        y_um = position[1] * self.state["die_size_um"][1]
-        self.info.setText(
-            f"Wafer position: Die ({die_x}, {die_y}) | "
-            f"Die X {x_um:.2f} um, Y {y_um:.2f} um"
-        )
+        self.info.setText(self.canvas._position_text(position).replace("\n", " | "))
 
     def _nudge_stage(self, dx, dy):
         x, y = self.canvas.stage_position or (0.5, 0.5)
@@ -1307,14 +1385,34 @@ class CareAreasDialog(QDialog):
     def _center_stage(self):
         self.canvas.set_stage_position(0.5, 0.5)
 
+    def _select_zoom(self, text):
+        if text.endswith("%") and text[:-1].isdigit():
+            self.set_zoom_percent(int(text[:-1]))
+
+    def set_zoom_percent(self, percent):
+        low, high = self.ZOOM_PERCENTAGES[0], self.ZOOM_PERCENTAGES[-1]
+        percent = min(high, max(low, percent))
+        self.canvas.set_zoom(percent)
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(round(100 * math.log2(self.canvas.zoom)) if percent < high
+                                  else self.zoom_slider.maximum())
+        self.zoom_slider.blockSignals(False)
+        self.zoom_value.blockSignals(True)
+        self.zoom_value.setCurrentIndex(self.zoom_value.findText(f"{percent}%"))
+        self.zoom_value.setEditText(f"x{percent / 100:g}")
+        self.zoom_value.setToolTip(f"{percent}% — Mouse wheel zooms at the pointer")
+        self.zoom_value.blockSignals(False)
+        self.zoom_out_button.setEnabled(percent > low)
+        self.zoom_in_button.setEnabled(percent < high)
+
     def _fit_die_view(self):
-        self.zoom.setValue(100)
+        self.canvas.view_center = (0.5, 0.5)
+        self.set_zoom_percent(100)
         self.info.setText(f"{self.view_name} fitted to the current pane.")
 
     def _set_care_area_visibility(self, visible):
-        for group in self.state["groups"]:
-            group["show"] = bool(visible)
-        self._refresh()
+        self.canvas.show_care_areas = bool(visible)
+        self.canvas.update()
 
     def _set_defect_visibility(self, visible):
         self.state["show_defects"] = bool(visible)
@@ -1323,25 +1421,20 @@ class CareAreasDialog(QDialog):
 
     def _set_ruler_visibility(self, visible):
         self.canvas.show_rulers = bool(visible)
-        self.canvas.update()
+        margin = self.canvas.fontMetrics().height() + 8 if visible else 0
+        self.canvas.setContentsMargins(margin, margin, 0, 0)
+        self.canvas.sync_scrollbars()
 
     def _set_tooltip_visibility(self, visible):
         self.canvas.show_position_tooltips = bool(visible)
         if not visible:
-            self.canvas.setToolTip("")
+            QToolTip.hideText()
 
     def _set_layer_opacity(self, value, layer="care_area"):
-        key = {
-            "die_image": "die_image_opacity",
-            "care_area": "care_area_opacity",
-            "defect": "defect_opacity",
-        }.get(layer, "care_area_opacity")
-        self.state[key] = int(value)
+        self.state[f"{layer}_opacity"] = int(value)
         if layer == "care_area":
             self.state["image_opacity"] = int(value)
-        slider = getattr(self, "opacity_sliders", {}).get(layer)
-        if slider is not None and slider.value() != int(value):
-            slider.setValue(int(value))
+        self.opacity_sliders[layer].setValue(int(value))
         self.canvas.update()
 
     def _display_defects(self):
@@ -1608,6 +1701,7 @@ class CareAreasDialog(QDialog):
         self._open_grow_shrink_editor(parent_group)
 
     def _open_grow_shrink_editor(self, parent_group):
+        self.measure_button.setChecked(False)
         self._close_grow_shrink_editor()
         self.grow_shrink_parent_name = str(parent_group.get("name", "Care Area"))
         self.grow_shrink_editor = GrowShrinkCareAreaDialog(
@@ -1635,6 +1729,9 @@ class CareAreasDialog(QDialog):
         )
         self.workflow_help.setVisible(True)
         locked_widgets = [
+            self.measure_button,
+            self.undo_button,
+            self.redo_button,
             *self.group_buttons.values(),
             self.promote_button,
             self.demote_button,
@@ -2316,9 +2413,11 @@ class CareAreasDialog(QDialog):
             selected_die = [dialog.die_x.value(), dialog.die_y.value()]
             if selected_die != self.state["selected_die"]:
                 self.clear_macro_image()
+                if self.canvas.measurement_enabled:
+                    self.canvas.clear_tape()
                 self.state["selected_die"] = selected_die
             self.state["border"] = {"x": dialog.border_x.value(), "y": dialog.border_y.value()}
-            self.state["image_opacity"] = dialog.opacity.value()
+            self._set_layer_opacity(dialog.opacity.value(), "die_image")
             self.state["always_use_default_expansion_order"] = dialog.always_default.isChecked()
             self.state["expansion_order"] = dialog.expansion_order()
             self._changed("Die, border, and display settings updated.")
@@ -2543,6 +2642,7 @@ class CareAreaCanvas(QWidget):
         on_selected,
         on_measured=None,
         *,
+        wafer_map=None,
         defects=None,
         on_stage_moved=None,
         on_zoom=None,
@@ -2554,6 +2654,8 @@ class CareAreaCanvas(QWidget):
         self.on_added = on_added
         self.on_selected = on_selected
         self.on_measured = on_measured
+        self.wafer_map = wafer_map or {}
+        self.setFocusPolicy(Qt.StrongFocus)
         self.on_stage_moved = on_stage_moved
         self.on_zoom = on_zoom
         self.view_center = (0.5, 0.5)
@@ -2562,9 +2664,10 @@ class CareAreaCanvas(QWidget):
         self.drawing_enabled = False
         self.image_acquired = False
         self.macro_image_visible = False
-        self.show_image = True
+        self.show_image = self.state.get("coordinate_space") != "wafer"
+        self.show_care_areas = True
         self.show_defects = self.state.get("show_defects", True)
-        self.show_rulers = True
+        self.show_rulers = False
         self.show_position_tooltips = True
         self.defects = deepcopy(defects or [])
         self.measurement_enabled = False
@@ -2572,6 +2675,10 @@ class CareAreaCanvas(QWidget):
         self.start = None
         self.current = None
         self.last_measurement = None
+        self.tape_reading = None
+        self._tape_anchor = None
+        self._tape_press = None
+        self._pan_origin = None
         self.stage_position = None
         self.derived_preview = []
         self.history = []
@@ -2684,19 +2791,21 @@ class CareAreaCanvas(QWidget):
         return QPixmap.fromImage(image)
 
     def _view_size(self):
-        width, height = self.width(), self.height()
+        viewport = self.contentsRect()
+        width, height = viewport.width(), viewport.height()
         if self.state.get("coordinate_space") == "wafer":
             width = height = min(width, height)
         elif self.macro_image_visible:
-            fitted = self.macro_image.size().scaled(self.size(), Qt.KeepAspectRatio)
+            fitted = self.macro_image.size().scaled(viewport.size(), Qt.KeepAspectRatio)
             width, height = fitted.width(), fitted.height()
         return max(1, width * self.zoom), max(1, height * self.zoom)
 
     def sync_scrollbars(self):
         center_point = []
+        viewport = self.contentsRect()
         for bar, center, extent, visible in zip(
             (self.horizontal_scroll, self.vertical_scroll), self.view_center,
-            self._view_size(), (self.width(), self.height())
+            self._view_size(), (viewport.width(), viewport.height())
         ):
             bar.blockSignals(True)
             bar.setRange(0, max(0, round(extent - visible)))
@@ -2727,7 +2836,7 @@ class CareAreaCanvas(QWidget):
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
-        if not delta or not self.on_zoom or self.start is not None:
+        if not delta or not self.on_zoom or self.start is not None or self._pan_origin is not None:
             return super().wheelEvent(event)
         pos = event.position() if hasattr(event, "position") else event.pos()
         anchor = self._from_view(pos.x(), pos.y())
@@ -2742,9 +2851,10 @@ class CareAreaCanvas(QWidget):
 
     def _view_geometry(self):
         width, height = self._view_size()
+        viewport = self.contentsRect()
         return (
-            self.width() / 2 - self.view_center[0] * width,
-            self.height() / 2 - self.view_center[1] * height,
+            viewport.x() + viewport.width() / 2 - self.view_center[0] * width,
+            viewport.y() + viewport.height() / 2 - self.view_center[1] * height,
             width,
             height,
         )
@@ -2761,13 +2871,15 @@ class CareAreaCanvas(QWidget):
         )
 
     def _position_text(self, position):
-        die_x, die_y = self.state.get("selected_die", [0, 0])
-        width_um, height_um = self.state.get("die_size_um", [5100.0, 16600.0])
-        return (
-            f"Die ({die_x}, {die_y}) | "
-            f"X {position[0] * width_um:.2f} um | "
-            f"Y {position[1] * height_um:.2f} um"
-        )
+        left, top = wafer_origin_um(self.state, self.wafer_map)
+        w, h = self.state["die_size_um"]
+        x, y = position[0] * w, position[1] * h
+        wafer = f"Wafer position: X {left + x:.2f} µm, Y {-top - y:.2f} µm"
+        if self.state.get("coordinate_space") == "wafer":
+            return wafer
+        col, row = self.state["selected_die"]
+        return (f"{wafer}\nDie index: ({col}, {row})\n"
+                f"Die position: X {x:.2f} µm, Y {h - y:.2f} µm")
 
     def set_stage_position(self, x, y):
         self.stage_position = (
@@ -2779,65 +2891,151 @@ class CareAreaCanvas(QWidget):
         self.update()
         return self.stage_position
 
+    def clear_tape(self):
+        self.last_measurement = self.tape_reading = None
+        self._tape_anchor = self._tape_press = self._pan_origin = None
+        self.setMouseTracking(False)
+        if self.on_measured:
+            self.on_measured(None)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if self.measurement_enabled and event.key() == Qt.Key_Space:
+            self.clear_tape()
+            self.setCursor(Qt.CrossCursor)
+            return
+        super().keyPressEvent(event)
+
+    def _snap_points(self):
+        yield self.stage_position or (0.5, 0.5)
+        for _, group in self._visible_groups():
+            for x, y, width, height, *_ in group.get("areas", []):
+                yield from ((x, y), (x + width, y), (x, y + height), (x + width, y + height))
+        if self.show_defects:
+            for defect in self.defects:
+                yield defect["x"], defect["y"]
+
+    def _pointer_point(self, pos, modifiers):
+        point = self._from_view(pos.x(), pos.y())
+        if modifiers & Qt.ControlModifier:
+            width, height = self._view_size()
+            nearest = 10 ** 2
+            snapped = point
+            for u, v in self._snap_points():
+                d2 = ((u - point[0]) * width) ** 2 + ((v - point[1]) * height) ** 2
+                if d2 <= nearest and 0 <= u <= 1 and 0 <= v <= 1:
+                    nearest, snapped = d2, (u, v)
+            point = snapped
+        if self._tape_anchor and modifiers & Qt.ShiftModifier:
+            ax, ay = self._tape_anchor
+            x, y = self._to_view(ax, ay)
+            if abs(pos.x() - x) >= abs(pos.y() - y):
+                point = point[0], ay
+            else:
+                point = ax, point[1]
+        if self.state.get("coordinate_space") == "wafer":
+            u, v = point[0] - 0.5, point[1] - 0.5
+            radius = math.hypot(u, v)
+            if radius > 0.5:
+                point = 0.5 + u / (2 * radius), 0.5 + v / (2 * radius)
+        return point
+
+    def _update_tape(self, point):
+        self.last_measurement = (self._tape_anchor, point)
+        self.tape_reading = TapeReading.measure(self._tape_anchor, point, self.state, self.wafer_map)
+        if self.on_measured:
+            self.on_measured(self.tape_reading)
+        self.update()
+
+    def _pan_view(self, pos, modifiers):
+        origin, center = self._pan_origin
+        dx, dy = pos.x() - origin.x(), pos.y() - origin.y()
+        if modifiers & Qt.ShiftModifier:
+            if abs(dx) > abs(dy):
+                dy = 0
+            else:
+                dx = 0
+        width, height = self._view_size()
+        self.view_center = center[0] - dx / width, center[1] - dy / height
+        self.sync_scrollbars()
+
     def mousePressEvent(self, event):
         pos = event.position() if hasattr(event, "position") else event.pos()
-        if event.modifiers() & Qt.ShiftModifier:
-            if (event.button() == Qt.LeftButton and self.image_acquired
-                    and self.macro_image_visible and self.show_image
-                    and QRectF(*self._view_geometry()).contains(pos)):
-                self.set_stage_position(*self._from_view(pos.x(), pos.y()))
+        if event.button() == Qt.MiddleButton or (
+            self.measurement_enabled and event.button() == Qt.RightButton
+        ):
+            self._pan_origin = (pos, self.view_center)
+            self.setCursor(Qt.ClosedHandCursor)
             return
+        if (event.button() != Qt.LeftButton or not QRectF(self.contentsRect()).contains(pos)
+                or not QRectF(*self._view_geometry()).contains(pos)):
+            return
+        position = self._pointer_point(pos, event.modifiers())
         if self.measurement_enabled:
-            self.start = (pos.x(), pos.y())
-            self.current = self.start
+            self.setFocus()
+            self._tape_press = (pos, position)
+            if self._tape_anchor is None:
+                self._tape_anchor = position
+            self._update_tape(position)
+            return
+        if event.modifiers() & Qt.ShiftModifier:
+            if self.image_acquired and self.macro_image_visible and self.show_image:
+                self.set_stage_position(*position)
             return
         if not self.drawing_enabled:
-            position = self._from_view(pos.x(), pos.y())
             if self.show_position_tooltips:
-                self.setToolTip(self._position_text(position))
+                point = pos.toPoint() if hasattr(pos, "toPoint") else pos
+                QToolTip.showText(self.mapToGlobal(point), self._position_text(position), self)
                 if self.on_position_inspected:
                     self.on_position_inspected(position)
-            for group_index in reversed(range(len(self.state["groups"]))):
-                for area in self.state["groups"][group_index].get("areas", []):
+            for group_index, group in reversed(list(self._visible_groups())):
+                for area in group.get("areas", []):
                     x, y, width, height = area[:4]
-                    left, top = self._to_view(x, y)
-                    right, bottom = self._to_view(x + width, y + height)
-                    inside_x = left <= pos.x() <= right
-                    inside_y = top <= pos.y() <= bottom
-                    if inside_x and inside_y:
+                    if x <= position[0] <= x + width and y <= position[1] <= y + height:
                         self.on_selected(group_index)
                         return
             return
-        self.start = (pos.x(), pos.y())
+        self.start = self._to_view(*position)
         self.current = self.start
 
     def mouseMoveEvent(self, event):
-        if self.start:
-            pos = event.position() if hasattr(event, "position") else event.pos()
-            self.current = (pos.x(), pos.y())
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        if self._pan_origin is not None:
+            self._pan_view(pos, event.modifiers())
+        elif self.measurement_enabled and self._tape_anchor is not None:
+            self._update_tape(self._pointer_point(pos, event.modifiers()))
+        elif self.start:
+            self.current = self._to_view(*self._pointer_point(pos, event.modifiers()))
             self.update()
-            return
-        if self.show_position_tooltips:
-            pos = event.position() if hasattr(event, "position") else event.pos()
-            self.setToolTip(self._position_text(self._from_view(pos.x(), pos.y())))
 
     def mouseReleaseEvent(self, event):
-        if not self.start:
-            return
         pos = event.position() if hasattr(event, "position") else event.pos()
+        if self._pan_origin is not None and event.button() in (Qt.MiddleButton, Qt.RightButton):
+            self._pan_view(pos, event.modifiers())
+            self._pan_origin = None
+            self.setCursor(Qt.CrossCursor if self.measurement_enabled else Qt.ArrowCursor)
+            return
+        if self.measurement_enabled:
+            if event.button() == Qt.LeftButton and self._tape_press is not None:
+                # Retain a snapped anchor even if Ctrl is released before the mouse.
+                pressed_at, pressed_point = self._tape_press
+                point = pressed_point if pos == pressed_at else self._pointer_point(pos, event.modifiers())
+                self._update_tape(point)
+                self._tape_press = None
+                if point != self._tape_anchor:
+                    self._tape_anchor = None
+                self.setMouseTracking(self._tape_anchor is not None)
+            return
+        if not self.start or event.button() != Qt.LeftButton:
+            return
         x1, y1 = self.start
-        x2, y2 = pos.x(), pos.y()
+        end_position = self._pointer_point(pos, event.modifiers())
+        x2, y2 = self._to_view(*end_position)
         self.start = None
         self.current = None
-        if abs(x2 - x1) < 6 or abs(y2 - y1) < 6:
-            return
+        self.update()
         start_position = self._from_view(x1, y1)
-        end_position = self._from_view(x2, y2)
-        if self.measurement_enabled:
-            self.last_measurement = (start_position, end_position)
-            if self.on_measured:
-                self.on_measured(start_position, end_position)
-            self.update()
+        if abs(x2 - x1) < 6 or abs(y2 - y1) < 6:
             return
         self.history.append(deepcopy(self.state["groups"]))
         self.redo_stack.clear()
@@ -2864,12 +3062,16 @@ class CareAreaCanvas(QWidget):
             return True
         return False
 
+    def _visible_groups(self):
+        if self.show_care_areas:
+            for index, group in enumerate(self.state["groups"]):
+                if group.get("show", True):
+                    yield index, group
+
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            macro_visible = (
-                self.show_image and self.image_acquired and self.macro_image_visible
-            )
+            macro_visible = self.image_acquired and self.macro_image_visible
             painter.fillRect(self.rect(), QColor("#646464" if macro_visible else "#71848b"))
             view_left, view_top, view_width, view_height = self._view_geometry()
             if self.state.get("coordinate_space") == "wafer":
@@ -2878,10 +3080,11 @@ class CareAreaCanvas(QWidget):
                 painter.fillPath(outline, QColor("#d8dedc"))
                 painter.setClipPath(outline)
             else:
+                painter.fillRect(QRectF(view_left, view_top, view_width, view_height), QColor("#c2c2c2"))
                 if self.show_image:
                     image_opacity = max(
                         0,
-                        min(100, int(self.state.get("die_image_opacity", 65))),
+                        min(100, int(self.state.get("die_image_opacity", 100))),
                     )
                     painter.save()
                     painter.setOpacity(image_opacity / 100.0)
@@ -2901,9 +3104,9 @@ class CareAreaCanvas(QWidget):
                     int(view_width),
                     int(view_height),
                 )
-            if not macro_visible and self.state.get("coordinate_space") != "wafer":
-                grid_color = QColor("#9db0b3" if self.show_image else "#81979e")
-                grid_color.setAlpha(100 if self.show_image else 255)
+            if self.show_image and not macro_visible and self.state.get("coordinate_space") != "wafer":
+                grid_color = QColor("#9db0b3")
+                grid_color.setAlpha(image_opacity)
                 painter.setPen(QPen(grid_color, 1))
                 spacing = max(12, int(28 * self.zoom))
                 first_x = int(view_left) % spacing
@@ -2912,12 +3115,10 @@ class CareAreaCanvas(QWidget):
                     painter.drawLine(x, 0, x, self.height())
                 for y in range(first_y, self.height(), spacing):
                     painter.drawLine(0, y, self.width(), y)
-            for index, group in enumerate(self.state["groups"]):
-                if not group.get("show", True):
-                    continue
+            painter.save()
+            painter.setOpacity(max(0, min(100, self.state.get("care_area_opacity", 100))) / 100)
+            for index, group in self._visible_groups():
                 color = QColor(GROUP_COLORS[index % len(GROUP_COLORS)])
-                opacity = max(0, min(100, int(self.state.get("care_area_opacity", 65))))
-                color.setAlpha(int(255 * opacity / 100) if index == self.active_group else int(160 * opacity / 100))
                 painter.setPen(
                     QPen(
                         QColor(GROUP_COLORS[index % len(GROUP_COLORS)]),
@@ -2936,7 +3137,7 @@ class CareAreaCanvas(QWidget):
                         max(1, int(right - left)),
                         max(1, int(bottom - top)),
                     )
-            for area in self.derived_preview:
+            for area in self.derived_preview if self.show_care_areas else ():
                 x, y, width, height = [float(value) for value in area[:4]]
                 left, top = self._to_view(x, y)
                 right, bottom = self._to_view(x + width, y + height)
@@ -2960,6 +3161,7 @@ class CareAreaCanvas(QWidget):
                         rect_top + rect_height,
                     )
                 painter.restore()
+            painter.restore()
             if self.show_defects:
                 defect_color = QColor("#ff00d4")
                 defect_color.setAlpha(
@@ -2991,18 +3193,12 @@ class CareAreaCanvas(QWidget):
                 painter.drawEllipse(x - 7, y - 7, 14, 14)
                 painter.drawLine(x - 12, y, x + 12, y)
                 painter.drawLine(x, y - 12, x, y + 12)
-            if self.show_rulers:
-                painter.setPen(QPen(QColor("#e9ece8"), 1))
-                width_um, height_um = self.state.get("die_size_um", [5100.0, 16600.0])
-                for index in range(0, 11):
-                    x = int(view_left + index * view_width / 10)
-                    y = int(view_top + index * view_height / 10)
-                    painter.drawLine(x, max(0, int(view_top)), x, max(0, int(view_top)) + 8)
-                    painter.drawLine(max(0, int(view_left)), y, max(0, int(view_left)) + 8, y)
-                    if index in (0, 5, 10):
-                        painter.drawText(x + 2, max(12, int(view_top) + 18), f"{width_um * index / 10:.0f}")
-                        painter.drawText(max(2, int(view_left) + 10), y - 2, f"{height_um * index / 10:.0f}")
-            if self.last_measurement:
+            if self.tape_reading is not None:
+                start, end = self.last_measurement
+                painter.setClipping(False)
+                paint_tape(painter, QRectF(self.contentsRect()), self._to_view(*start),
+                           self._to_view(*end), self.tape_reading)
+            elif self.last_measurement:
                 start, end = self.last_measurement
                 x1, y1 = self._to_view(*start)
                 x2, y2 = self._to_view(*end)
@@ -3022,6 +3218,9 @@ class CareAreaCanvas(QWidget):
                     int(abs(x2 - x1)),
                     int(abs(y2 - y1)),
                 )
+            if self.show_rulers:
+                paint_rulers(painter, self.rect(), self._view_geometry(), self.state,
+                             self.contentsMargins().left())
         finally:
             painter.end()
 
@@ -4638,7 +4837,7 @@ class CareAreaOptionsDialog(QDialog):
         self.border_y.setValue(float(state.get("border", {}).get("y", 2.0)))
         self.opacity = QSlider(Qt.Horizontal)
         self.opacity.setRange(0, 100)
-        self.opacity.setValue(int(state.get("image_opacity", 65)))
+        self.opacity.setValue(int(state.get("die_image_opacity", 100)))
         rows = [
             ("Selected Die X:", self.die_x),
             ("Selected Die Y:", self.die_y),

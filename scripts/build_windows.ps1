@@ -56,7 +56,17 @@ if (-not $archiveCreated) {
 $keyGeneratorArchive = Join-Path $releaseDir "Puma9980-KeyGenerator-Windows.zip"
 Compress-Archive -LiteralPath (Join-Path $projectRoot "dist\Puma9980KeyGenerator") -DestinationPath $keyGeneratorArchive -Force
 
+# Keep the generator's Qt runtime in its own directory inside the admin bundle.
+$adminBundle = Join-Path $releaseDir "Puma9980UI-Admin-Windows.zip"
+$bundleItems = @(
+    $exe
+    (Join-Path (Split-Path -Parent $exe) "_internal")
+    (Split-Path -Parent $keyGeneratorExe)
+)
+Compress-Archive -LiteralPath $bundleItems -DestinationPath $adminBundle -Force
+
 Write-Host "Executable: $exe"
 Write-Host "Release archive: $archive"
 Write-Host "Administrator key generator: $keyGeneratorExe"
 Write-Host "Administrator archive: $keyGeneratorArchive"
+Write-Host "Administrator bundle (simulator and key generator): $adminBundle"

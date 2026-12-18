@@ -12,6 +12,7 @@ from puma_ui.modules.inspection_tests.care_areas import (
     combine_page_break_groups,
 )
 from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test
+from puma_ui.modules.inspection_tests.measuring_tape import TapeReading
 from puma_ui.modules.inspection_tests.segmentation import SegmentationImageGrabDialog
 from puma_ui.main_window import PumaMainWindow
 from puma_ui.modules.recipe_lifecycle import OverwriteConfirmationDialog, SaveInspectionDialog
@@ -224,6 +225,195 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         process_events()
         self.assertTrue(dialog.matrix.isRowHidden(count_row))
 
+    def test_die_view_toolbar_zoom_and_show(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        for button in (dialog.zoom_out_button, dialog.zoom_in_button, dialog.fit_button,
+                       dialog.undo_button, dialog.redo_button, dialog.measure_button, dialog.show_button):
+            self.assertFalse(button.icon().isNull())
+            self.assertTrue(dialog.die_toolbar.isAncestorOf(button))
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.isEnabled())
+        click(dialog.zoom_in_button)
+        self.assertEqual(dialog.zoom_value.currentText(), "x1.25")
+        click(dialog.zoom_out_button)
+        self.assertEqual(dialog.canvas.zoom, 1)
+        dialog.zoom_slider.setValue(100)
+        self.assertEqual(dialog.zoom_value.currentText(), "x2")
+        dialog.zoom_value.setCurrentIndex(dialog.zoom_value.findText("150%"))
+        self.assertEqual(dialog.canvas.zoom, 1.5)
+        self.assertEqual(dialog.zoom_value.currentText(), "x1.5")
+        dialog.canvas.horizontal_scroll.setValue(0)
+        click(dialog.fit_button)
+        self.assertEqual(dialog.canvas.view_center, (0.5, 0.5))
+        self.assertEqual(dialog.zoom_value.currentText(), "x1")
+        self.assertFalse(dialog.canvas.show_rulers)
+        dialog.show_button.menu().checks["rulers"].click()
+        self.assertTrue(dialog.canvas.show_rulers)
+        dialog._new_group("CA")
+        dialog._new_group("DCA")
+        dialog.state["groups"][1]["show"] = False
+        dialog.show_care_areas_action.trigger()
+        self.assertEqual(list(dialog.canvas._visible_groups()), [])
+        dialog.show_care_areas_action.trigger()
+        self.assertEqual([index for index, group in dialog.canvas._visible_groups()], [0])
+        self.assertFalse(dialog.state["groups"][1]["show"])
+
+    def test_die_view_show_menu_live_layer_controls(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        menu = dialog.show_button.menu()
+        menu.popup(dialog.show_button.mapToGlobal(dialog.show_button.rect().bottomLeft()))
+        process_events()
+        self.assertTrue(menu.panel.isVisible())
+        self.assertTrue(dialog.navigation_info.isVisible())
+        click(menu.checks["info"])
+        self.assertFalse(dialog.navigation_info.isVisible())
+        self.assertTrue(dialog.info.isVisible())
+        for key, value in (("die_image", 42), ("care_area", 0), ("defect", 75)):
+            slider = menu.sliders[key]
+            self.assertEqual(slider.orientation(), Qt.Vertical)
+            self.assertEqual(slider.value(), 100)
+            slider.setValue(value)
+            click(menu.checks[key])
+            self.assertFalse(slider.isEnabled())
+            click(menu.checks[key])
+            self.assertTrue(slider.isEnabled())
+            self.assertEqual(slider.value(), value)
+            self.assertEqual(dialog.state[f"{key}_opacity"], value)
+            self.assertTrue(menu.isVisible())
+        click(menu.close_button)
+        self.assertFalse(menu.isVisible())
+        self.assertEqual(dialog.state["die_image_opacity"], 42)
+        self.assertEqual(dialog.state["care_area_opacity"], 0)
+
+    def test_die_view_transparent_layers_match_hidden_layers(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        dialog._new_group("CA")
+        dialog._area_added([0.25, 0.25, 0.5, 0.5])
+        click(dialog.finish_area_button)
+        canvas.defects = [{"x": 0.12, "y": 0.12}]
+        menu = dialog.show_button.menu()
+        for key in menu.sliders:
+            opaque = canvas.grab().toImage()
+            menu.sliders[key].setValue(0)
+            transparent = canvas.grab().toImage()
+            self.assertNotEqual(opaque, transparent, key)
+            menu.checks[key].click()
+            self.assertEqual(canvas.grab().toImage(), transparent, key)
+            menu.checks[key].click()
+            menu.sliders[key].setValue(100)
+
+    def test_die_view_position_tip_and_rulers_after_pan(self):
+        dialog = self.show_dialog(CareAreasDialog(
+            {"die_size_um": [3600, 2100], "selected_die": [1, -1]},
+            wafer_map={"die_corner_stage": [-2900, -4700]},
+        ))
+        canvas = dialog.canvas
+        dialog.set_zoom_percent(200)
+        start = canvas.rect().center()
+        end = start + type(start)(55, 15)
+        QTest.mousePress(canvas, Qt.MiddleButton, Qt.NoModifier, start)
+        QTest.mouseRelease(canvas, Qt.MiddleButton, Qt.NoModifier, end)
+        self.assertLess(canvas.view_center[0], 0.5)
+        before = canvas.grab().toImage()
+        dialog.show_rulers_action.trigger()
+        after = canvas.grab().toImage()
+        self.assertNotEqual(before.pixel(3, 50), after.pixel(3, 50))
+        self.assertNotEqual(before.pixel(50, 3), after.pixel(50, 3))
+        with patch("puma_ui.modules.inspection_tests.care_areas.QToolTip") as tip:
+            x, y = canvas._to_view(0.5, 0.5)
+            QTest.mouseClick(canvas, Qt.LeftButton, Qt.ControlModifier,
+                             type(start)(round(x) + 3, round(y) + 2))
+            message = tip.showText.call_args.args[1]
+            self.assertIn("Die index: (1, -1)", message)
+            self.assertIn("Die position: X 1800.00 µm, Y 1050.00 µm", message)
+            self.assertIn("Wafer position: X 2500.00 µm, Y 1550.00 µm", message)
+            dialog.show_tooltips_action.trigger()
+            QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, start)
+            tip.showText.assert_called_once()
+            tip.hideText.assert_called_once()
+
+    def test_tape_figure_4_37_wafer_coordinates_area_and_direction(self):
+        state = {"die_size_um": [3600, 2100], "selected_die": [0, 0]}
+        layout = {"die_corner_stage": [-2900, -4700]}
+        start, end = (716.8 / 3600, 768.1 / 2100), (1884.5 / 3600, 1968.4 / 2100)
+        reading = TapeReading.measure(start, end, state, layout)
+        self.assertEqual(tuple(round(v, 1) for v in reading.first), (-2183.2, 3931.9))
+        self.assertEqual(tuple(round(v, 1) for v in reading.second), (-1015.5, 2731.6))
+        self.assertAlmostEqual(reading.width, 1167.7)
+        self.assertAlmostEqual(reading.height, 1200.3)
+        self.assertEqual(reading.area_text, "1.402 mm²")
+        self.assertEqual(round(reading.distance, 1), 1674.6)
+        self.assertEqual(round(reading.angle, 1), 314.2)
+        reverse = TapeReading.measure(end, start, state, layout)
+        self.assertEqual(round(reverse.angle, 1), 134.2)
+        self.assertAlmostEqual(reading.distance, reverse.distance)
+        state["selected_die"] = [1, -1]
+        shifted = TapeReading.measure(start, end, state, layout)
+        self.assertAlmostEqual(shifted.first[0] - reading.first[0], 3600)
+        self.assertAlmostEqual(shifted.first[1] - reading.first[1], -2100)
+
+    def test_tape_anchors_snap_pan_and_clear_without_changing_areas(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        dialog._new_group("CA")
+        dialog._area_added([0.25, 0.25, 0.5, 0.5])
+        click(dialog.finish_area_button)
+        click(dialog.measure_button)
+        self.assertTrue(dialog.tape_legend.isVisible())
+        point = type(canvas.rect().center())
+        for fraction in (0.25, 0.75):
+            x, y = canvas._to_view(fraction, fraction)
+            QTest.mouseClick(canvas, Qt.LeftButton, Qt.ControlModifier, point(round(x) + 3, round(y) - 2))
+        self.assertEqual(canvas.last_measurement, ((0.25, 0.25), (0.75, 0.75)))
+        reading = canvas.tape_reading
+        self.assertIn("Width: 2550.0 µm", dialog.tape_legend.fields[2].text())
+        self.assertIn(reading.area_text, dialog.tape_legend.fields[3].text())
+        self.assertFalse(canvas.grab().isNull())
+        dialog.set_zoom_percent(200)
+        a = canvas.rect().center()
+        b = a + point(70, 15)
+        QTest.mousePress(canvas, Qt.MiddleButton, Qt.NoModifier, a)
+        QTest.mouseMove(canvas, b)
+        QTest.mouseRelease(canvas, Qt.MiddleButton, Qt.NoModifier, b)
+        self.assertLess(canvas.view_center[0], 0.5)
+        self.assertEqual(canvas.tape_reading, reading)
+        dialog.show_info_action.trigger()
+        self.assertFalse(dialog.tape_legend.isVisible())
+        dialog.show_info_action.trigger()
+        QTest.keyClick(canvas, Qt.Key_Space)
+        self.assertIsNone(canvas.last_measurement)
+        self.assertIsNone(canvas.tape_reading)
+        self.assertTrue(dialog.measure_button.isChecked())
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.ShiftModifier, a)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.ShiftModifier, b)
+        self.assertEqual(canvas.tape_reading.height, 0)
+        self.assertEqual(canvas.tape_reading.angle, 0)
+        self.assertEqual(dialog.state["groups"][0]["areas"], [[0.25, 0.25, 0.5, 0.5]])
+        click(dialog.measure_button)
+        self.assertFalse(dialog.tape_legend.isVisible())
+
+    def test_die_view_tape_measures_horizontal_vertical_and_diagonal_in_microns(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        dialog._new_group("CA")
+        click(dialog.measure_button)
+        width, height = canvas._view_size()
+        dialog.state["die_size_um"] = [width / 2, height / 2]
+        for zoom in (100, 200):
+            dialog.set_zoom_percent(zoom)
+            for dx, dy, distance in ((60, 0, 30), (0, -80, 40), (60, -80, 50)):
+                start = canvas.rect().center()
+                end = start + type(start)(dx, dy)
+                QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, start)
+                QTest.mouseMove(canvas, end)
+                QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, end)
+                self.assertIn(f"Distance {distance * 100 / zoom:.2f} µm", dialog.info.text())
+        self.assertFalse(dialog.state["groups"][0]["areas"])
+        click(dialog.measure_button)
+        self.assertTrue(canvas.drawing_enabled)
+        self.assertIsNone(canvas.last_measurement)
+
     def test_4_5_care_area_start_finish_measure_show_and_pda(self):
         dialog = self.show_dialog(CareAreasDialog())
         edit_layout = dialog.edit_care_area_panel.layout()
@@ -267,6 +457,11 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         QTest.mouseMove(canvas, end, 20)
         QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, end)
         process_events()
+        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 1)
+        click(dialog.undo_button)
+        self.assertFalse(dialog.state["groups"][0]["areas"])
+        self.assertTrue(dialog.redo_button.isEnabled())
+        click(dialog.redo_button)
         self.assertEqual(len(dialog.state["groups"][0]["areas"]), 1)
         click(dialog.finish_area_button)
         self.assertFalse(canvas.drawing_enabled)
