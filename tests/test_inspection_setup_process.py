@@ -720,7 +720,12 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.store.save_component_bundle("Layout", source, {"1-Care Area": {}})
         restored = RecipeStore(self.path).get_recipe(saved["id"])
         self.assertEqual(restored["component_versions"]["1-Care Area"]["version"], 2)
-        self.assertEqual(restored["tests"][0]["care_areas"], ca)
+        imported = restored["tests"][0]["care_areas"]["groups"][0]
+        self.assertEqual(imported["areas"], ca["groups"][0]["areas"])
+        self.assertFalse(imported["registered"])
+        self.assertFalse(imported["verified"])
+        self.assertTrue(any("Registration and verification required" in error
+                            for error in validate_test(restored["tests"][0])))
         self.assertFalse(restored["test_setup_valid"])
         self.assertFalse(restored["tests"][0]["light_trained"])
         self.assertTrue(recipe["tests"][0]["light_trained"])

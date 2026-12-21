@@ -276,9 +276,10 @@ class DieCornerZoomDialog(QDialog):
         body.addWidget(DieCornerImage(255), alignment=Qt.AlignBottom)
 
         high_frame = QFrame()
-        high_frame.setFixedSize(456, 456)
+        high_frame.setFixedWidth(456)
         high_layout = QVBoxLayout(high_frame)
         high_layout.setContentsMargins(0, 0, 0, 0)
+        high_layout.setSpacing(4)
         close_row = QHBoxLayout()
         close_row.addStretch(1)
         close_button = QPushButton("x")
@@ -607,7 +608,8 @@ class PumaMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Wafer Inspection System - Puma 9980 UI")
-        self._resize_for_screen(default_width=1600, default_height=900, minimum_width=1180, minimum_height=760)
+        self.setWindowIcon(self._wafer_handling_icon())
+        self._resize_for_screen(default_width=1600, default_height=900, minimum_width=1180, minimum_height=720)
         self.visible_recipe_parameters = dict(DEFAULT_VISIBLE_RECIPE_PARAMETERS)
         self.recipe_store = RecipeStore(default_recipes=OpenInspectionRecipeDialog.RECIPES)
         self.recipe_store.purge_jobs()

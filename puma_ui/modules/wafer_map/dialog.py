@@ -594,31 +594,20 @@ class WaferMapSetupDialog(QDialog):
         self.wafer_diameter_label.setText(f"Wafer Diameter:  {shown}")
 
     def _summary_field(self, title: str) -> QWidget:
-        holder = QWidget()
-        holder.setFixedHeight(54)
-        grid = QGridLayout(holder)
-        grid.setContentsMargins(0, 7, 0, 0)
-        grid.setSpacing(0)
-        frame = QFrame()
-        frame.setObjectName("groupPanel")
-        inner = QVBoxLayout(frame)
-        inner.setContentsMargins(8, 14, 8, 6)
+        holder = QFrame()
+        holder.setObjectName("groupPanel")
+        inner = QVBoxLayout(holder)
+        inner.setContentsMargins(8, 6, 8, 8)
+        inner.setSpacing(4)
+        caption = QLabel(title)
+        caption.setProperty("blueTitle", True)
+        inner.addWidget(caption)
         value = QLabel("")
-        value.setFixedHeight(20)
+        value.setMinimumHeight(22)
         value.setStyleSheet(
             f"background: {PALETTE['field']}; border: 1px solid {PALETTE['line_dark']}; color: {PALETTE['ink']};"
         )
         inner.addWidget(value)
-        grid.addWidget(frame, 0, 0)
-        caption = QLabel(title)
-        caption.setProperty("blueTitle", True)
-        wrap = QWidget()
-        wrap_layout = QHBoxLayout(wrap)
-        wrap_layout.setContentsMargins(8, 0, 0, 0)
-        wrap_layout.setSpacing(0)
-        wrap_layout.addWidget(caption)
-        wrap_layout.addStretch(1)
-        grid.addWidget(wrap, 0, 0, Qt.AlignLeft | Qt.AlignTop)
         holder.value_label = value
         return holder
 
@@ -1553,7 +1542,7 @@ class WaferMapSiteSelectionDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Specify Die Values - Select Wafer Map Sites")
         self.resize(1120, 880)
-        self.setMinimumSize(1000, 760)
+        self.setMinimumSize(1000, 700)
         self.mode = mode
         self.pitch_width = pitch_width
         self.pitch_height = pitch_height
@@ -1600,41 +1589,41 @@ class WaferMapSiteSelectionDialog(QDialog):
     def _die_pitch_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("groupPanel")
-        panel.setFixedHeight(54)
         title = QLabel("Die Pitch (μm)")
         title.setProperty("blueTitle", True)
-        title.setParent(panel)
-        title.move(8, -1)
         layout = QGridLayout(panel)
-        layout.setContentsMargins(12, 14, 12, 8)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.addWidget(title, 0, 0, 1, 4)
         self.pitch_width_label = QLabel("")
         self.pitch_height_label = QLabel("")
-        layout.addWidget(QLabel("Width:"), 0, 0)
-        layout.addWidget(self.pitch_width_label, 0, 1)
-        layout.addWidget(QLabel("Height:"), 0, 2)
-        layout.addWidget(self.pitch_height_label, 0, 3)
+        layout.addWidget(QLabel("Width:"), 1, 0)
+        layout.addWidget(self.pitch_width_label, 1, 1)
+        layout.addWidget(QLabel("Height:"), 1, 2)
+        layout.addWidget(self.pitch_height_label, 1, 3)
+        layout.setColumnStretch(1, 1)
+        layout.setColumnStretch(3, 1)
         return panel
 
     def _offset_group(self) -> QFrame:
         panel = self._empty_group("Die Corner Offset (μm)")
         self.offset_value = QLabel("", panel)
-        self.offset_value.move(12, 18)
-        self.offset_value.resize(240, 16)
+        panel.layout().addWidget(self.offset_value)
         return panel
 
     def _site_panel(self, title: str, prefix: str) -> QFrame:
         panel = QFrame()
         panel.setObjectName("groupPanel")
-        panel.setFixedHeight(92)
         title_label = QLabel(title)
         title_label.setProperty("blueTitle", True)
-        title_label.setParent(panel)
-        title_label.move(8, -1)
         layout = QGridLayout(panel)
-        layout.setContentsMargins(12, 14, 12, 8)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setVerticalSpacing(4)
+        layout.addWidget(title_label, 0, 0, 1, 5)
+        layout.setColumnStretch(2, 1)
+        layout.setColumnStretch(4, 1)
         labels = []
         for index in range(3):
-            row = index
+            row = index + 1
             layout.addWidget(QLabel(f"Site {index + 1}:"), row, 0)
             x_label = QLabel("")
             y_label = QLabel("")
@@ -1652,11 +1641,12 @@ class WaferMapSiteSelectionDialog(QDialog):
     def _empty_group(self, title: str) -> QFrame:
         panel = QFrame()
         panel.setObjectName("groupPanel")
-        panel.setFixedHeight(44)
         title_label = QLabel(title)
         title_label.setProperty("blueTitle", True)
-        title_label.setParent(panel)
-        title_label.move(8, -1)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setSpacing(4)
+        layout.addWidget(title_label)
         return panel
 
     def _legend_panel(self) -> QWidget:
@@ -1930,7 +1920,7 @@ class WaferMapSiteCanvas(QWidget):
         self.high_magnification = False
         self.pitch_width = 6977.094
         self.pitch_height = 10069.813
-        self.setMinimumSize(740, 720)
+        self.setMinimumSize(660, 560)
 
     def layout_geometry(self):
         rect = self.rect().adjusted(32, 20, -32, -28)

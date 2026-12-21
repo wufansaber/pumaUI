@@ -3,10 +3,49 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from .modules.optics_files import OpticsFiles, default_inspection_optics_files
 from .modules.results_review import filter_defects, result_matches_recipe, review_summary
 from .modules.run_control import default_run_setup, generate_inspection_result, validate_run_setup
 from .recipe_store import RecipeStore
+
+
+def _optics_smoke() -> bool:
+    """The first launch seeds XML files. Only a second open exercises pyexpat."""
+    with TemporaryDirectory() as directory:
+        store = RecipeStore(Path(directory) / "recipes.json")
+        defaults = default_inspection_optics_files()
+        OpticsFiles(store, "Inspection", defaults)
+        loaded = OpticsFiles(store, "Inspection", defaults)
+        return loaded == defaults
+
+
+def _camera_smoke(snapshot: Path) -> bool:
+    """Exercise the actual frozen Qt image decoder, asset paths and viewport."""
+    from .modules.image_display.dialog import ImageViewport
+    from .modules.image_display.wafer_field import wafer_field_pixmap
+    from .qt_compat import QApplication
+
+    app = QApplication.instance() or QApplication(["camera-smoke"])
+    field = wafer_field_pixmap()
+    if field is None or field.isNull():
+        return False
+    view = ImageViewport()
+    view.resize(800, 600)
+    frame = view.grab(view.image_rect())
+    if frame.isNull() or not frame.save(str(snapshot)):
+        return False
+    # A missing photo can still leave a crosshair and axes on a solid background.
+    # Check that the image interior changes as the stage moves.
+    view.set_stage(15000.0, 0.0)
+    moved = view.grab(view.image_rect()).toImage()
+    first = frame.toImage()
+    return sum(
+        first.pixel(x, y) != moved.pixel(x, y)
+        for x in range(60, first.width() - 60, 20)
+        for y in range(60, first.height() - 60, 20)
+    ) > 100
 
 
 def run_packaged_smoke(data_root: Path, output_path: Path | None = None) -> dict:
@@ -30,6 +69,8 @@ def run_packaged_smoke(data_root: Path, output_path: Path | None = None) -> dict
     checks["recipe_save_reload"] = bool(
         loaded_recipe and loaded_recipe.get("inspection") == recipe["inspection"]
     )
+    checks["camera_wafer_image"] = _camera_smoke(store_path.with_name("package-smoke-camera.png"))
+    checks["startup_optics_xml_reload"] = _optics_smoke()
 
     setup = default_run_setup(loaded_recipe or recipe)
     setup.update({"lot_id": "PACKAGE-SMOKE", "wafer_id": "W01"})

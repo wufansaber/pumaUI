@@ -737,6 +737,7 @@ class RecipeStore:
         bundle = {
             "id": uuid4().hex,
             "filename": filename,
+            "source_recipe_id": source_recipe.get("id", ""),
             "source_recipe": source_recipe.get("inspection", ""),
             "device": source_recipe.get("device", ""),
             "step": source_recipe.get("step", ""),

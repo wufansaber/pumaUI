@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ...machine_profile import UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
 from ..die_grid import (
-    InspectionGrid, care_rectangles, inside_care_area, inspection_geometry, inspection_layout, wafer_layers_coverage,
+    InspectionGrid, care_rectangles, excluded_group, inside_care_area, inspection_geometry, inspection_layout, wafer_layers_coverage,
 )
 from ..reticle import reticle_indices
 from ..klarf_output import ORIENTATIONS, orientation_degrees
@@ -1864,18 +1864,53 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
     return kept, report
 
 
-def apply_sensitivity_settings(defects: list[dict], tests: list[dict]):
+def _assign_care_group(defect, care, grid):
+    """Match in recipe priority order. Show affects only the editor, never the scan."""
+    if defect.get("npi_target_id") or "x" not in defect or "y" not in defect:
+        return None
+    x, y = float(defect["x"]), float(defect["y"])
+    if care.get("coordinate_space") == "wafer":
+        u, v = (1 + x) / 2, (1 - y) / 2
+    else:
+        _, _, u, v = grid.recipe_position(x, y)
+    for group in care["groups"]:
+        if (not group.get("enabled", True) or excluded_group(group)
+                or "Page Break" in group.get("kind", "")):
+            continue
+        for area in group.get("areas") or []:
+            if len(area) < 4 or "DCA" in area[4:]:
+                continue
+            left, top, width, height = area[:4]
+            if left <= u < left + width and top <= v < top + height:
+                defect["care_area_group"] = group.get("name", "")
+                if "cag_code" in group:
+                    defect["cag_code"] = group["cag_code"]
+                threshold = group.get("threshold")
+                if threshold:
+                    defect["threshold_region"] = threshold
+                return threshold
+    return None
+
+
+def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_layouts=None):
     """Attach configured detection algorithms and apply the process-noise filter."""
     test_states = {test.get("name", "Test 1"): test for test in tests}
+    grids = {name: InspectionGrid(test.get("sample_plan") or {}, (test_layouts or {}).get(name))
+             for name, test in test_states.items() if (test.get("care_areas") or {}).get("groups")}
     report = {}
     kept = []
     for defect in defects:
         test_name = defect.get("test", "Test 1")
-        sensitivity = (test_states.get(test_name, {}).get("sensitivity") or {})
+        test = test_states.get(test_name, {})
+        sensitivity = test.get("sensitivity") or {}
         regions = sensitivity.get("regions") or {}
         region_names = list(regions)
         requested_region = str(defect.get("region_id", ""))
-        if requested_region in regions:
+        threshold = (_assign_care_group(defect, test["care_areas"], grids[test_name])
+                     if test_name in grids else None)
+        if threshold:
+            region_name = threshold
+        elif requested_region in regions:
             region_name = requested_region
         elif region_names:
             region_name = region_names[(int(defect.get("scan_defect_id", defect.get("id", 1))) - 1) % len(region_names)]
@@ -2243,6 +2278,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     defects, sensitivity_execution = apply_sensitivity_settings(
         defects,
         selected_test_states,
+        test_layouts=test_layouts,
     )
     defects, sample_plan_execution = apply_sample_plans(
         defects,

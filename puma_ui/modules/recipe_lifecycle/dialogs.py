@@ -74,6 +74,32 @@ def component_names_for_recipe(recipe: dict, *, test_count: int | None = None) -
 COMPONENT_NAMES = component_names_for_recipe({})
 
 
+def _reset_imported_care_checks(care, bundle, recipe):
+    source_id = bundle.get("source_recipe_id")
+    if source_id and recipe.get("id"):
+        same_recipe = source_id == recipe["id"]
+    else:
+        # Bundles saved before source IDs were recorded use the full recipe path.
+        same_recipe = bool(bundle.get("source_recipe")) and (
+            bundle["source_recipe"], bundle.get("device"), bundle.get("step")
+        ) == (recipe.get("inspection"), recipe.get("device"), recipe.get("step"))
+    if same_recipe:
+        return False
+    changed = False
+    for index, group in enumerate(care.get("groups") or [], 1):
+        # These regions are located by their parent groups or image templates.
+        if group.get("derived_operation") or group.get("kind") in {
+            "NP Image Care Area", "Horizontal Page Break", "Vertical Page Break"
+        }:
+            continue
+        group.setdefault("name", f"Care Area {index}")
+        group.pop("registration", None)
+        group.update(imported_component=bundle["filename"], registered=False, verified=False,
+                     status="Needs registration and verification")
+        changed = True
+    return changed
+
+
 def _test_component_parts(name: str):
     if name.startswith("Test "):
         try:
@@ -1211,6 +1237,9 @@ class InsertComponentDialog(QDialog):
                         continue
                     care.pop("setup_review_defects", None)
                     care.pop("setup_review_filtered", None)
+                    if _reset_imported_care_checks(care, bundle, updated) and key == "test":
+                        value.update(status="Incomplete", light_trained=False)
+                        value.setdefault("light_training", {})["trained"] = False
                 while len(tests) <= index:
                     tests.append({"name": f"Test {len(tests) + 1}", "mode": "No Test", "status": "Undefined"})
                 if key == "test":

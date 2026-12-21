@@ -4,6 +4,7 @@ import argparse
 import sys
 from datetime import date
 
+from puma_ui import theme
 from puma_ui.qt_compat import (
     QApplication,
     QDialog,
@@ -22,18 +23,13 @@ class StartupKeyGeneratorDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Puma 9980 Startup Key Generator")
-        self.setFixedSize(470, 300)
+        self.setMinimumSize(470, 260)
         self.setStyleSheet(
-            "QDialog { background: #cfcbc2; font-family: Arial; font-size: 11px; }"
-            "QLineEdit { background: white; border: 1px solid #77736b; min-height: 28px; }"
-            "QPushButton { background: #e8e6dd; border: 1px solid #77736b; "
-            "min-height: 30px; padding: 2px 12px; }"
             "QFrame#resultPanel { background: #efede5; border: 1px solid #8c8982; }"
         )
 
         layout = QVBoxLayout(self)
-        title = QLabel("Offline Startup Key Generator")
-        title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        title = theme.section_heading("Offline Startup Key Generator", "display")
         layout.addWidget(title)
 
         date_row = QHBoxLayout()
@@ -42,6 +38,7 @@ class StartupKeyGeneratorDialog(QDialog):
         self.date_input.returnPressed.connect(self._generate)
         date_row.addWidget(self.date_input, 1)
         self.generate_button = QPushButton("Generate")
+        theme.apply_role(self.generate_button, "primary")
         self.generate_button.clicked.connect(self._generate)
         date_row.addWidget(self.generate_button)
         layout.addLayout(date_row)
@@ -57,7 +54,7 @@ class StartupKeyGeneratorDialog(QDialog):
         panel_layout.addWidget(self.key_label)
         self.validity_label = QLabel()
         panel_layout.addWidget(self.validity_label)
-        layout.addWidget(panel)
+        layout.addWidget(panel, 1)
 
         buttons = QHBoxLayout()
         self.copy_button = QPushButton("Copy Key")
@@ -108,7 +105,7 @@ def main(arguments=None):
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Puma 9980 Startup Key Generator")
-    app.setStyle("Fusion")
+    theme.install(app)
     dialog = StartupKeyGeneratorDialog()
     dialog.show()
     if hasattr(app, "exec"):

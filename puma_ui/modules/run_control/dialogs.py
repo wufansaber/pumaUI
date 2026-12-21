@@ -517,8 +517,8 @@ class RunOneWaferDialog(QDialog):
         self.result_setup = None
         self.test_checks = {}
         self.setWindowTitle("Run One Wafer Lot Plan")
-        self.setMinimumSize(480, 500)
-        self.resize(500, 530)
+        self.setMinimumSize(540, 560)
+        self.resize(580, 600)
         self.setStyleSheet(
             "QDialog { background: #e6e2d4; }"
             "QLabel, QCheckBox, QRadioButton { background: transparent; color: #1c1c1c; }"
@@ -674,7 +674,8 @@ class RunOneWaferDialog(QDialog):
         self.validation.setStyleSheet("color: #a41515; font-weight: bold;")
         root.addWidget(self.validation)
         buttons = QHBoxLayout()
-        buttons.setContentsMargins(28, 6, 8, 0)
+        buttons.setContentsMargins(0, 4, 0, 0)
+        buttons.setSpacing(8)
         buttons.addStretch(1)
         run = QPushButton("Run One Wafer")
         run.setDefault(True)
@@ -682,14 +683,13 @@ class RunOneWaferDialog(QDialog):
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(run)
-        buttons.addSpacing(18)
         buttons.addWidget(cancel)
         buttons.addStretch(1)
         root.addLayout(buttons)
         self.lot_id.setFocus()
 
     def sizeHint(self):
-        return QSize(500, 530)
+        return QSize(580, 600)
 
     def _ruled_heading(self, title):
         row = QHBoxLayout()
@@ -1922,7 +1922,7 @@ class JobSetupDialog(QDialog):
         self.lot_option_checks = {}
         self._browsed_lots = set()
         self.setWindowTitle(self.PAGE_TITLES[0])
-        self.resize(960, 900)
+        self.resize(960, 760)
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
@@ -2161,7 +2161,7 @@ class JobSetupDialog(QDialog):
         self.plan_table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.plan_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.plan_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.plan_table.setWordWrap(False)
         self.plan_table.setStyleSheet(
             "QTableWidget::item { padding: 0px; }"
@@ -2611,7 +2611,7 @@ class JobSetupDialog(QDialog):
         headers.append("Repeat")
         self.plan_table.setHorizontalHeaderLabels(headers)
         self.plan_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.plan_table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.plan_table.setWordWrap(False)
         header = self.plan_table.horizontalHeader()
         header.setStretchLastSection(False)
@@ -2641,6 +2641,8 @@ class JobSetupDialog(QDialog):
         for row, slot in enumerate(range(25, 0, -1)):
             stored = previous.get(slot, {})
             use = QCheckBox(self)
+            # State holders only. The table paints slot state and owns its visible controls.
+            use.hide()
             mapped = self.map_checks.get(slot).isChecked() if slot in getattr(self, "map_checks", {}) else False
             use.blockSignals(True)
             use.setChecked(bool(stored) or mapped)
@@ -2700,6 +2702,7 @@ class JobSetupDialog(QDialog):
             stored_inspections = set(stored_ids) if stored_ids else set()
             for recipe, test_name in test_columns:
                 check = QCheckBox(self)
+                check.hide()
                 configured = stored_tests.get(recipe.get("id"))
                 check.setChecked(recipe.get("id") in stored_inspections and (configured is None or test_name in configured))
                 self.plan_test_checks[(slot, recipe.get("id"), test_name)] = check
@@ -2897,7 +2900,8 @@ class JobSetupDialog(QDialog):
         if not repeat_hidden:
             table.setColumnWidth(self.repeat_column, repeat_w)
         header_height = header.height() or header.sizeHint().height() or 24
-        table.setFixedHeight(header_height + (22 * table.rowCount()) + 2)
+        table.setMinimumHeight(header_height + 8 * 22 + 2)
+        table.setMaximumHeight(header_height + table.verticalHeader().length() + 2)
 
     def _wafer_icon(self, loaded):
         pixmap = QPixmap(14, 14)

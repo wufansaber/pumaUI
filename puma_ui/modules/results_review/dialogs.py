@@ -13,6 +13,7 @@ from ..die_grid import InspectionGrid, care_rectangles, inspection_geometry, ins
 from ..reticle import reticle_indices
 from ..optics_files import OpticsFiles, validate_name
 from ..optics import OpticsControls, PIXEL_SIZES, draw_sizing_ruler, magnification, shade_preview
+from ... import theme
 from ...qt_compat import (
     QAbstractButton,
     QAbstractItemView,
@@ -5801,7 +5802,7 @@ class STNEFTunerDialog(QDialog):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         self.property_chart = DefectChart()
-        self.property_chart.setMinimumHeight(160)
+        self.property_chart.setMinimumHeight(112)
         self.property_chart.interaction = True
         self.property_chart.density = True
         self.property_chart.on_place_cut = self._place_cut_at
@@ -6356,6 +6357,7 @@ class STNEFTunerDialog(QDialog):
         while self.histogram_layout.count():
             item = self.histogram_layout.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
         if not getattr(self, "attributes_expanded", True):
             return
@@ -8785,6 +8787,8 @@ class SensitivityTunerDialog(QDialog):
 
         self.tuner_chart = DefectChart()
         self.scatter_chart = DefectChart()
+        self.tuner_chart.setMinimumHeight(100)
+        self.scatter_chart.setMinimumHeight(100)
         self.tuner_section = CollapsibleGroup("Tuner Chart", spacing=4, margins=(0, 4, 0, 0))
         self.tuner_section.body_layout.addWidget(self.tuner_chart, 1)
         root.addWidget(self.tuner_section, 1)
@@ -10834,7 +10838,7 @@ class ClassifyThumbnailStrip(QWidget):
 class ReviewPaneSplitter(QWidget):
     """Review panes. Review is a four-way cross; Wide Grid and Advanced Classify rearrange them."""
 
-    HANDLE = 8
+    HANDLE = theme.PANE_GAP
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -10880,10 +10884,10 @@ class ReviewPaneSplitter(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#8d8980"))
+        painter.fillRect(self.rect(), QColor(theme.PALETTE["line_soft"]))
         x, y, right, bottom = self._handle_rect()
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#6f6b64"))
+        painter.setBrush(QColor(theme.PALETTE["line_soft"]))
         if self.arrangement == "wide":
             painter.drawRect(x, 0, self.HANDLE, y)
             painter.drawRect(0, y, self.width(), self.HANDLE)
@@ -11589,7 +11593,7 @@ class ReviewWorkspace(QDialog):
         self.workspace = QWidget()
         self.workspace.setMinimumSize(1280, 700)
         root = QVBoxLayout(self.workspace)
-        root.setContentsMargins(5, 5, 5, 5)
+        theme.apply_layout(root, theme.PANE_GAP, theme.PANE_GAP, theme.SPACE["xs"])
         root.addWidget(self._optics_toolbar())
         root.addLayout(self._toolbar())
         self.pane_splitter = ReviewPaneSplitter()
@@ -11601,11 +11605,11 @@ class ReviewWorkspace(QDialog):
         self.pane_splitter.apply_layout([390, 350], [520, 760], [900, 380])
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(4)
+        body.setSpacing(theme.PANE_GAP)
         body.addWidget(self._command_rail())
         panes = QVBoxLayout()
         panes.setContentsMargins(0, 0, 0, 0)
-        panes.setSpacing(2)
+        panes.setSpacing(theme.PANE_GAP)
         panes.addWidget(self.pane_splitter, 1)
         self.defect_details_bar = self._defect_details_bar()
         panes.addWidget(self.defect_details_bar)
@@ -12451,10 +12455,8 @@ class ReviewWorkspace(QDialog):
         caret.setToolTip("Mark Options: open the mark and sampling menu.")
         mark_layout.addWidget(caret)
         sample = QPushButton("Sample Marked")
-        sample.setFixedSize(1, 28)
-        sample.setStyleSheet(
-            "QPushButton { background: transparent; color: transparent; border: none; padding: 0; }"
-        )
+        sample.setFixedHeight(26)
+        sample.setProperty("compact", "true")
         sample.setToolTip("Sample Marked Defects: applies the cluster/sampling flag to all selected defects.")
         sample.clicked.connect(self._sample_marked)
         self.complete_data_controls.append(sample)
@@ -14202,6 +14204,8 @@ class ReviewWorkspace(QDialog):
         self.grid_column_width.currentTextChanged.connect(self._set_grid_column_width)
         bottom.addWidget(self.grid_column_width)
         configure = QPushButton("Configure...")
+        configure.setProperty("compact", "true")
+        configure.setMinimumHeight(24)
         configure.setToolTip("Choose which attributes are displayed.")
         configure.clicked.connect(self._configure_grid_columns)
         bottom.addWidget(configure)

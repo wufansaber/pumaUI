@@ -67,6 +67,30 @@ def _anchor_icon(number):
     return image
 
 
+def _mouse_icon(action):
+    image = QPixmap(18, 22)
+    image.fill(Qt.transparent)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("#4a4945"), 1.2))
+    p.setBrush(QColor("#ffffff"))
+    p.drawRoundedRect(QRectF(2, 1, 14, 20), 7, 7)
+    if action == "move":
+        p.drawLine(4, 11, 14, 11)
+        p.drawLine(9, 5, 9, 17)
+        for sign in (-1, 1):
+            for side in (-1, 1):
+                p.drawLine(9 + 5 * sign, 11, 9 + 3 * sign, 11 + 2 * side)
+                p.drawLine(9, 11 + 6 * sign, 9 + 2 * side, 11 + 4 * sign)
+    else:
+        p.setBrush(QColor("#4099ed"))
+        p.drawRoundedRect(QRectF(2 if action == "left" else 9, 2, 7, 8), 2, 2)
+        p.drawLine(9, 1, 9, 10)
+        p.drawLine(2, 10, 16, 10)
+    p.end()
+    return image
+
+
 class TapeLegend(QFrame):
     def __init__(self):
         super().__init__()
@@ -92,13 +116,39 @@ class TapeLegend(QFrame):
             field.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             values.addWidget(field, 4 if i != 4 else 3)
             self.fields.append(field)
-        hints = QLabel(
-            "Shift + drag  ·  constrain     Middle drag  ·  pan     Click  ·  anchor     "
-            "Ctrl + click  ·  snap & anchor     Space  ·  clear"
+        hints = QFrame()
+        hints.setObjectName("tapeHints")
+        hints.setStyleSheet(
+            "QFrame#tapeHints { border-top: 1px solid #a8a59e; }"
+            "QFrame#tapeHints QLabel[keycap=true] { background: #faf9f5; "
+            "border: 1px solid #918e86; border-radius: 3px; padding: 1px 3px; }"
         )
-        hints.setAlignment(Qt.AlignCenter)
-        hints.setWordWrap(True)
-        hints.setStyleSheet("border-top: 1px solid #a8a59e; padding-top: 3px;")
+        row = QHBoxLayout(hints)
+        row.setContentsMargins(0, 3, 0, 0)
+        row.setSpacing(3)
+        for key, mouse, label, tip in (
+            ("Shift", "move", "Constrain move", "Shift + move: horizontal or vertical only"),
+            ("", "right", "Pan", "Right drag: pan the view"),
+            ("", "left", "Anchor", "Left click: anchor an endpoint"),
+            ("Ctrl", "left", "Snap & anchor", "Ctrl + left click: snap to a point and anchor"),
+            ("Space", "", "Clear", "Space: clear measurement and keep the tape active"),
+        ):
+            if row.count():
+                row.addStretch()
+            if key:
+                cap = QLabel(key)
+                cap.setProperty("keycap", True)
+                cap.setToolTip(tip)
+                row.addWidget(cap, 0, Qt.AlignVCenter)
+            if mouse:
+                icon = QLabel()
+                icon.setPixmap(_mouse_icon(mouse))
+                icon.setToolTip(tip)
+                row.addWidget(icon)
+            caption = QLabel(label)
+            caption.setAccessibleName(tip)
+            caption.setToolTip(tip)
+            row.addWidget(caption)
         layout.addWidget(hints)
         self.set_reading(None)
 

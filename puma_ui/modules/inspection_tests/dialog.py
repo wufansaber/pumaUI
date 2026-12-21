@@ -5,6 +5,7 @@ from math import pi
 from pathlib import Path
 from typing import Optional
 
+from ... import theme
 from ...machine_profile import (
     DEFAULT_LIGHT_LEVEL, DEFAULT_SCAN_LINE, INSPECTION_SAMPLE_RATES, MAX_LIGHT_LEVEL,
     MIN_LIGHT_LEVEL, NORMAL_SAMPLE_RATE, SCAN_LINES, iris_options, scan_description, scan_error, scan_line,
@@ -32,6 +33,7 @@ from ...qt_compat import (
     QPushButton,
     QSpinBox,
     QStackedWidget,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     Qt,
@@ -42,7 +44,9 @@ from ...qt_compat import (
 )
 from ...widgets import ClassicButton
 from ..wafer_properties.dialogs import ORIENTATION_CHOICES, canonical_orientation
-from .care_areas import CareAreasDialog, default_care_area_state, normalized_care_area_state
+from .care_areas import (
+    CareAreasDialog, care_area_status, default_care_area_state, imported_group, normalized_care_area_state,
+)
 from .fourier import (
     FourierFilterTrainingDialog,
     _training_grid,
@@ -367,6 +371,11 @@ def validate_test(test: dict, *, maximum_classifiers=5) -> list[str]:
         errors.append("test mode is not defined")
     if not has_inspection_area(test):
         errors.append("no enabled Care Area Group is defined")
+    for group in care_state["groups"]:
+        if group.get("enabled", True):
+            code, reason = care_area_status(group, care_state)
+            if code == "T" or (imported_group(group) and code in {"V", "R", "VR"}):
+                errors.append(f"Care Area Group {group.get('name', '')}: {reason}")
     plan = test.get("sample_plan") or {}
     if care_state.get("coordinate_space") != "wafer" and not plan:
         errors.append("Sample Plan is not defined")
@@ -686,8 +695,7 @@ class TestsSetupDialog(QDialog):
         self.summary_page = QWidget()
         self.pages.addWidget(self.summary_page)
         root = QHBoxLayout(self.summary_page)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        theme.apply_layout(root, 8, 8, theme.PANE_GAP)
         root.addWidget(self._left_menu())
 
         center = QVBoxLayout()
@@ -2143,6 +2151,14 @@ class TestsSetupDialog(QDialog):
                 return deepcopy(plans)
         return {}
 
+    def _care_area_overwrite_targets(self):
+        source = self.tests[self.current_test]
+        return [
+            other for other in self.tests
+            if other is not source and other.get("mode") != "No Test"
+            and other.get("orientation") == source.get("orientation")
+        ]
+
     def _care_areas(self):
         if self.pages.currentWidget() is not self.summary_page:
             return
@@ -2152,17 +2168,12 @@ class TestsSetupDialog(QDialog):
             QMessageBox.warning(self, "Care Areas", issue)
             return
         test = self.tests[self.current_test]
-        same_orientation = [
-            item for item in self.tests
-            if item.get("mode") != "No Test"
-            and item.get("orientation") == test.get("orientation")
-        ]
         care_area_state = normalized_care_area_state(test.get("care_areas"))
         care_area_state["die_size_um"] = list(self.die_size_um)
         care_area_state["coordinate_space"] = "wafer" if self.wafer_type == "Blank" else "die"
         dialog = CareAreasDialog(
             care_area_state,
-            can_overwrite=len(same_orientation) > 1,
+            can_overwrite=bool(self._care_area_overwrite_targets()),
             test_mode=test.get("mode", "Random"),
             wafer_map=self.wafer_map,
             defect_data=self.defect_data,
@@ -2191,20 +2202,20 @@ class TestsSetupDialog(QDialog):
         test = self.tests[self.current_test]
         self._update_care_areas(test, dialog.result_state)
         if dialog.overwrite_all:
-            for other in self.tests:
-                if other is test or other.get("orientation") != test.get("orientation"):
-                    continue
+            source = dialog.result_state
+            defaults = default_care_area_state()["thresholds"][0]
+            for other in self._care_area_overwrite_targets():
                 target = normalized_care_area_state(other.get("care_areas"))
-                source = dialog.result_state
                 previous = {item["name"]: item for item in target["thresholds"]}
                 target["groups"] = deepcopy(source["groups"])
+                # Share names only. New regions start with local defaults, never source sensitivity.
                 target["thresholds"] = [
-                    deepcopy(previous.get(item["name"], item))
-                    for item in source["thresholds"]
+                    previous.get(name) or dict(deepcopy(defaults), name=name)
+                    for name in (item["name"] for item in source["thresholds"])
                 ]
                 target["coordinate_space"] = source["coordinate_space"]
                 target["die_size_um"] = list(self.die_size_um)
-                self._update_care_areas(other, target)
+                self._update_care_areas(other, normalized_care_area_state(target))
                 other["status"] = "Incomplete"
         test["status"] = "Incomplete"
         self.changed = True
@@ -2381,8 +2392,11 @@ class ChangeTestOrientationDialog(QDialog):
             "QPushButton { min-height: 32px; padding: 2px 10px; }"
         )
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(18)
+        theme.apply_layout(layout, 12, 12, 12)
+        icon = QLabel()
+        icon.setFixedSize(24, 24)
+        icon.setPixmap(self.style().standardIcon(QStyle.SP_BrowserReload).pixmap(24, 24))
+        layout.addWidget(icon, 0, Qt.AlignTop)
         message = QLabel(
             "Changing orientation may modify your test.\n"
             "You will be required to retrain test component,\n"
@@ -2392,12 +2406,12 @@ class ChangeTestOrientationDialog(QDialog):
             "the test orientation.  Do you want to\n"
             "continue?"
         )
-        layout.addWidget(message)
+        layout.addWidget(message, 1)
         buttons = QVBoxLayout()
         buttons.setSpacing(10)
-        rotate = QPushButton("Rotate Wafer & Continue")
+        rotate = QPushButton("Rotate Wafer && Continue")
         rotate.clicked.connect(lambda: self._accept(True))
-        keep = QPushButton("Don't Rotate Wafer & Continue")
+        keep = QPushButton("Don't Rotate Wafer && Continue")
         keep.clicked.connect(lambda: self._accept(False))
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)

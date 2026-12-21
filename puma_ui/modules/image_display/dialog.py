@@ -9,6 +9,7 @@ from .wafer_field import field_crop, motion_arrow_icon, stage_on_photo, wafer_fi
 from ..optics import draw_sizing_ruler, magnification, shade_preview
 from ..optics_files import default_inspection_optics_files, validate_name
 from ..iris import IrisDelegate
+from ... import theme
 from ...qt_compat import (
     QColor,
     QComboBox,
@@ -229,19 +230,24 @@ class ImageDisplayWindow(QDialog):
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(2, 2, 2, 2)
-        root.setSpacing(2)
+        inset = 0 if self.embedded else 8
+        root.setContentsMargins(inset, inset, inset, inset)
+        root.setSpacing(2 if self.embedded else theme.SPACE["sm"])
 
         self.window_menu_bar = self._menu_bar()
         root.addWidget(self.window_menu_bar)
         root.addWidget(self._tool_strip())
 
         content = QHBoxLayout()
-        content.setSpacing(2)
+        content.setSpacing(theme.PANE_GAP)
         content.addWidget(self._left_panel(), 0)
         content.addWidget(self._image_panel(), 1)
         root.addLayout(content, 1)
-        root.addWidget(self._status_strip())
+        status = QHBoxLayout()
+        status.addWidget(self._status_strip())
+        if self.isSizeGripEnabled():
+            status.addSpacing(theme.SPACE["md"])
+        root.addLayout(status)
         self._connect_optics_notifications()
         self._sync_step_controls()
         self._display_current_image(self.current_image.currentText())
@@ -331,7 +337,7 @@ class ImageDisplayWindow(QDialog):
     def _left_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("leftPanel")
-        panel.setFixedWidth(230 if self.embedded else 300)
+        panel.setFixedWidth(316 if self.embedded else 340)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
@@ -344,7 +350,7 @@ class ImageDisplayWindow(QDialog):
     def _relative_motion_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("groupPanel")
-        panel.setFixedHeight(150 if self.embedded else 268)
+        panel.setFixedHeight(150 if self.embedded else 236)
         layout = QVBoxLayout(panel)
         if self.embedded:
             layout.setContentsMargins(6, 3, 6, 4)
@@ -446,14 +452,30 @@ class ImageDisplayWindow(QDialog):
 
         self.optics_table = QTableWidget(3, 7)
         self.optics_table.setHorizontalHeaderLabels(["Ch", "On", "Pol", "Light", "IRIS", "Mode", "Use FF"])
-        self.optics_table.verticalHeader().setVisible(False)
-        if self.embedded:
-            self.optics_table.horizontalHeader().setFixedHeight(18)
-            self.optics_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-            self.optics_table.verticalHeader().setDefaultSectionSize(18)
-            self.optics_table.setFixedHeight(74)
-        else:
-            self.optics_table.setFixedHeight(92)
+        self.optics_table.setStyleSheet(
+            "QTableWidget { font-size: 11px; }"
+            "QTableWidget::item, QHeaderView::section { padding: 0 1px; }"
+        )
+        header = self.optics_table.horizontalHeader()
+        header.setMinimumSectionSize(20)
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setDefaultSectionSize(32)
+        header.setStretchLastSection(True)
+        row_height = 18 if self.embedded else 22
+        header.setFixedHeight(row_height)
+        rows_header = self.optics_table.verticalHeader()
+        rows_header.setVisible(False)
+        rows_header.setMinimumSectionSize(row_height)
+        rows_header.setDefaultSectionSize(row_height)
+        # Keep all three channels visible even when long mode names need a scrollbar.
+        table_height = 4 * row_height + 2 * self.optics_table.frameWidth()
+        scroll = self.optics_table.horizontalScrollBar()
+        self.optics_table.setFixedHeight(table_height)
+        scroll.rangeChanged.connect(
+            lambda low, high: self.optics_table.setFixedHeight(
+                table_height + (scroll.sizeHint().height() if high > low else 0)
+            )
+        )
         rows = [
             ["1", "", "None", "10.00", "OPEN", "DDark", ""],
             ["2", "", "None", "10.00", "OPEN", "DDark", ""],
@@ -469,24 +491,22 @@ class ImageDisplayWindow(QDialog):
         self.iris_delegate = IrisDelegate(
             self.optics_table, self.optics_controls["Pixel Size"], self.optics_controls["Incidence"]
         )
-        self.optics_table.resizeColumnsToContents()
         layout.addWidget(self.optics_table)
 
         buttons = QHBoxLayout()
         advanced = QPushButton("Advanced Optics...")
-        advanced.setFixedWidth(118)
+        advanced.setMinimumWidth(118)
         advanced.clicked.connect(self._open_advanced_optics)
         buttons.addWidget(advanced)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
         self.use_for_alignment_button = QPushButton("Use for Alignment...")
-        self.use_for_alignment_button.setFixedWidth(118)
+        self.use_for_alignment_button.setMinimumWidth(118)
         self.use_for_alignment_button.clicked.connect(self._use_for_alignment)
-        layout.addWidget(self.use_for_alignment_button)
+        buttons.addWidget(self.use_for_alignment_button)
+        layout.addLayout(buttons)
 
         layout.addSpacing(2 if self.embedded else 10)
-        layout.addWidget(QLabel("Optics Source:"))
         source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("Optics Source:"))
         self.optics_source = QComboBox()
         self.optics_source.addItems(
             ["Current Machine", "Alignment", "Test 1 Optics", "Test 2 Optics", "Test 3 Optics"]
@@ -1170,37 +1190,38 @@ class CycleImageSetupDialog(QDialog):
                 border: 1px solid #7f9db9;
             }
             QFrame#mainGroup, QFrame#delayGroup, QFrame#orderGroup {
-                border: 1px solid #d8d2bc;
-                background: #ece9d8;
+                border: 1px solid #c6c2b7;
+                background: #e7e4dc;
             }
             QLabel[groupTitle="true"] {
-                color: #0b55d9;
-                background: #ece9d8;
-                padding: 0 4px;
+                color: #454743;
+                font-weight: 600;
             }
             """
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 18, 16, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
 
         main_group = QFrame()
         main_group.setObjectName("mainGroup")
         main_layout = QVBoxLayout(main_group)
-        main_layout.setContentsMargins(36, 18, 36, 18)
+        main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(8)
         main_layout.addWidget(QLabel("Add image(s) from Image List to Cycle List to cycle:"))
 
         columns = QGridLayout()
-        columns.setHorizontalSpacing(24)
+        columns.setHorizontalSpacing(12)
+        columns.setVerticalSpacing(6)
         columns.addWidget(QLabel("Images List"), 0, 0, alignment=Qt.AlignCenter)
         columns.addWidget(QLabel("Cycle List"), 0, 2, alignment=Qt.AlignCenter)
 
         self.images_list = QListWidget()
-        self.images_list.setFixedSize(220, 315)
         self.cycle_list = QListWidget()
-        self.cycle_list.setFixedSize(220, 315)
+        columns.setColumnStretch(0, 1)
+        columns.setColumnStretch(2, 1)
+        columns.setRowStretch(1, 1)
         self._populate_lists()
         columns.addWidget(self.images_list, 1, 0)
 
@@ -1213,9 +1234,9 @@ class CycleImageSetupDialog(QDialog):
         add.clicked.connect(self._add_selected_images)
         remove.clicked.connect(self._remove_selected_images)
         transfer.addWidget(add)
-        transfer.addSpacing(14)
+        transfer.setSpacing(8)
         transfer.addWidget(remove)
-        transfer.addStretch(2)
+        transfer.addStretch(1)
         columns.addLayout(transfer, 1, 1)
         columns.addWidget(self.cycle_list, 1, 2)
         columns.addWidget(self._order_panel(), 1, 3)
@@ -1224,13 +1245,11 @@ class CycleImageSetupDialog(QDialog):
 
         delay_group = QFrame()
         delay_group.setObjectName("delayGroup")
-        delay_group.setFixedHeight(78)
         delay_title = QLabel("Cycle Delay Time (sec)")
         delay_title.setProperty("groupTitle", True)
-        delay_title.setParent(delay_group)
-        delay_title.move(10, -1)
         delay_layout = QHBoxLayout(delay_group)
-        delay_layout.setContentsMargins(92, 20, 0, 10)
+        delay_layout.setContentsMargins(12, 8, 12, 8)
+        delay_layout.addWidget(delay_title)
         self.delay_spin = QDoubleSpinBox()
         self.delay_spin.setDecimals(1)
         self.delay_spin.setRange(0.1, 60.0)
@@ -1243,7 +1262,8 @@ class CycleImageSetupDialog(QDialog):
         root.addWidget(delay_group)
 
         footer = QHBoxLayout()
-        footer.setContentsMargins(34, 0, 330, 0)
+        footer.setSpacing(8)
+        footer.addStretch(1)
         ok = QPushButton("OK")
         play = QPushButton("Play")
         cancel = QPushButton("Cancel")
@@ -1254,22 +1274,19 @@ class CycleImageSetupDialog(QDialog):
         play.clicked.connect(self._accept_and_play)
         cancel.clicked.connect(self.reject)
         footer.addWidget(ok)
-        footer.addStretch(1)
         footer.addWidget(play)
-        footer.addStretch(1)
         footer.addWidget(cancel)
         root.addLayout(footer)
 
     def _order_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("orderGroup")
-        panel.setFixedSize(78, 176)
         title = QLabel("Set Order")
         title.setProperty("groupTitle", True)
-        title.setParent(panel)
-        title.move(11, -1)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(22, 20, 22, 10)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title, 0, Qt.AlignHCenter)
         layout.setSpacing(6)
         buttons = [
             ("cycleOrderTop", "top", "Move to top", self._move_selected_to_top),
@@ -1285,7 +1302,7 @@ class CycleImageSetupDialog(QDialog):
             button.setIconSize(QSize(14, 14))
             button.setFixedSize(28, 26)
             button.clicked.connect(handler)
-            layout.addWidget(button)
+            layout.addWidget(button, 0, Qt.AlignHCenter)
         return panel
 
     def _populate_lists(self):
@@ -1372,7 +1389,7 @@ class AdvancedOpticsDialog(QDialog):
         self.applied_settings = deepcopy(self.initial_state.get("current", {}))
         self.result_settings = None
         self.setWindowTitle("Advanced Inspection Optics Settings")
-        self.setFixedSize(610, 500)
+        self.setMinimumSize(680, 500)
         self._build_ui()
         if self.applied_settings:
             self._apply_snapshot(self.applied_settings)
@@ -1406,19 +1423,16 @@ class AdvancedOpticsDialog(QDialog):
                 gridline-color: #9c988f;
             }
             QFrame#namedSettings {
-                border: 1px solid #8f8b82;
-                background: #cfcac1;
+                border: 1px solid #a8a49a;
+                background: #e7e4dc;
             }
-            QLabel#groupTitle {
-                background: #cfcac1;
-                padding: 0 4px;
-            }
+            QLabel#groupTitle { font-weight: 600; }
             """
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
 
         root.addLayout(self._settings_form())
         root.addWidget(self._channel_table())
@@ -1497,15 +1511,16 @@ class AdvancedOpticsDialog(QDialog):
         layout.setSpacing(0)
         title = QLabel("Inspection Optics Named Settings")
         title.setObjectName("groupTitle")
-        title.setFixedWidth(170)
-        title.setFixedHeight(18)
         self.named_settings_title = title
 
         panel = QFrame()
         panel.setObjectName("namedSettings")
-        panel_layout = QHBoxLayout(panel)
-        panel_layout.setContentsMargins(16, 18, 16, 12)
-        panel_layout.setSpacing(18)
+        content = QVBoxLayout(panel)
+        content.setContentsMargins(12, 8, 12, 12)
+        content.addWidget(title)
+        panel_layout = QHBoxLayout()
+        panel_layout.setSpacing(8)
+        content.addLayout(panel_layout)
         self.named_settings = QComboBox()
         self.named_settings.setEditable(True)
         self.named_settings.addItems(["", "Current Machine", "Alignment Default"])
@@ -1531,29 +1546,24 @@ class AdvancedOpticsDialog(QDialog):
             button.setFixedWidth(70)
             panel_layout.addWidget(button)
         layout.addWidget(panel)
-        title.setParent(panel)
-        title.move(10, -1)
-        title.raise_()
         return wrapper
 
     def _footer(self) -> QHBoxLayout:
         footer = QHBoxLayout()
+        footer.setSpacing(theme.SPACE["md"])
         footer.addStretch(1)
         apply_button = QPushButton("Apply")
-        apply_button.setFixedWidth(80)
+        apply_button.setMinimumWidth(theme.BUTTON_MIN_WIDTH)
         apply_button.clicked.connect(self._apply)
         footer.addWidget(apply_button)
-        footer.addSpacing(18)
         ok = QPushButton("OK")
-        ok.setFixedWidth(80)
+        ok.setMinimumWidth(theme.BUTTON_MIN_WIDTH)
         ok.clicked.connect(self._accept)
         footer.addWidget(ok)
-        footer.addSpacing(28)
         cancel = QPushButton("Cancel")
-        cancel.setFixedWidth(80)
+        cancel.setMinimumWidth(theme.BUTTON_MIN_WIDTH)
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
-        footer.addStretch(1)
         return footer
 
     @staticmethod
@@ -1752,7 +1762,7 @@ class ImageViewport(QWidget):
         if compact:
             self.setMinimumSize(320, 400)
         else:
-            self.setMinimumSize(520, 560)
+            self.setMinimumSize(432, 480)
         self.toolbar_optics = {}
         self.show_ruler = False
         self.review_defect = None

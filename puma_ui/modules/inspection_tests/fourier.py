@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from math import exp, floor, isfinite, sin
 
+from ... import theme
 from ...qt_compat import (
     QAction,
     QAbstractItemView,
@@ -548,15 +549,14 @@ class FourierFilterTrainingDialog(QDialog):
             self.setMinimumSize(980, 640)
         self.setObjectName("fourierTraining")
         self.setStyleSheet(
-            "QDialog#fourierTraining { background: #ece9d8; }"
-            "QFrame#commands { border: 2px outset #eeeada; }"
+            "QFrame#commands { background: #e7e4dc; border: 1px solid #a8a49a; }"
             "QFrame#commands QPushButton { font-weight: bold; min-height: 36px; }"
             "QPushButton { padding: 1px 5px; min-height: 20px; }"
-            "QLabel#summary, QFrame#log { background: white; border: 2px inset #eeeada; }"
-            "QHeaderView::section { padding: 0px; background: #ece9d8; font-weight: normal; }"
+            "QLabel#summary, QFrame#log { background: white; border: 1px solid #a8a49a; }"
+            "QHeaderView::section { padding: 1px; }"
             "QTableWidget::item { padding: 0px 2px; }"
             "QTableWidget { gridline-color: #dedbce; }"
-            "QTableWidget#boxes { background: #ece9d8; }"
+            "QTableWidget#boxes { background: #f2f0ea; }"
         )
         layout = QVBoxLayout(self)
         self.pages = QStackedWidget()
@@ -565,13 +565,12 @@ class FourierFilterTrainingDialog(QDialog):
         self.pages.addWidget(self.training_page)
         root = QHBoxLayout(self.training_page)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(12)
+        root.setSpacing(theme.PANE_GAP)
         commands_frame = QFrame()
         commands_frame.setObjectName("commands")
         commands_frame.setFixedWidth(126)
-        commands_frame.setMaximumHeight(608)
         commands = QVBoxLayout(commands_frame)
-        commands.setSpacing(16)
+        theme.apply_layout(commands, 8, 8, 8)
         self.sample_button = QPushButton("Fourier Filter\nSample Plan")
         self.box_button = QPushButton("Set Fourier\nFilter Box")
         self.rod_button = QPushButton("Rod Positions")
@@ -659,14 +658,14 @@ class FourierFilterTrainingDialog(QDialog):
         details_frame.setFixedWidth(290)
         details = QVBoxLayout(details_frame)
         details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(12)
+        details.setSpacing(theme.PANE_GAP)
         current_test = QLabel(f"Current Test : {self.test_name}")
         current_test.setWordWrap(True)
-        current_test.setStyleSheet("font-size: 16px; font-weight: bold;")
+        theme.role_label(current_test, "title")
         details.addWidget(current_test)
         self.training_required = QLabel("Fourier Filter Training Is Required!")
         self.training_required.setAlignment(Qt.AlignRight)
-        self.training_required.setStyleSheet("color: red; font-weight: bold;")
+        self.training_required.setStyleSheet(f"color: {theme.PALETTE['danger']}; font-weight: bold;")
         details.addWidget(self.training_required)
         self.box_commands = QWidget()
         box_commands = QHBoxLayout(self.box_commands)
@@ -1789,14 +1788,9 @@ class AdvancedFourierOptionsDialog(QDialog):
         self.result_options = None
         self.setWindowTitle("Advanced Fourier Filter Options")
         self.original = deepcopy(options)
-        self.setMinimumSize(530, 322)
-        self.setStyleSheet(
-            "QDialog { background: #ece9d8; }"
-            "QCheckBox, QLabel, QComboBox, QPushButton { font-size: 14px; }"
-        )
+        self.setMinimumSize(456, 260)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(48, 32, 42, 32)
-        layout.setSpacing(12)
+        theme.apply_layout(layout, 12, 12, 8)
         self.user_plan = QCheckBox("User defined Fourier Filter training sample plan")
         self.force_training = QCheckBox("Force Fourier Filter training even if the layer is naturally FF'ed")
         self.use_test_optics = QCheckBox("Use Test Optics for Fourier Filter Training")
@@ -1807,7 +1801,7 @@ class AdvancedFourierOptionsDialog(QDialog):
         layout.addSpacing(12)
         note = QLabel("Note: If Test Optics is used for training, any aperture or NA\n"
                       "change will invalidate Fourier Filter results")
-        layout.addWidget(note)
+        layout.addWidget(theme.role_label(note, "muted"))
         layout.addSpacing(6)
         row = QHBoxLayout()
         label = QLabel("Preferred deck for all channels")
@@ -1833,9 +1827,8 @@ class AdvancedFourierOptionsDialog(QDialog):
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
         for button in (ok, cancel):
-            button.setMinimumWidth(98)
+            button.setMinimumWidth(theme.BUTTON_MIN_WIDTH)
             buttons.addWidget(button)
-            buttons.addStretch()
         layout.addLayout(buttons)
 
     def _accept(self):

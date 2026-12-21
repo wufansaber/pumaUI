@@ -54,11 +54,12 @@ def click_disabled(widget) -> None:
 
 
 def visible_button(root, text: str) -> QPushButton:
-    normalized = " ".join(text.split())
+    # Qt renders two ampersands as a single literal character.
+    normalized = " ".join(text.replace("&&", "&").split())
     matches = [
         button
         for button in root.findChildren(QPushButton)
-        if button.isVisible() and " ".join(button.text().split()) == normalized
+        if button.isVisible() and " ".join(button.text().replace("&&", "&").split()) == normalized
     ]
     if not matches:
         raise AssertionError(f"Visible button not found: {text!r}")

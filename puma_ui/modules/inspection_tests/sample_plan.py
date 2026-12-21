@@ -396,7 +396,7 @@ class SamplePlanDialog(QDialog):
         panel.setObjectName("controls")
         panel.setFixedWidth(420)
         panel.setStyleSheet(
-            "QToolButton { background: #e8e5dc; border: 1px solid transparent; padding: 1px; font-size: 8px; }"
+            "QToolButton { background: #e8e5dc; border: 1px solid transparent; padding: 1px; font-size: 10px; }"
             "QToolButton:hover { border-color: #8d8980; }"
             "QToolButton:checked { background: #ffffff; border-color: #5d8fc2; }"
         )

@@ -36,6 +36,7 @@ from .qt_compat import (
     QPen,
     QPixmap,
     QPushButton,
+    QSplitter,
     Qt,
     QWidget,
 )
@@ -46,6 +47,7 @@ from .qt_compat import (
 
 PALETTE = {
     "window": "#cfcbc2",       # shell background
+    "dialog": "#eeece6",
     "panel": "#e7e4dc",        # grouped content
     "surface": "#f2f0ea",      # cards, bands
     "surface_alt": "#e1ded6",
@@ -71,8 +73,8 @@ TYPE = {
     "display": 18,     # one per page: Main Menu, dialog hero title
     "title": 14,       # dialog title
     "subtitle": 12,    # pane title, section heading
-    "body": 11,        # default text, inputs, tables
-    "small": 10,       # field labels, status bar, meta
+    "body": 12,        # default text, inputs, tables
+    "small": 11,       # field labels, status bar, meta
 }
 
 SPACE = {
@@ -86,11 +88,12 @@ SPACE = {
 }
 
 # Geometry shared by every command surface.
-CONTROL_HEIGHT = 26
+CONTROL_HEIGHT = 30
 CONTROL_HEIGHT_COMPACT = 22
 BUTTON_MIN_WIDTH = 84
-DIALOG_MARGIN_H = 14
-DIALOG_MARGIN_V = 12
+DIALOG_MARGIN_H = SPACE["lg"]
+DIALOG_MARGIN_V = SPACE["lg"]
+PANE_GAP = SPACE["md"]
 
 FONT_STACK = '"Segoe UI", Tahoma, Arial, Helvetica, sans-serif'
 
@@ -108,8 +111,11 @@ QWidget {{
     font-size: {TYPE["body"]}px;
     color: {PALETTE["ink"]};
 }}
-QMainWindow, QDialog, QWidget#root {{
+QMainWindow, QWidget#root {{
     background: {PALETTE["window"]};
+}}
+QDialog {{
+    background: {PALETTE["dialog"]};
 }}
 QDialog QLabel, QMainWindow QLabel {{
     background: transparent;
@@ -150,15 +156,16 @@ QLabel:disabled {{
 QPushButton {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 #f7f4ec, stop:1 #ddd8cc);
-    border: 1px solid #4a4741;
+    border: 1px solid {PALETTE["line_dark"]};
     border-radius: 2px;
-    padding: 4px 12px;
-    min-height: {CONTROL_HEIGHT}px;
+    padding: 3px 9px;
+    min-height: {CONTROL_HEIGHT - 8}px;
     color: {PALETTE["ink"]};
 }}
 QPushButton[iconOnly="true"] {{
     padding: 1px;
     min-width: 0;
+    min-height: 0;
 }}
 QPushButton:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -168,14 +175,12 @@ QPushButton:hover {{
 QPushButton:pressed {{
     background: #d6d2c7;
     border-color: #4c4943;
-    padding-top: 5px;
-    padding-bottom: 3px;
 }}
 QPushButton:checked {{
     background: #d9e4f5;
     border-color: {PALETTE["accent"]};
 }}
-QPushButton:focus {{
+QPushButton:focus, QPushButton:default {{
     border-color: {PALETTE["accent"]};
 }}
 QPushButton:disabled {{
@@ -219,9 +224,9 @@ QPushButton[role="danger"] {{
     border-color: #9d5148;
 }}
 QPushButton[compact="true"] {{
-    min-height: {CONTROL_HEIGHT_COMPACT}px;
+    min-height: 0;
     min-width: 0;
-    padding: 1px 8px;
+    padding: 1px 3px;
 }}
 
 QToolButton {{
@@ -248,7 +253,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
     background: {PALETTE["field"]};
     border: 1px solid #5c5852;
     border-radius: 2px;
-    padding: 2px 6px;
+    padding: 2px 5px;
     min-height: 20px;
     selection-background-color: {PALETTE["accent"]};
     selection-color: #ffffff;
@@ -269,6 +274,20 @@ QComboBox QAbstractItemView {{
     selection-color: #ffffff;
     outline: none;
 }}
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 16px;
+    border: none;
+}}
+QComboBox::drop-down:hover {{
+    background: {PALETTE["accent_soft"]};
+}}
+QTableView QComboBox, QTableView QLineEdit, QTableView QSpinBox,
+QTableView QDoubleSpinBox, QTableView QPushButton {{
+    min-height: 0;
+    padding: 0 3px;
+}}
 
 /* ---------- item views ---------- */
 QTableView, QTableWidget, QTreeWidget, QListWidget, QListView, QTreeView {{
@@ -281,7 +300,7 @@ QTableView, QTableWidget, QTreeWidget, QListWidget, QListView, QTreeView {{
     outline: none;
 }}
 QTableView::item, QTableWidget::item, QTreeWidget::item, QListWidget::item {{
-    padding: 3px 6px;
+    padding: 1px 4px;
     border: none;
 }}
 QTableView::item:selected, QTableWidget::item:selected,
@@ -299,7 +318,7 @@ QHeaderView::section {{
     border: none;
     border-right: 1px solid #bdb8ac;
     border-bottom: 1px solid #a8a49a;
-    padding: 4px 6px;
+    padding: 3px 4px;
     font-size: {TYPE["small"]}px;
     font-weight: 700;
     color: {PALETTE["ink_soft"]};
@@ -327,10 +346,10 @@ QTabBar::tab {{
     background: #dcd8ce;
     border: 1px solid {PALETTE["line"]};
     border-bottom: none;
-    padding: 6px 14px;
+    padding: 5px 10px;
     margin-right: 2px;
     color: {PALETTE["ink_soft"]};
-    min-width: 70px;
+    min-width: 52px;
 }}
 QTabBar::tab:hover {{
     background: #eae6dd;
@@ -349,8 +368,8 @@ QTabBar::tab:disabled {{
 QGroupBox {{
     border: 1px solid #b3afa4;
     border-radius: 3px;
-    margin-top: 16px;
-    padding: 10px 10px 8px 10px;
+    margin-top: 14px;
+    padding: 4px 4px 3px;
     background: transparent;
     font-weight: 600;
 }}
@@ -379,7 +398,7 @@ QFrame[role="rule"] {{
 
 /* ---------- checks and radios ---------- */
 QCheckBox, QRadioButton {{
-    spacing: 8px;
+    spacing: 5px;
     background: transparent;
 }}
 QCheckBox:disabled, QRadioButton:disabled {{
@@ -486,7 +505,7 @@ QStatusBar::item {{
     border: none;
 }}
 QSplitter::handle {{
-    background: #c2beb4;
+    background: {PALETTE["line_soft"]};
 }}
 QSplitter::handle:hover {{
     background: {PALETTE["accent"]};
@@ -527,8 +546,7 @@ QScrollArea {{
     background: transparent;
 }}
 QDialogButtonBox QPushButton {{
-    min-width: {BUTTON_MIN_WIDTH}px;
-    min-height: {CONTROL_HEIGHT}px;
+    min-width: {BUTTON_MIN_WIDTH - 20}px;
 }}
 """
 
@@ -640,6 +658,8 @@ def _normalize_window_sheet(sheet: str) -> str:
 
     def clean(match) -> str:
         body = match.group("body")
+        if match.group("sel").strip() == "QDialog":
+            body = re.sub(r"background(?:-color)?\s*:\s*#[a-fA-F0-9]{6}\s*;?", "", body)
         body = re.sub(r"font-family\s*:[^;}]*;?", "", body)
         body = re.sub(r"font-size\s*:\s*[\d.]+px\s*;?", "", body)
         return f"{match.group('sel')} {{{body}}}"
@@ -678,10 +698,18 @@ def _paint_radio(painter: QPainter, fill: str, border: str, dot: str = "") -> No
         painter.drawEllipse(5, 5, 6, 6)
 
 
+def _paint_dropdown(painter: QPainter, color: str) -> None:
+    painter.setPen(QPen(QColor(color), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawLine(4, 6, 8, 10)
+    painter.drawLine(8, 10, 12, 6)
+
+
 def _indicator_urls() -> dict:
     folder = Path(tempfile.gettempdir()) / "puma_ui_theme_icons"
     folder.mkdir(parents=True, exist_ok=True)
     specs = {
+        "dropdown": lambda p: _paint_dropdown(p, PALETTE["ink_soft"]),
+        "dropdown_disabled": lambda p: _paint_dropdown(p, PALETTE["line"]),
         "check_off": lambda p: _paint_box(p, "#ffffff", "#4a4741"),
         "check_hover": lambda p: _paint_box(p, "#ffffff", "#2f5fb3"),
         "check_on": lambda p: (_paint_box(p, "#2f5fb3", "#1d3f86"), _paint_check(p, "#ffffff")),
@@ -713,6 +741,14 @@ def _indicator_sheet() -> str:
     url = _indicator_urls()
     size = _INDICATOR
     return f"""
+QComboBox::down-arrow {{
+    image: url("{url["dropdown"]}");
+    width: 14px;
+    height: 14px;
+}}
+QComboBox::down-arrow:disabled {{
+    image: url("{url["dropdown_disabled"]}");
+}}
 QCheckBox::indicator, QRadioButton::indicator {{
     width: {size}px;
     height: {size}px;
@@ -785,19 +821,25 @@ class _ThemeWatcher(QObject):
         widget.setProperty("pumaThemed", True)
         existing = _normalize_window_sheet(widget.styleSheet() or "")
         widget.setStyleSheet(style_sheet() + "\n" + existing)
-        self._tag_icon_buttons(widget)
+        self._tag_buttons(widget)
+        for splitter in widget.findChildren(QSplitter):
+            if splitter.handleWidth() > 0:
+                splitter.setHandleWidth(PANE_GAP)
         if isinstance(widget, QDialog):
             self._normalize_spacing(widget)
 
     @staticmethod
-    def _tag_icon_buttons(widget) -> None:
-        """Icon-only buttons keep a tight content box, so their glyphs fit."""
+    def _tag_buttons(widget) -> None:
+        """Leave room for icons and labels on fixed-size toolbar controls."""
         for button in widget.findChildren(QPushButton):
-            if button.property("iconOnly"):
+            if button.property("iconOnly") or button.property("compact"):
                 continue
-            if button.icon().isNull() or button.text().strip():
+            if not button.icon().isNull() and not button.text().strip():
+                button.setProperty("iconOnly", "true")
+            elif button.maximumHeight() < CONTROL_HEIGHT or button.maximumWidth() < 60:
+                button.setProperty("compact", "true")
+            else:
                 continue
-            button.setProperty("iconOnly", "true")
             _refresh(button)
 
     @staticmethod
@@ -811,14 +853,12 @@ class _ThemeWatcher(QObject):
         margins = layout.contentsMargins()
         if margins.isNull():
             return
-        left = max(margins.left(), DIALOG_MARGIN_H)
-        right = max(margins.right(), DIALOG_MARGIN_H)
-        top = max(margins.top(), DIALOG_MARGIN_V)
-        bottom = max(margins.bottom(), DIALOG_MARGIN_V)
-        if (left, top, right, bottom) != (
-            margins.left(), margins.top(), margins.right(), margins.bottom()
-        ):
-            layout.setContentsMargins(left, top, right, bottom)
+        # Preserve deliberately generous insets and edge-to-edge workspaces.
+        if max(margins.left(), margins.right(), margins.top(), margins.bottom()) <= SPACE["xl"]:
+            h, v = (DIALOG_MARGIN_H, DIALOG_MARGIN_V) if dialog.isWindow() else (SPACE["md"], SPACE["md"])
+            layout.setContentsMargins(h, v, h, v)
+        if 4 <= layout.spacing() <= 12:
+            layout.setSpacing(SPACE["md"])
 
 
 def install(app: QApplication) -> QApplication:

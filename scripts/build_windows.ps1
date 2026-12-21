@@ -32,6 +32,22 @@ if (-not (Test-Path -LiteralPath $keyGeneratorExe)) {
     throw "Expected key generator executable was not created: $keyGeneratorExe"
 }
 
+# Verify the collected files using the packaged executable, outside the source tree.
+$smokeDir = Join-Path $projectRoot ("build\smoke-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $smokeDir | Out-Null
+$previousData = $env:LOCALAPPDATA
+try {
+    $env:LOCALAPPDATA = $smokeDir
+    $smoke = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -WorkingDirectory $smokeDir -WindowStyle Hidden -Wait -PassThru
+    $report = Get-Content -LiteralPath (Join-Path $smokeDir "Puma9980UI\package-smoke-report.json") -Raw | ConvertFrom-Json
+    if ($smoke.ExitCode -ne 0 -or !$report.passed -or !$report.checks.camera_wafer_image -or !$report.checks.startup_optics_xml_reload) {
+        throw "Packaged smoke test failed. See $smokeDir"
+    }
+}
+finally {
+    $env:LOCALAPPDATA = $previousData
+}
+
 $releaseDir = Join-Path $projectRoot "release"
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 $archive = Join-Path $releaseDir "Puma9980UI-Windows.zip"

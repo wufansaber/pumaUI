@@ -8,15 +8,17 @@ import pkgutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import puma_ui
+from puma_ui import theme
 from puma_ui.modules.inspection_tests import default_test
 from puma_ui.modules.inspection_tests.fourier import default_fourier_state
 from puma_ui.modules.inspection_tests.light_training import default_light_training_state
 from puma_ui.modules.inspection_tests.sample_plan import default_sample_plan
 from puma_ui.modules.run_control import default_run_setup
-from puma_ui.qt_compat import QApplication, QDialog, QMainWindow, QWidget
+from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QLabel, QMainWindow, QSplitter, QWidget
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import process_events
@@ -97,7 +99,7 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
         from puma_ui.modules.inspection_tests.care_areas import CareAreaCoverageDialog, PageBreakEditDialog
         from puma_ui.modules.inspection_tests.light_training import AdvancedLightOptionsDialog, LightHistogramDialog
         from puma_ui.modules.inspection_tests.sensitivity import CibParametersDialog, ChannelFusionFlavorDialog
-        from puma_ui.modules.results_review.dialogs import ApplyBinnerDialog
+        from puma_ui.modules.results_review.dialogs import ApplyBinnerDialog, WaferMapDisplayOptionsDialog
         from puma_ui.modules.sizing.dialogs import DefectSetEditorDialog
 
         channels = [
@@ -110,6 +112,10 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
             ]
         }
         factories = {
+            "WaferMapDisplayOptionsDialog": lambda: WaferMapDisplayOptionsDialog(
+                SimpleNamespace(show_reticle=False, show_marker=True, show_reticle_modulation=False),
+                QCheckBox(), QCheckBox(),
+            ),
             "PumaMainWindow": lambda: self._main_window(PumaMainWindow),
             "OverviewPreviewDialog": lambda: OverviewPreviewDialog("Preview", QWidget()),
             "AdvancedLightOptionsDialog": lambda: AdvancedLightOptionsDialog(default_light_training_state()),
@@ -138,6 +144,16 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
 
     def _fixture(self, parameter, class_name):
         values = {
+            "component_name": "Care Areas",
+            "die_size": [5100.0, 16600.0],
+            "files": {},
+            "group": {"name": "Group 1"},
+            "heading": "Recipe Status",
+            "lines": ["Recipe is Valid"],
+            "on_cancel": lambda: None,
+            "record": {},
+            "tolerance_x": 1.0,
+            "tolerance_y": 1.0,
             "active_group": 0,
             "algorithms": ["HLAT"],
             "areas": [[0.1, 0.1, 0.2, 0.2]],
@@ -255,10 +271,68 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
                 arguments.append(value)
         return surface_class(*arguments, **keywords)
 
+    def test_themed_panels_keep_their_spacing_and_controls_separate(self):
+        # Apply the real sheet locally without changing the style of unrelated tests.
+        from puma_ui.modules.image_display.dialog import CycleImageSetupDialog, ImageDisplayWindow
+        from puma_ui.modules.inspection_tests.care_areas import CareAreasDialog
+        from puma_ui.modules.wafer_handling.dialog import WaferHandlingDialog
+        from puma_ui.modules.wafer_map.dialog import WaferMapSiteSelectionDialog
+
+        watcher = theme._ThemeWatcher(self.app)
+        self.addCleanup(watcher.deleteLater)
+
+        def show(cls):
+            panel = self._construct(cls)
+            self.addCleanup(panel.deleteLater)
+            watcher.attach(panel)
+            panel.show()
+            process_events(2)
+            return panel
+
+        handling = show(WaferHandlingDialog)
+        handling.resize(720, 520)
+        process_events(2)
+        slots = handling.port_panels[1].slot_buttons
+        for slot in range(25, 1, -1):
+            self.assertLess(slots[slot].geometry().bottom(), slots[slot - 1].geometry().top())
+        self.assertLess(handling.load_wafer_button.geometry().bottom(),
+                        handling.unload_wafer_button.geometry().top())
+        self.assertLess(handling.unload_wafer_button.geometry().bottom(),
+                        handling.recovery_button.geometry().top())
+        for button in (handling.load_wafer_button, handling.load_align_button, handling.align_button,
+                       handling.unload_wafer_button, handling.recovery_button):
+            self.assertFalse(button.icon().isNull(), button.text())
+
+        cycle = show(CycleImageSetupDialog)
+        self.assertLessEqual(abs(cycle.images_list.width() - cycle.cycle_list.width()), 1)
+        titles = [label for label in cycle.findChildren(QLabel) if label.property("groupTitle")]
+        self.assertEqual(len(titles), 2)
+        for title in titles:
+            self.assertTrue(title.isVisible())
+            self.assertGreaterEqual(title.parentWidget().layout().indexOf(title), 0)
+
+        camera = show(ImageDisplayWindow)
+        camera.resize(900, 700)
+        sites = show(WaferMapSiteSelectionDialog)
+        sites.resize(1120, 720)
+        process_events(2)
+        self.assertLess(camera.viewport.geometry().right(), camera.intensity_scale.geometry().left())
+        self.assertGreaterEqual(camera.optics_table.viewport().height(),
+                                camera.optics_table.verticalHeader().length())
+        self.assertLess(sites.canvas.geometry().bottom(),
+                        sites.layout().itemAt(1).geometry().top())
+
+        areas = show(CareAreasDialog)
+        for width, height in ((1280, 800), (1440, 860)):
+            areas.resize(width, height)
+            process_events(2)
+            self.assertEqual([s.handleWidth() for s in areas.findChildren(QSplitter)],
+                             [theme.PANE_GAP, theme.PANE_GAP])
+
     def test_every_operator_surface_opens_and_fits_a_standard_desktop(self):
         failures = []
         classes = self._surface_classes()
-        self.assertEqual(len(classes), 219)
+        self.assertEqual(len(classes), 230)
         for qualified_name, surface_class in sorted(classes.items()):
             name = surface_class.__name__
             if os.environ.get("PUMA_SURFACE_TRACE"):
@@ -278,7 +352,8 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
                     if name == "RunStatusDialog":
                         surface.timer.stop()
                         surface.finished = True
-                    surface.close()
+                    surface.hide()
+                    surface.deleteLater()
                     process_events(1)
         self.assertEqual(failures, [], "\n" + "\n".join(failures))
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,14 +12,14 @@ from puma_ui.modules.inspection_tests.care_areas import (
     PageBreakSortingDialog,
     combine_page_break_groups,
 )
-from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test
+from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test, validate_test
 from puma_ui.modules.inspection_tests.measuring_tape import TapeReading
 from puma_ui.modules.inspection_tests.segmentation import SegmentationImageGrabDialog
 from puma_ui.main_window import PumaMainWindow
-from puma_ui.modules.recipe_lifecycle import OverwriteConfirmationDialog, SaveInspectionDialog
-from puma_ui.modules.run_control.models import lot_result_name_limit
+from puma_ui.modules.recipe_lifecycle import InsertComponentDialog, OverwriteConfirmationDialog, SaveInspectionDialog
+from puma_ui.modules.run_control.models import apply_sensitivity_settings, lot_result_name_limit
 from puma_ui.modules.select_inspection.dialog import DeleteRecipeConfirmationDialog
-from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMenu, QMessageBox, Qt
+from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMenu, QMessageBox, Qt, QTimer
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import QTest, click, process_events, select_combo, visible_button
@@ -333,6 +334,86 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
             tip.showText.assert_called_once()
             tip.hideText.assert_called_once()
 
+    def test_die_map_drag_zoom_shift_stage_and_hover(self):
+        try:
+            from PySide6.QtGui import QHelpEvent
+        except ImportError:
+            from PyQt5.QtGui import QHelpEvent
+        from puma_ui.qt_compat import QEvent
+
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        center = canvas.rect().center()
+        corner = type(center)(center.x() // 2, center.y() // 2)
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, center)
+        QTest.mouseMove(canvas, corner)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, corner)
+        self.assertAlmostEqual(canvas.zoom, 4, delta=0.04)
+        self.assertAlmostEqual(canvas.view_center[0], .375, delta=.005)
+        self.assertAlmostEqual(canvas.view_center[1], .375, delta=.005)
+        self.assertEqual(dialog.zoom_value.currentText(), f"x{canvas.zoom:g}")
+        self.assertEqual(dialog.state["groups"], [])
+        self.assertFalse(canvas.history)
+        self.assertFalse(canvas.image_acquired)
+        target = canvas._from_view(corner.x(), corner.y())
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, corner)
+        self.assertEqual(canvas.stage_position, target)
+        with patch("puma_ui.modules.inspection_tests.care_areas.QToolTip") as tip:
+            def hover():
+                QApplication.sendEvent(canvas, QHelpEvent(
+                    QEvent.ToolTip, corner, canvas.mapToGlobal(corner)))
+            hover()
+            self.assertEqual(tip.showText.call_args.args[1], canvas._position_text(target))
+            dialog.show_tooltips_action.trigger()
+            hover()
+            tip.showText.assert_called_once()
+        self.assertEqual(canvas.stage_position, target)
+
+    def test_care_area_overwrite_only_defined_same_orientation_and_threshold_names(self):
+        tests = [default_test(i) for i in range(1, 5)]
+        tests[2]["orientation"] = "Right (90 deg.)"
+        tests[3]["mode"] = "No Test"
+        page = self.show_dialog(TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True))
+        untouched = deepcopy(page.tests[2:])
+        local = page.tests[1]["care_areas"]["thresholds"][0]
+        local["threshold"] = 17
+        expected = deepcopy(local)
+        page._care_areas()
+        editor = page.care_area_page
+        editor._entire_die()
+        editor.state["thresholds"][0]["threshold"] = 81
+        editor.state["thresholds"].append(dict(local, name="R2", threshold=96, channels=[2]))
+        editor.state["groups"][0]["threshold"] = "R2"
+        click(editor.overwrite_finish_button)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        source, target = [test["care_areas"] for test in page.tests[:2]]
+        self.assertEqual(page.tests[2:], untouched)
+        self.assertEqual(target["groups"], source["groups"])
+        self.assertIsNot(target["groups"][0], source["groups"][0])
+        self.assertEqual(target["thresholds"][0], expected)
+        default = default_test(1)["care_areas"]["thresholds"][0]
+        self.assertEqual(target["thresholds"][1], dict(default, name="R2"))
+        self.assertEqual(target["expansion_order"], ["Default", "R2"])
+        self.assertEqual(source["thresholds"][1]["threshold"], 96)
+
+    def test_care_area_generic_cancel_and_finish_are_local(self):
+        page = self.show_dialog(TestsSetupDialog(
+            [default_test(1), default_test(2)], wafer_loaded=True, wafer_aligned=True))
+        before = deepcopy(page.tests)
+        page._care_areas()
+        editor = page.care_area_page
+        editor._entire_die()
+        click(editor.cancel_button)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        self.assertEqual(page.tests, before)
+        page._care_areas()
+        editor = page.care_area_page
+        editor._entire_die()
+        click(editor.finish_button)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        self.assertEqual(page.tests[1], before[1])
+        self.assertEqual(page.tests[0]["care_areas"]["groups"][0]["name"], "Entire Die")
+
     def test_tape_figure_4_37_wafer_coordinates_area_and_direction(self):
         state = {"die_size_um": [3600, 2100], "selected_die": [0, 0]}
         layout = {"die_corner_stage": [-2900, -4700]}
@@ -373,9 +454,9 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         dialog.set_zoom_percent(200)
         a = canvas.rect().center()
         b = a + point(70, 15)
-        QTest.mousePress(canvas, Qt.MiddleButton, Qt.NoModifier, a)
+        QTest.mousePress(canvas, Qt.RightButton, Qt.NoModifier, a)
         QTest.mouseMove(canvas, b)
-        QTest.mouseRelease(canvas, Qt.MiddleButton, Qt.NoModifier, b)
+        QTest.mouseRelease(canvas, Qt.RightButton, Qt.NoModifier, b)
         self.assertLess(canvas.view_center[0], 0.5)
         self.assertEqual(canvas.tape_reading, reading)
         dialog.show_info_action.trigger()
@@ -385,13 +466,71 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertIsNone(canvas.last_measurement)
         self.assertIsNone(canvas.tape_reading)
         self.assertTrue(dialog.measure_button.isChecked())
-        QTest.mousePress(canvas, Qt.LeftButton, Qt.ShiftModifier, a)
-        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.ShiftModifier, b)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, a)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, b)
         self.assertEqual(canvas.tape_reading.height, 0)
         self.assertEqual(canvas.tape_reading.angle, 0)
         self.assertEqual(dialog.state["groups"][0]["areas"], [[0.25, 0.25, 0.5, 0.5]])
         click(dialog.measure_button)
         self.assertFalse(dialog.tape_legend.isVisible())
+
+    def test_tape_preview_constrains_without_drag_and_click_locks_endpoint(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        click(dialog.measure_button)
+        a = canvas.rect().center()
+        b = a + type(a)(20, 70)
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, a)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, a + type(a)(1, 1))
+        QTest.mouseMove(canvas, b)
+        self.assertGreater(canvas.tape_reading.width, 0)
+        QTest.keyPress(canvas, Qt.Key_Shift)
+        self.assertEqual(canvas.tape_reading.width, 0)
+        self.assertGreater(canvas.tape_reading.height, 0)
+        QTest.mouseMove(canvas, a + type(a)(70, 20))
+        self.assertEqual(canvas.tape_reading.height, 0)
+        QTest.mouseMove(canvas, b)
+        self.assertEqual(canvas.tape_reading.width, 0)
+        QTest.keyRelease(canvas, Qt.Key_Shift)
+        self.assertGreater(canvas.tape_reading.width, 0)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, b)
+        frozen = canvas.last_measurement
+        self.assertEqual(canvas.tape_reading.angle, 270)
+        QTest.mouseMove(canvas, a)
+        self.assertEqual(canvas.last_measurement, frozen)
+        QTest.keyClick(canvas, Qt.Key_Space)
+        self.assertTrue(canvas.measurement_enabled)
+        self.assertIsNone(canvas.last_measurement)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, b)
+        QTest.keyClick(canvas, Qt.Key_Space)
+        QTest.mouseMove(canvas, a)
+        self.assertIsNone(canvas.tape_reading)
+        self.assertTrue(dialog.tape_legend.isVisible())
+
+    def test_tape_right_pan_at_fit_preserves_first_anchor_and_ctrl_snap(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        canvas = dialog.canvas
+        click(dialog.measure_button)
+        a = canvas.rect().center()
+        b = a + type(a)(40, 20)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ControlModifier, a)
+        QTest.mousePress(canvas, Qt.RightButton, Qt.NoModifier, a)
+        QTest.mouseMove(canvas, b)
+        QTest.mouseRelease(canvas, Qt.RightButton, Qt.NoModifier, b)
+        self.assertLess(canvas.view_center[0], 0.5)
+        self.assertLess(canvas.view_center[1], 0.5)
+        self.assertEqual(canvas.last_measurement, ((0.5, 0.5), (0.5, 0.5)))
+        canvas.set_stage_position(0.7, 0.6)
+        x, y = canvas._to_view(0.7, 0.6)
+        target = type(a)(round(x) + 4, round(y) + 3)
+        QTest.mousePress(canvas, Qt.LeftButton, Qt.ControlModifier, target)
+        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, target + type(a)(1, 1))
+        self.assertEqual(canvas.last_measurement, ((0.5, 0.5), (0.7, 0.6)))
+        center = canvas.view_center
+        QTest.keyClick(canvas, Qt.Key_Space)
+        self.assertEqual(canvas.view_center, center)
+        click(dialog.measure_button)
+        self.assertEqual(canvas.view_center, (0.5, 0.5))
 
     def test_die_view_tape_measures_horizontal_vertical_and_diagonal_in_microns(self):
         dialog = self.show_dialog(CareAreasDialog())
@@ -405,9 +544,9 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
             for dx, dy, distance in ((60, 0, 30), (0, -80, 40), (60, -80, 50)):
                 start = canvas.rect().center()
                 end = start + type(start)(dx, dy)
-                QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, start)
+                QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, start)
                 QTest.mouseMove(canvas, end)
-                QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, end)
+                QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, end)
                 self.assertIn(f"Distance {distance * 100 / zoom:.2f} µm", dialog.info.text())
         self.assertFalse(dialog.state["groups"][0]["areas"])
         click(dialog.measure_button)
@@ -438,11 +577,15 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
             dialog.start_area_button,
             dialog.redo_area_button,
             dialog.fill_button,
+            dialog.no_fill_button,
+            dialog.overwrite_finish_button,
+            dialog.finish_button,
+            dialog.cancel_button,
             dialog.finish_area_button,
             dialog.cancel_area_button,
         ):
             self.assertFalse(button.icon().isNull(), button.text())
-        self.assertTrue(dialog.no_fill_button.icon().isNull())
+        self.assertFalse(dialog.overwrite_finish_button.isEnabled())
         self.assertTrue(dialog.fill_settings_button.icon().isNull())
         self.assertEqual(dialog.finish_area_button.text(), "Done")
         click(visible_button(dialog, "CA"))
@@ -468,9 +611,9 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertTrue(dialog.start_area_button.isEnabled())
 
         click(dialog.measure_button)
-        QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, start)
         QTest.mouseMove(canvas, end, 20)
-        QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, end)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, end)
         process_events()
         self.assertIn("Distance", dialog.info.text())
         self.assertIsNotNone(canvas.last_measurement)
@@ -496,14 +639,224 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         dialog = self.show_dialog(CareAreasDialog())
         click(visible_button(dialog, "CA"))
         dialog._area_added([0.1, 0.1, 0.2, 0.2])
+        dialog.fill_configuration = {"rows": 2, "columns": 2, "gap_x": .02, "gap_y": .02}
+        click(dialog.fill_button)
+        self.assertTrue(dialog.undo_button.isEnabled())
         self.assertEqual(len(dialog.state["groups"]), 1)
         self.assertTrue(dialog.cancel_area_button.isEnabled())
 
         click(dialog.cancel_area_button)
 
         self.assertEqual(dialog.state["groups"], [])
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.isEnabled())
+        self.assertIsNone(dialog.last_fill)
         self.assertFalse(dialog.canvas.drawing_enabled)
         self.assertFalse(dialog.cancel_area_button.isEnabled())
+
+    def test_care_area_edit_locks_group_buttons_redraws_and_cancels(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        click(dialog.group_buttons["Entire Die"])
+        self.assertEqual(dialog.state["groups"][0]["areas"], [[0, 0, 1, 1]])
+        dialog.groups.item(0, 0).setText("Logic")
+        self.assertEqual(dialog.advanced_groups.item(0, 0).text(), "Logic")
+        original = deepcopy(dialog.state["groups"])
+        for cancel in (True, False):
+            click(dialog.group_buttons["Edit"])
+            self.assertTrue(dialog.canvas.drawing_enabled)
+            for button in [*dialog.group_buttons.values(), dialog.more_button,
+                           dialog.promote_button, dialog.demote_button]:
+                self.assertFalse(button.isEnabled())
+            canvas = dialog.canvas
+            center = canvas.rect().center()
+            start = type(center)(center.x() // 2, center.y() // 2)
+            QTest.mousePress(canvas, Qt.LeftButton, Qt.NoModifier, start)
+            QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, center)
+            self.assertEqual(len(dialog.state["groups"][0]["areas"]), 1)
+            self.assertAlmostEqual(dialog.state["groups"][0]["areas"][0][2], .25, delta=.01)
+            click(dialog.cancel_area_button if cancel else dialog.finish_area_button)
+            self.assertEqual(dialog.state["groups"] == original, cancel)
+            self.assertTrue(dialog.group_buttons["Edit"].isEnabled())
+
+    def test_care_area_priority_threshold_and_visibility(self):
+        state = {
+            "groups": [dict(name=name, kind="CA", threshold=name, cag_code=code,
+                            areas=[[0, 0, 1, 1]]) for code, name in enumerate(("R1", "R2"), 1)],
+            "thresholds": [{"name": "R1"}, {"name": "R2"}],
+        }
+        dialog = self.show_dialog(CareAreasDialog(state))
+        table = dialog.groups
+        for col in (2, 6):
+            self.assertFalse(table.item(0, col).flags() & Qt.ItemIsEditable)
+
+        def check_result(expected, code):
+            test = {"care_areas": dialog.state, "sensitivity": {"regions": {
+                name: {"algorithms": {name: {"run": True}}} for name in ("R1", "R2")}}}
+            rows, _ = apply_sensitivity_settings([{"x": 0, "y": 0, "id": 1}], [test])
+            self.assertEqual(rows[0]["threshold_region"], expected)
+            self.assertEqual(rows[0]["detection_algorithms"], [expected])
+            self.assertEqual(rows[0]["cag_code"], code)
+
+        check_result("R1", 1)
+        canvas = dialog.canvas
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, canvas.rect().center())
+        self.assertEqual(dialog.active_group, 0)
+        self.assertFalse(dialog.promote_button.isEnabled())
+        click(dialog.demote_button)
+        self.assertEqual(dialog.active_group, 1)
+        self.assertFalse(dialog.demote_button.isEnabled())
+        check_result("R2", 2)
+        table.item(0, 4).setText("35")
+        QTest.mouseClick(table.viewport(), Qt.LeftButton, Qt.NoModifier,
+                         table.visualItemRect(table.item(0, 5)).center())
+        self.assertEqual([index for index, _ in canvas._visible_groups()], [1])
+        check_result("R2", 35)
+        table.item(0, 3).setCheckState(Qt.Unchecked)
+        check_result("R1", 1)
+        table.item(0, 3).setCheckState(Qt.Checked)
+        self.assertEqual(len(list(canvas._visible_groups())), 2)
+        table.cellWidget(0, 1).setCurrentText("R1")
+        self.assertEqual(dialog.advanced_groups.item(0, 1).text(), "R1")
+        check_result("R1", 35)
+
+    def test_care_area_import_gds_registration_and_more_actions(self):
+        dialog = self.show_dialog(CareAreasDialog())
+        path = Path(self.temp.name) / "groups.json"
+        path.write_text('{"format":"Puma GDS2CA Component","id":"g1","groups":'
+                        '[{"name":"Logic","cag_code":12,"areas":[[0.1,0.3,0.4,0.5]]}]}')
+        def choose_component(importer):
+            importer.path.setText(str(path))
+            importer.groups_by_step = {"Current Step": ["Logic"]}
+            importer._populate_groups("Current Step")
+            return QDialog.Accepted
+        with patch.object(CareAreaImportDialog, "exec", choose_component):
+            click(dialog.group_buttons["Import"])
+        group = dialog.state["groups"][0]
+        self.assertEqual(group["areas"], [[.1, .3, .4, .5]])
+        self.assertEqual(dialog.groups.item(0, 2).text(), "VR")
+        self.assertEqual(group["cag_code"], 12)
+        self.assertFalse(dialog.more_actions["Re-Register"].isEnabled())
+        self.assertFalse(dialog.more_actions["Verify Group"].isEnabled())
+        with patch("puma_ui.modules.inspection_tests.care_areas.RegisterCareAreaGroupDialog") as reg:
+            reg.return_value.exec.return_value = QDialog.Accepted
+            reg.return_value.result_registration = {"site": [.2, .3]}
+            click(dialog.group_buttons["Register"])
+            self.assertEqual(dialog.groups.item(0, 2).text(), "V")
+            self.assertTrue(dialog.more_actions["Re-Register"].isEnabled())
+            self.assertTrue(dialog.more_actions["Verify Group"].isEnabled())
+            dialog.more_actions["Re-Register"].trigger()
+            self.assertEqual(reg.call_count, 2)
+            self.assertEqual(group["areas"], [[.2, .3, .4, .5]])
+        dialog.more_actions["Mark Group as Verified"].trigger()
+        self.assertTrue(group["verified"])
+        self.assertEqual(dialog.groups.item(0, 2).text(), "OK")
+        click(dialog.group_buttons["Entire Die"])
+        self.assertFalse(dialog.more_actions["Re-Register"].isEnabled())
+        self.assertFalse(dialog.group_buttons["Register"].isEnabled())
+
+    def _choose_group_action(self, dialog, label, row=0, enabled=True):
+        table = dialog.groups
+        point = table.visualItemRect(table.item(row, 2)).center() if table.rowCount() else table.rect().center()
+        seen = {}
+
+        def choose():
+            menu = QApplication.activePopupWidget()
+            for action in menu.actions():
+                seen[action.text()] = action.isEnabled()
+                if action.text() == label and action.isEnabled():
+                    QTest.mouseClick(menu, Qt.LeftButton, Qt.NoModifier, menu.actionGeometry(action).center())
+                    return
+            menu.close()
+
+        QTimer.singleShot(20, choose)
+        dialog._show_group_menu(point)
+        self.assertEqual(seen.get(label), enabled)
+
+    def test_care_area_mark_verified_does_not_grant_registration(self):
+        dialog = self.show_dialog(CareAreasDialog({"groups": [
+            {"name": "A", "kind": "CA", "areas": [[0, 0, 1, 1]]},
+            {"name": "B", "kind": "Imported", "areas": [[.1, .2, .3, .4]],
+             "registered": False, "verified": False},
+        ]}))
+        dialog.groups.selectRow(0)
+        self._choose_group_action(dialog, "Mark Group as Verified", row=1)
+        self.assertEqual(dialog.groups.item(1, 2).text(), "R")
+        self.assertFalse(dialog.state["groups"][1]["registered"])
+        self.assertTrue(dialog.state["groups"][1]["verified"])
+        self._choose_group_action(dialog, "Mark Group as Verified", row=1, enabled=False)
+        test = dict(default_test(1), care_areas=dialog.state)
+        self.assertTrue(any("Registration required" in reason for reason in validate_test(test)))
+        with patch("puma_ui.modules.inspection_tests.care_areas.RegisterCareAreaGroupDialog") as reg:
+            reg.return_value.exec.return_value = QDialog.Accepted
+            reg.return_value.result_registration = {"site": [.1, .2]}
+            click(dialog.group_buttons["Register"])
+        self.assertEqual(dialog.groups.item(1, 2).text(), "OK")
+        self.assertFalse(any("Registration required" in reason for reason in validate_test(test)))
+
+    def test_care_area_component_registration_belongs_to_source_recipe(self):
+        source = self.store.new_recipe()
+        test = default_test(1)
+        test.update(status="Valid", light_trained=True)
+        test["care_areas"]["groups"] = [{
+            "name": "Logic", "kind": "CA", "areas": [[.1, .1, .7, .7]],
+            "registered": True, "verified": True, "status": "OK", "registration": {"site": [.1, .1]},
+        }]
+        self.store.save_component_bundle("Logic bundle", source, {"Test 1": test})
+        for target, expected in ((self.store.new_recipe(), "VR"), (source, "OK")):
+            dialog = self.show_dialog(InsertComponentDialog(self.store, target))
+            dialog._add_test()
+            row = dialog._component_names().index("Test 1")
+            dialog.component_combos[row].setCurrentText("Logic bundle")
+            dialog._insert()
+            imported = dialog.result_recipe["tests"][0]
+            editor = self.show_dialog(CareAreasDialog(imported["care_areas"]))
+            editor.groups.selectRow(0)
+            self.assertEqual(editor.groups.item(0, 2).text(), expected)
+            self.assertEqual(editor.group_buttons["Register"].isEnabled(), expected == "VR")
+            self.assertEqual("registration" in editor.state["groups"][0], expected == "OK")
+            if expected == "VR":
+                self.assertEqual(imported["status"], "Incomplete")
+                self.assertFalse(imported["light_trained"])
+        self.assertTrue(test["care_areas"]["groups"][0]["verified"])
+
+    def test_care_area_minimum_size_per_axis_and_restore_status(self):
+        dialog = self.show_dialog(CareAreasDialog({
+            "die_size_um": [1000, 2000], "border": {"x": 5, "y": 20},
+            "groups": [{"name": "A", "kind": "Imported", "registered": True, "verified": False,
+                        "areas": [[.1, .1, .01, .02], [.2, .2, .5, .5]]}],
+        }))
+        group = dialog.state["groups"][0]
+        self.assertEqual(dialog.groups.item(0, 2).text(), "V")
+        for axis in ("x", "y"):
+            dialog.state["border"][axis] += .01
+            dialog._refresh()
+            self.assertEqual(dialog.groups.item(0, 2).text(), "T")
+            self.assertIn("Verification required", dialog.groups.item(0, 2).toolTip())
+            self.assertTrue(any("too small" in reason for reason in
+                                validate_test(dict(default_test(1), care_areas=dialog.state))))
+            dialog.state["border"][axis] -= .01
+            dialog._refresh()
+            self.assertEqual(dialog.groups.item(0, 2).text(), "V")
+            self.assertTrue(group["registered"])
+            self.assertFalse(group["verified"])
+
+    def test_care_area_context_visibility_and_delete_confirmation(self):
+        dialog = self.show_dialog(CareAreasDialog({"groups": [
+            {"name": "A", "areas": []}, {"name": "B", "areas": [], "enabled": False},
+        ]}))
+        self._choose_group_action(dialog, "Hide All")
+        self.assertFalse(list(dialog.canvas._visible_groups()))
+        dialog.show_care_areas_action.setChecked(False)
+        self._choose_group_action(dialog, "Show All")
+        self.assertEqual(len(list(dialog.canvas._visible_groups())), 2)
+        self.assertFalse(dialog.state["groups"][1]["enabled"])
+        with patch.object(QMessageBox, "question", side_effect=[QMessageBox.No, QMessageBox.Yes]) as ask:
+            self._choose_group_action(dialog, "Delete All Groups")
+            self.assertEqual(dialog.groups.rowCount(), 2)
+            self._choose_group_action(dialog, "Delete All Groups")
+            self.assertEqual(dialog.groups.rowCount(), 0)
+            self._choose_group_action(dialog, "Delete All Groups", enabled=False)
+            self.assertEqual(ask.call_count, 2)
 
     def test_4_5_import_table_has_registered_status_and_page_break_grouping(self):
         importer = self.show_dialog(CareAreaImportDialog("Random"))

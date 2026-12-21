@@ -22,6 +22,7 @@ from ...qt_compat import (
     QPixmap,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSize,
     QSizePolicy,
     QSlider,
@@ -232,7 +233,7 @@ class WaferHandlingDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Wafer Handling")
-        self.resize(900, 640)
+        self.resize(960, 720)
         self.setMinimumSize(720, 520)
         self.selected_port = selected_port if selected_port in LOAD_PORTS else 1
         self.carrier_loaded = {1: True, 2: False}
@@ -438,13 +439,21 @@ class WaferHandlingDialog(QDialog):
         main.setSpacing(8)
 
         content = QHBoxLayout()
-        content.setSpacing(12)
+        content.setSpacing(8)
         self.port_panels: Dict[int, PortPanel] = {}
         for port_number in LOAD_PORTS:
             panel = PortPanel(port_number, self)
             self.port_panels[port_number] = panel
             content.addWidget(panel, 1)
-        content.addWidget(self._right_controls(), 0)
+        # Keep the commands at their natural height even on smaller host screens.
+        controls = QScrollArea()
+        controls.setFrameShape(QFrame.NoFrame)
+        controls.setWidgetResizable(True)
+        controls.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        controls.setFixedWidth(302)
+        controls.setWidget(self._right_controls())
+        controls.widget().setAutoFillBackground(False)
+        content.addWidget(controls)
         main.addLayout(content, 1)
 
         footer = QHBoxLayout()
@@ -469,7 +478,7 @@ class WaferHandlingDialog(QDialog):
 
     def _right_controls(self) -> QWidget:
         panel = QFrame()
-        panel.setFixedWidth(278)
+        panel.setMinimumWidth(280)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -489,12 +498,8 @@ class WaferHandlingDialog(QDialog):
 
     def _wafer_operations(self) -> QWidget:
         group = QGroupBox("Wafer Operations")
-        group.setStyleSheet(
-            "QGroupBox { border: 1px solid #8f8b82; margin-top: 8px; font-weight: 600; background: transparent; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }"
-        )
         layout = QVBoxLayout(group)
-        layout.setContentsMargins(8, 12, 8, 8)
+        layout.setContentsMargins(4, 5, 4, 4)
         layout.setSpacing(6)
 
         row = QHBoxLayout()
@@ -1555,7 +1560,7 @@ class WaferHandlingDialog(QDialog):
             limit_h = min(limit_h, available.height()) if limit_h else available.height()
         if limit_w <= 0 or limit_h <= 0:
             return
-        design_w, design_h = 900, 640
+        design_w, design_h = 960, 720
         scale = min(1.0, limit_w / design_w, limit_h / design_h)
         self.setMaximumSize(limit_w, limit_h)
         self.resize(max(640, int(design_w * scale)), max(480, int(design_h * scale)))
@@ -1577,7 +1582,8 @@ class SlotRow(QWidget):
         self.wafer_id = ""
         self.orientation = 180
         self.pulse = 1.0
-        self.setFixedHeight(16)
+        self.setMinimumHeight(14)
+        self.setMaximumHeight(18)
         self.setCursor(Qt.PointingHandCursor)
 
     def set_state(self, state: str, selected: bool, wafer_id: str, orientation: int = 180):
@@ -1616,6 +1622,10 @@ class SlotRow(QWidget):
         try:
             painter.setRenderHint(QPainter.Antialiasing)
             painter.setPen(QColor("#222222"))
+            if self.height() < 16:
+                font = painter.font()
+                font.setPixelSize(11)
+                painter.setFont(font)
             painter.drawText(0, 0, 18, self.height(), int(Qt.AlignRight | Qt.AlignVCenter), str(self.slot))
 
             circle_size = 12
@@ -1656,7 +1666,7 @@ class PortPanel(QFrame):
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(5)
+        layout.setSpacing(4)
 
         commands = QHBoxLayout()
         self.load_button = QPushButton("Load")
@@ -1670,14 +1680,14 @@ class PortPanel(QFrame):
         self.transfer_button.setVisible(False)
         commands.addWidget(self.load_button)
         commands.addWidget(self.unload_button)
-        commands.addWidget(self.transfer_button)
         layout.addLayout(commands)
+        layout.addWidget(self.transfer_button)
 
         tab_row = QHBoxLayout()
         tab_row.setSpacing(4)
         self.port_mark = QLabel("▶")
         self.port_mark.setStyleSheet("color: #2b5fd9; font-size: 13px; font-weight: 700;")
-        self.port_mark.setFixedWidth(14)
+        self.port_mark.setFixedWidth(20)
         self.port_tab = QPushButton(f"Port {self.port_number}")
         self.port_tab.setCheckable(True)
         self.port_tab.clicked.connect(lambda: self.dialog.select_port(self.port_number))
@@ -1698,7 +1708,7 @@ class PortPanel(QFrame):
             "border-right: 5px solid #6e6e6e; border-bottom: 8px solid #6e6e6e; }"
         )
         cassette_layout = QVBoxLayout(cassette)
-        cassette_layout.setContentsMargins(6, 4, 6, 4)
+        cassette_layout.setContentsMargins(6, 2, 6, 2)
         cassette_layout.setSpacing(2)
         slots_page = QWidget()
         slots_page.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1712,7 +1722,14 @@ class PortPanel(QFrame):
         empty = QFrame()
         empty.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         empty.setStyleSheet("background: #b9b9b9; border: none;")
-        self.cassette_stack.addWidget(slots_page)
+        # Short windows must scroll the slot rows instead of stacking their hit areas.
+        slot_view = QScrollArea()
+        slot_view.setFrameShape(QFrame.NoFrame)
+        slot_view.setWidgetResizable(True)
+        slot_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        slot_view.setWidget(slots_page)
+        slots_page.setAutoFillBackground(False)
+        self.cassette_stack.addWidget(slot_view)
         self.cassette_stack.addWidget(empty)
         cassette_layout.addWidget(self.cassette_stack, 1)
         lamps = QHBoxLayout()
@@ -1731,7 +1748,7 @@ class PortPanel(QFrame):
         self.carrier_state = QLabel()
         self.carrier_state.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.carrier_state.setWordWrap(True)
-        self.carrier_state.setFixedHeight(64)
+        self.carrier_state.setMinimumHeight(6 * self.carrier_state.fontMetrics().lineSpacing())
         layout.addWidget(self.carrier_state)
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override

@@ -1,10 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
+import sys
+from pathlib import Path
 
+# Conda's pyexpat.pyd imports symbols by ordinal. A DLL with the same name
+# found earlier on PATH may not provide the ordinals this Python expects.
+expat_dll = Path(sys.base_prefix) / 'Library' / 'bin' / 'libexpat.dll'
+if sys.platform == 'win32' and (Path(sys.base_prefix) / 'conda-meta').is_dir() and not expat_dll.is_file():
+    raise FileNotFoundError(f'Missing Python runtime dependency: {expat_dll}')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=[(str(expat_dll), '.')] if expat_dll.is_file() else [],
     datas=[
         ('README.md', '.'),
         ('docs/OPERATOR_GUIDE.md', 'docs'),
@@ -13,6 +20,9 @@ a = Analysis(
         ('docs/MANUAL_PAGE_AUDIT.md', 'docs'),
         ('docs/MANUAL_INTERACTION_ACCEPTANCE_2026-09-08.md', 'docs'),
         ('demo_data', 'demo_data'),
+        # Keep the paths used by the camera and review modules relative to __file__.
+        ('puma_ui/modules/image_display/assets', 'puma_ui/modules/image_display/assets'),
+        ('puma_ui/modules/results_review/assets', 'puma_ui/modules/results_review/assets'),
     ],
     hiddenimports=[],
     hookspath=[],
