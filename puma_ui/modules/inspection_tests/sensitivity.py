@@ -227,6 +227,33 @@ def default_sensitivity_state(region_names=None) -> dict:
     }
 
 
+def remap_sensitivity_region(parameters, old_name, new_name):
+    """Keep per-region test settings together on threshold rename or removal."""
+    sensitivity = parameters.get("sensitivity") or {}
+    segmentation = parameters.get("segmentation") or {}
+    vnc = sensitivity.get("vnc") or {}
+    for owner, key in (
+        (sensitivity, "regions"), (sensitivity, "decoupled_cf"),
+        (segmentation, "regions"), (vnc, "max_bw"), (vnc, "analysis"),
+    ):
+        settings = owner.get(key)
+        if isinstance(settings, dict) and old_name in settings:
+            # Preserve the region order used for inspection and navigation.
+            owner[key] = {
+                (new_name if name == old_name else name): values
+                for name, values in settings.items()
+                if name != new_name and (name != old_name or new_name is not None)
+            }
+    if old_name in vnc.get("regions", []):
+        vnc["regions"] = [
+            new_name if name == old_name else name for name in vnc["regions"]
+            if name != old_name or new_name is not None
+        ]
+        if not vnc["regions"]:
+            vnc.update(enabled=False, mode="Disabled")
+            sensitivity["variable_noise_control"] = False
+
+
 def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
     names = list(region_names or ["Default"])
     legacy_vnc = (
@@ -1130,7 +1157,10 @@ class SensitivityDialog(QDialog):
         self.all_regions_button.clicked.connect(self._select_all_regions)
         region_tools.addWidget(self.all_regions_button)
         self.region_buttons = {}
-        for name in list(self.state["regions"])[:6]:
+        names = list(self.state["regions"])
+        buttons_width = sum(max(60, self.fontMetrics().horizontalAdvance(name) + 24) for name in names)
+        use_selector = len(names) > 6 or buttons_width > 480
+        for name in ([] if use_selector else names):
             button = QPushButton(name)
             button.setCheckable(True)
             button.clicked.connect(
@@ -1138,8 +1168,8 @@ class SensitivityDialog(QDialog):
             )
             self.region_buttons[name] = button
             region_tools.addWidget(button)
-        self.region_selector = QComboBox()
-        self.region_selector.addItems(list(self.state["regions"]))
+        self.region_selector = QComboBox(self)
+        self.region_selector.addItems(names)
         self.region_selector.setMinimumWidth(180)
         self.region_selector.currentTextChanged.connect(self._region_selected)
         previous_region = QPushButton("< Region")
@@ -1150,7 +1180,11 @@ class SensitivityDialog(QDialog):
         copy_region.clicked.connect(self._copy_region)
         paste_region = QPushButton("Paste All")
         paste_region.clicked.connect(self._paste_region)
-        self.region_selector.setVisible(False)
+        if use_selector:
+            self.region_selector.setMaximumWidth(360)
+            region_tools.addWidget(self.region_selector)
+        else:
+            self.region_selector.hide()
         region_tools.addWidget(previous_region)
         region_tools.addWidget(next_region)
         region_tools.addWidget(copy_region)

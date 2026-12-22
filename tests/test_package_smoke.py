@@ -16,6 +16,7 @@ class PackageSmokeTests(unittest.TestCase):
             report = run_packaged_smoke(root)
 
             self.assertTrue(report["passed"])
+            self.assertTrue(report["checks"]["config_xml"])
             self.assertTrue(report["checks"]["camera_wafer_image"])
             self.assertTrue(report["checks"]["startup_optics_xml_reload"])
             self.assertTrue((root / "Puma9980UI" / "package-smoke-camera.png").is_file())

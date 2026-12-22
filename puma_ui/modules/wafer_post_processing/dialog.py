@@ -621,10 +621,6 @@ def validate_wpp(state: dict, test_count=0) -> list[str]:
             errors.append("Repeater Y tolerance must be between 1 and 50 um")
         if not 2 <= int(parameters.get("repeater_threshold", 0)) <= 1000:
             errors.append("Repeater threshold must be between 2 and 1000")
-    if "CAG Code Assignment" in enabled:
-        mapping = enabled["CAG Code Assignment"]["parameters"].get("cag_name_code_map", "")
-        if not str(mapping).strip():
-            errors.append("CAG Code Assignment requires a valid CAG name/code mapping")
     if "Sampling" in enabled:
         parameters = enabled["Sampling"]["parameters"]
         schemes = (
@@ -2670,8 +2666,10 @@ class ExcursionRuleEditorDialog(QDialog):
 
 
 class WaferPostProcessingDialog(QDialog):
-    def __init__(self, state=None, *, test_count=0, tests=None, parent=None):
+    def __init__(self, state=None, *, test_count=0, tests=None, parent=None, cag_mapping_enabled=None):
         super().__init__(parent)
+        # Review can reassign CAG codes, but cannot change the inspection's test IDs.
+        self.cag_mapping_enabled = cag_mapping_enabled
         self.state = normalized_wpp_state(state)
         self.test_count = int(test_count or 0)
         if tests:
@@ -2887,6 +2885,16 @@ class WaferPostProcessingDialog(QDialog):
             if kind == "bool":
                 control = QCheckBox()
                 control.setChecked(bool(value))
+                if key == "remap_cag_to_test_id":
+                    control.setEnabled(bool(self.cag_mapping_enabled))
+                    if self.cag_mapping_enabled is None:
+                        hint = "Test IDs are assigned during inspection only."
+                    elif not self.cag_mapping_enabled:
+                        hint = "Set ENABLE_CAGID_TO_TESTID_MAPPING to 1 in config.xml."
+                    else:
+                        hint = "Enable CAG Code Assignment and set device codes in Care Area Groups before running."
+                    control.setToolTip(hint)
+                    property_label.setToolTip(hint)
                 control.toggled.connect(lambda checked, n=name, k=key: self._set_parameter(n, k, checked))
             elif kind == "choice":
                 control = QComboBox()
@@ -2908,6 +2916,9 @@ class WaferPostProcessingDialog(QDialog):
                 control = self._structured_control(name, key, kind, value)
             else:
                 control = QLineEdit(str(value))
+                if key == "cag_name_code_map":
+                    control.setPlaceholderText("Use Care Area Groups codes")
+                    control.setToolTip("Optional overrides by group name, e.g. SRAM: 1; Logic: 2")
                 control.textChanged.connect(lambda text, n=name, k=key: self._set_parameter(n, k, text))
             self.property_controls[key] = control
             self.property_layout.addWidget(control, index, 1)

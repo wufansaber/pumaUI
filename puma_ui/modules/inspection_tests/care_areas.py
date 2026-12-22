@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 import json
 import math
 from random import Random
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from .. import stage_link
 from ..die_grid import InspectionGrid, excluded_group, wafer_care_area
+from .copy_fill import automatic_fill, contains_area, exclusion_copies, repeat_block
 from .die_view_show import DieViewShowMenu, paint_rulers
 from .measuring_tape import TapeLegend, TapeReading, paint_tape, wafer_origin_um
+from .select_die import SelectDieDialog, StageJoystick
+from .sensitivity import SensitivityDialog, remap_sensitivity_region
 from ... import theme
+from ...machine_profile import COPY_FILL_MIN_GAP_UM
 from ...qt_compat import (
     QAbstractItemView,
     QAction,
@@ -39,17 +45,20 @@ from ...qt_compat import (
     QPen,
     QPixmap,
     QPushButton,
+    QRadioButton,
     QScrollBar,
     QSlider,
     QSize,
     QSplitter,
     QSpinBox,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTimer,
     QToolButton,
     QToolTip,
     Qt,
@@ -58,7 +67,8 @@ from ...qt_compat import (
 )
 
 
-GROUP_COLORS = ["#20b9ca", "#e2b313", "#dc5c74", "#7bcb55", "#8f76d7", "#e88432"]
+GROUP_COLORS = ["#878900", "#c68f0a", "#dc5c74", "#7bcb55", "#8f76d7", "#e88432"]
+MAX_THRESHOLD_REGIONS = 32
 
 
 def threshold_colors(state):
@@ -201,6 +211,38 @@ def care_area_command_icon(command):
         else:
             painter.drawLine(8, 8, 18, 18)
             painter.drawLine(8, 18, 18, 8)
+    elif command in {"New Threshold", "Edit Threshold"}:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor("#fffef9"))
+        painter.drawRect(3, 2, 15, 21)
+        if command == "New Threshold":
+            painter.setPen(QPen(QColor("#b19509"), 1))
+            painter.setBrush(QColor("#ffdf28"))
+            star = QPainterPath()
+            for i in range(10):
+                angle = math.pi * i / 5
+                radius = 9 if i % 2 == 0 else 4
+                point = (16 + radius * math.sin(angle), 14 - radius * math.cos(angle))
+                if i == 0:
+                    star.moveTo(*point)
+                else:
+                    star.lineTo(*point)
+            star.closeSubpath()
+            painter.drawPath(star)
+        else:
+            for y in (6, 10, 14):
+                painter.drawLine(6, y, 14, y)
+            painter.setPen(QPen(QColor("#514a39"), 5))
+            painter.drawLine(8, 20, 21, 7)
+            painter.setPen(QPen(QColor("#efbe36"), 4))
+            painter.drawLine(10, 18, 20, 8)
+            painter.setPen(QPen(QColor("#c9332a"), 4))
+            painter.drawLine(21, 7, 23, 5)
+    elif command == "Delete Threshold":
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#cf3026"), 3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(4, 4, 22, 22)
+        painter.drawLine(4, 22, 22, 4)
     elif command == "Edit":
         painter.setBrush(QColor("#84920e"))
         painter.drawRect(3, 4, 13, 17)
@@ -404,6 +446,12 @@ def care_area_status(group, state):
                    f"minimum height {minimum[1]:g} µm (2 × Care Area Border).")
         return "T", message + ("\n" + text if code else "")
     return code or "OK", text
+
+
+class _ThresholdNameDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.decorationPosition = QStyleOptionViewItem.Right
 
 
 class _CareStatusDelegate(QStyledItemDelegate):
@@ -908,6 +956,22 @@ class HotSpotInstructionsDialog(QDialog):
         layout.addWidget(cancel, 1, 4)
 
 
+@dataclass(frozen=True)
+class _CornerMark:
+    position: tuple[float, float]
+
+
+@dataclass
+class _FillEdit:
+    """A geometry undo entry with the range needed to revise or repeat its block."""
+    groups: list
+    start: int
+    block_size: int
+    point: tuple[float, float]
+    config: dict
+    endpoints_only: bool = False
+
+
 class CareAreasDialog(QDialog):
     ZOOM_PERCENTAGES = (25, 50, 75, 100, 150, 200, 300, 400, 800, 1600, 3200, 6400, 12800, 20900)
 
@@ -916,11 +980,16 @@ class CareAreasDialog(QDialog):
         state=None,
         *,
         can_overwrite=False,
+        fill_min_gap_um=COPY_FILL_MIN_GAP_UM,
+        sensitivity_state=None,
+        segmentation_state=None,
+        feature_vector_version="3.0A",
         test_mode="Random",
         defect_data=None,
         wafer_map=None,
         wafer_aligned=False,
         test_name="Test 1",
+        orientation=180,
         embedded=False,
         parent=None,
     ):
@@ -928,12 +997,25 @@ class CareAreasDialog(QDialog):
         if embedded:
             self.setWindowFlags(Qt.Widget)
         self.state = normalized_care_area_state(state)
+        # Stage test-level settings separately from the layout copied by Overwrite All.
+        self.test_parameters = {"feature_vector_version": feature_vector_version}
+        if sensitivity_state is not None:
+            self.test_parameters["sensitivity"] = deepcopy(sensitivity_state)
+        if segmentation_state is not None:
+            self.test_parameters["segmentation"] = deepcopy(segmentation_state)
         self.blank_wafer = self.state.get("coordinate_space") == "wafer"
         self.view_name = "Wafer View" if self.blank_wafer else "Die View"
         self.test_mode = test_mode
         self.defect_data = deepcopy(defect_data or {})
         self.wafer_aligned = bool(wafer_aligned)
         self.wafer_map = wafer_map or {}
+        self.orientation = orientation
+        if not self.blank_wafer:
+            width, height = self.state["die_size_um"]
+            self.state["die_size_um"] = [
+                float(self.wafer_map.get("die_pitch_width") or width),
+                float(self.wafer_map.get("die_pitch_height") or height),
+            ]
         self.review_rows, self.defect_positions = setup_review_positions(
             self.defect_data, self.wafer_map, self.state["die_size_um"]
         )
@@ -950,8 +1032,11 @@ class CareAreasDialog(QDialog):
         self.area_started = False
         self.redrawing_group = False
         self.area_edit_snapshot = None
+        self.joystick_timer = StageJoystick(self, self._step_stage)
+        self._stage_listener = self._follow_stage
         self.fill_configuration = None
-        self.last_fill = None
+        self.fill_min_gap_um = fill_min_gap_um
+        self.dca_start = None
         self.grow_shrink_editor = None
         self.grow_shrink_parent_name = ""
         self.grow_shrink_disabled_states = {}
@@ -968,7 +1053,14 @@ class CareAreasDialog(QDialog):
             "QHeaderView::section { background: #dad7cf; border: 1px solid #9a968d; padding: 3px; }"
             "QFrame#pane { border: 1px solid #a8a49a; background: #e7e4dc; }"
         )
-        root = QVBoxLayout(self)
+        self.select_die_page = None
+        self.pages = QStackedWidget()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.pages)
+        self.editor_page = QWidget()
+        self.pages.addWidget(self.editor_page)
+        root = QVBoxLayout(self.editor_page)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(theme.PANE_GAP)
         self.view_menu_bar = QMenuBar()
@@ -985,6 +1077,28 @@ class CareAreasDialog(QDialog):
         self.macro_view_action.toggled.connect(self._toggle_macro_image)
         self.acquire_macro_action.triggered.connect(self._acquire)
         root.addWidget(self.view_menu_bar)
+        self.area_warning = QFrame()
+        self.area_warning.setObjectName("areaWarning")
+        self.area_warning.setStyleSheet(
+            "QFrame#areaWarning { background: #ffd4d1; border: 1px solid #c95048; }"
+            "QFrame#areaWarning QLabel { color: #73170e; font-weight: bold; }"
+        )
+        warning_layout = QHBoxLayout(self.area_warning)
+        warning_layout.setContentsMargins(8, 3, 4, 3)
+        self.warning_text = QLabel()
+        self.warning_text.setWordWrap(True)
+        self.warning_text.setAlignment(Qt.AlignCenter)
+        warning_layout.addWidget(self.warning_text, 1)
+        self.close_warning = QToolButton()
+        self.close_warning.setText("×")
+        self.close_warning.setAccessibleName("Dismiss warning")
+        self.close_warning.clicked.connect(self.area_warning.hide)
+        warning_layout.addWidget(self.close_warning)
+        self.warning_timer = QTimer(self)
+        self.warning_timer.setSingleShot(True)
+        self.warning_timer.timeout.connect(self.area_warning.hide)
+        self.area_warning.hide()
+        root.addWidget(self.area_warning)
         self.panes = QSplitter(Qt.Horizontal)
         self.panes.addWidget(self._die_view())
         self.panes.widget(0).setMinimumWidth(555)
@@ -1145,13 +1259,19 @@ class CareAreasDialog(QDialog):
         stage = QHBoxLayout(self.stage_controls)
         stage.setContentsMargins(0, 0, 0, 0)
         stage.setSpacing(3)
-        stage.addWidget(QLabel("Stage"))
+        stage.addWidget(QLabel("Move Stage"))
+        self.stage_step = QComboBox()
+        self.stage_step.setAccessibleName("Move Stage step")
+        self.stage_step.addItem("1% of die" if not self.blank_wafer else "1% of wafer", None)
+        for step in (0.1, 0.5, 1, 2, 5, 10, 50, 100, 500):
+            self.stage_step.addItem(f"{step} µm", step)
+        stage.addWidget(self.stage_step)
         self.move_stage_buttons = {}
         for direction, icon, dx, dy in (
-            ("Left", QStyle.SP_ArrowLeft, -0.01, 0.0),
-            ("Up", QStyle.SP_ArrowUp, 0.0, -0.01),
-            ("Down", QStyle.SP_ArrowDown, 0.0, 0.01),
-            ("Right", QStyle.SP_ArrowRight, 0.01, 0.0),
+            ("Left", QStyle.SP_ArrowLeft, -1, 0),
+            ("Up", QStyle.SP_ArrowUp, 0, -1),
+            ("Down", QStyle.SP_ArrowDown, 0, 1),
+            ("Right", QStyle.SP_ArrowRight, 1, 0),
         ):
             button = QPushButton()
             button.setFixedSize(28, 28)
@@ -1159,7 +1279,7 @@ class CareAreasDialog(QDialog):
             button.setAccessibleName(f"Move stage {direction.lower()}")
             button.setToolTip(f"Move stage {direction.lower()}")
             button.clicked.connect(
-                lambda checked=False, move_x=dx, move_y=dy: self._nudge_stage(move_x, move_y)
+                lambda checked=False, move_x=dx, move_y=dy: self._step_stage(move_x, move_y)
             )
             self.move_stage_buttons[direction] = button
             stage.addWidget(button)
@@ -1204,6 +1324,7 @@ class CareAreasDialog(QDialog):
         self.start_area_button.clicked.connect(self._start_area)
         edit.addWidget(self.start_area_button, 2, 1)
         self.start_dca = QCheckBox("Start Area begins a\nnew Don't Care Area")
+        self.start_dca.toggled.connect(self._toggle_dca)
         edit.addWidget(self.start_dca, 2, 2, 1, 2)
         self.redo_area_button = QPushButton("Redo")
         self.redo_area_button.setIcon(die_view_icon("Redo"))
@@ -1215,6 +1336,7 @@ class CareAreasDialog(QDialog):
         self.fill_button.clicked.connect(self._fill)
         edit.addWidget(self.fill_button, 3, 0)
         self.no_fill_button = QPushButton("No Fill")
+        self.no_fill_button.setToolTip("Keep only the upper-left and lower-right rectangles of the last fill.")
         self.no_fill_button.setIcon(care_area_hand_icon())
         self.no_fill_button.clicked.connect(self._no_fill)
         edit.addWidget(self.no_fill_button, 3, 1)
@@ -1293,7 +1415,7 @@ class CareAreasDialog(QDialog):
             ("Die, Border, and Display Options...", lambda: self._more()),
         ]
         for label, handler in more_actions:
-            if self.blank_wafer and label == "Image Display Window":
+            if self.blank_wafer and label in {"Image Display Window", "Select Die"}:
                 continue
             action = more_menu.addAction(label, handler)
             self.more_actions[label] = action
@@ -1385,6 +1507,9 @@ class CareAreasDialog(QDialog):
         for col, width in enumerate((90, 52, 54, 66, 40, 44), start=1):
             self.groups.setColumnWidth(col, width)
             self.groups.horizontalHeaderItem(col).setToolTip(self.groups.horizontalHeaderItem(col).text())
+        self.groups.horizontalHeaderItem(4).setToolTip(
+            "CAG Code (1–32000). Use the same code for all groups of one device. 0 is unassigned."
+        )
         self.groups.setEditTriggers(QAbstractItemView.SelectedClicked | QAbstractItemView.DoubleClicked
                                     | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed)
         self.groups.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1395,9 +1520,14 @@ class CareAreasDialog(QDialog):
         self.groups.itemChanged.connect(self._group_item_changed)
         self.groups.cellClicked.connect(self._group_cell_clicked)
         self.group_tabs = QTabWidget()
+        self.group_tabs.setTabPosition(QTabWidget.South)
+        self.group_tabs.setStyleSheet("QTabWidget::tab-bar { alignment: center; }")
         self.group_tabs.addTab(self.groups, "Care Areas")
         self.advanced_groups = QTableWidget(0, 3)
         self.advanced_groups.setHorizontalHeaderLabels(["Name", "Threshold", "PDA Care Area"])
+        self.advanced_groups.verticalHeader().hide()
+        self.advanced_groups.verticalHeader().setDefaultSectionSize(28)
+        self.advanced_groups.setEditTriggers(self.groups.editTriggers())
         self.advanced_groups.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.advanced_groups.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.advanced_groups.currentCellChanged.connect(self._advanced_selection_changed)
@@ -1412,97 +1542,158 @@ class CareAreasDialog(QDialog):
         self.area_edit_snapshot = (
             deepcopy(self.state["groups"]), self.active_group,
             self.canvas.history.copy(), self.canvas.redo_stack.copy(),
-            self.fill_configuration, self.last_fill,
+            self.stage_step.currentIndex(),
         )
 
-    def _start_area(self):
-        if self.active_group < 0:
-            QMessageBox.information(self, "Start Area", "Create or select a Care Area Group first.")
-            return
+    def _begin_area_edit(self):
         if self.area_edit_snapshot is None:
             self._save_area_edit_snapshot()
+        self.canvas.redo_stack.clear()
+        self.fill_configuration = None
         self.area_started = True
         self.canvas.drawing_enabled = True
         self.measure_button.setChecked(False)
-        self.edit_instruction.setText(
-            "Drag from the upper-left to the lower-right corner. Click Done to keep "
-            "this edit or Cancel to restore the previous care areas."
-        )
-        self.info.setText(
-            "Start Care Area marked. Drag from the upper-left to the lower-right corner, then click Done."
-        )
+        self.start_dca.setChecked(False)
+        if self.stage_step.currentIndex() == 0:
+            self.stage_step.setCurrentIndex(self.stage_step.findData(2))
+        if self.isVisible():
+            self._connect_area_stage()
         self._update_edit_controls()
 
-    def _finish_area(self):
-        if not self.area_started:
+    def _warn_area(self, text):
+        self.warning_text.setText(text)
+        self.area_warning.show()
+        self.warning_timer.start(6000)
+
+    def _valid_corner(self, position):
+        if self.blank_wafer:
+            return True
+        if any(min(fraction, 1 - fraction) * size < 1.0 - 1e-9
+               for fraction, size in zip(position, self.state["die_size_um"])):
+            self._warn_area("Care areas cannot be defined within 1.000 microns of the edge. "
+                            "The mark was not set.")
+            return False
+        return True
+
+    def _start_area(self):
+        if self.active_group < 0:
             return
+        if not self.area_started:
+            self._begin_area_edit()
+        self.measure_button.setChecked(False)
+        point = self.canvas.stage_position or (0.5, 0.5)
+        if not self._valid_corner(point):
+            return
+        corner = self.canvas.first_corner
+        if corner is None:
+            self.canvas.history.append(_CornerMark(point))
+            self.canvas.redo_stack.clear()
+            self.area_warning.hide()
+            self.info.setText("First corner marked. Move the stage to the lower-right corner.")
+            self._update_edit_controls()
+            self.canvas.update()
+            return
+        width, height = point[0] - corner[0], point[1] - corner[1]
+        if width <= 0 or height <= 0:
+            self._warn_area("Select a lower-right corner below and to the right of the first mark.")
+            return
+        self._area_added([*corner, width, height], corner)
+
+    def _end_area_edit(self):
+        self._disconnect_area_stage()
+        self.area_warning.hide()
+        self.stage_step.setCurrentIndex(self.area_edit_snapshot[-1])
+        self.fill_configuration = None
+        self.area_edit_snapshot = None
         self.area_started = False
+        self.dca_start = None
+        self.start_dca.setChecked(False)
         self.redrawing_group = False
         self.canvas.drawing_enabled = False
-        self.canvas.start = None
-        self.canvas.current = None
-        self.area_edit_snapshot = None
-        self.edit_instruction.setText(
-            "Move stage to the beginning of the care area and click Start Care Area, "
-            "or click Fill to fill the region with care areas."
-        )
-        self.info.setText(
-            "Care Area edit stored. Click Start Care Area to define another region or Finish to return to Tests."
-        )
+        self.canvas.start = self.canvas.current = None
+        self.canvas.update()
+
+    def _finish_area(self):
+        if not self.area_started or self.canvas.first_corner is not None:
+            return
+        # Outside the wizard, Undo/Redo should operate on complete rectangles only.
+        for stack in (self.canvas.history, self.canvas.redo_stack):
+            stack[:] = [entry.groups if isinstance(entry, _FillEdit) else entry
+                        for entry in stack if not isinstance(entry, _CornerMark)]
+        self._end_area_edit()
+        self.info.setText("Care Area group stored. Click its name to rename it or Finish to return to Tests.")
         self._update_edit_controls()
 
     def _cancel_area_edit(self):
         if self.area_edit_snapshot is not None:
             (self.state["groups"], self.active_group,
-             self.canvas.history, self.canvas.redo_stack,
-             self.fill_configuration, self.last_fill) = self.area_edit_snapshot
-        self.area_edit_snapshot = None
-        self.area_started = False
-        self.redrawing_group = False
-        self.canvas.drawing_enabled = False
-        self.canvas.start = None
-        self.canvas.current = None
-        self.edit_instruction.setText(
-            "Move stage to the beginning of the care area and click Start Care Area, "
-            "or click Fill to fill the region with care areas."
-        )
+             self.canvas.history, self.canvas.redo_stack, _) = self.area_edit_snapshot
+            self._end_area_edit()
         self.info.setText("Care Area edit canceled; the previous definition was restored.")
         self._refresh()
+
+    def _toggle_dca(self, checked):
+        if not self.area_started or self.active_group < 0:
+            self.dca_start = None
+            return
+        areas = self.state["groups"][self.active_group]["areas"]
+        self.dca_start = len(areas) if checked else None
+        self._update_edit_controls()
 
     def _update_edit_controls(self):
         if not hasattr(self, "start_area_button"):
             return
         has_group = 0 <= self.active_group < len(self.state["groups"])
+        area_count = len(self.state["groups"][self.active_group].get("areas", [])) if has_group else 0
+        excluding = self.dca_start is not None
+        pending = self.canvas.first_corner is not None
         drag_action = "draw area" if self.canvas.drawing_enabled else "zoom"
+        gesture = ("Click or Shift+click · move stage" if pending else
+                   f"Drag · {drag_action}    Shift+click · move stage")
         self.navigation_info.setText(
-            f"Drag · {drag_action}    Wheel · zoom    Middle drag · pan    "
-            "Shift + click · move stage    Ctrl + click · snap"
+            f"{gesture}    Wheel · zoom    Middle drag · pan    Ctrl+click · snap"
         )
-        self.edit_care_area_panel.setVisible(has_group and self.grow_shrink_editor is None)
-        area_count = (
-            len(self.state["groups"][self.active_group].get("areas", []))
-            if has_group
-            else 0
-        )
-        self.finish_area_button.setEnabled(self.area_started)
+        self.edit_care_area_panel.setVisible(has_group and self.area_started and self.grow_shrink_editor is None)
+        self.start_area_button.setText("Finish Care Area" if pending else "Start Care Area")
+        if pending:
+            instruction = "Move the stage to the lower-right corner and click Finish Care Area."
+        elif excluding:
+            instruction = ("Mark a rectangle inside a Care Area. Click Fill to copy the exclusion "
+                           "to each Care Area in this group.")
+        elif self.last_fill:
+            instruction = ("Click No Fill to keep only the upper-left and lower-right rectangles, "
+                           "Fill Settings to revise the fill, or Done to finish."
+                           if not self.last_fill.endpoints_only else
+                           "Only the two end rectangles remain. Click Done to finish.")
+        elif area_count and not self.redrawing_group:
+            instruction = ("Move below and to the right of the last corner and click Fill to repeat the area, "
+                           "or click Start Care Area to mark a new rectangle.")
+        else:
+            instruction = "Move the stage to the upper-left corner and click Start Care Area."
+            if self.redrawing_group:
+                instruction += " Drag inside a rectangle to redraw it."
+        self.edit_instruction.setText(instruction)
+        self.finish_area_button.setEnabled(self.area_started and area_count > 0 and not pending)
         self.cancel_area_button.setEnabled(
             self.area_started or self.area_edit_snapshot is not None
         )
-        self.undo_area_button.setEnabled(bool(self.canvas.history))
-        self.redo_area_button.setEnabled(bool(self.canvas.redo_stack))
-        self.undo_button.setEnabled(bool(self.canvas.history))
-        self.redo_button.setEnabled(bool(self.canvas.redo_stack))
-        self.fill_button.setEnabled(has_group and area_count > 0)
-        self.fill_settings_button.setEnabled(has_group and area_count > 0)
-        fill_matches = (
-            has_group
-            and self.last_fill is not None
-            and self.last_fill.get("group_index") == self.active_group
-            and self.state["groups"][self.active_group].get("areas", [])
-            == self.last_fill.get("generated_areas", [])
-        )
-        self.no_fill_button.setEnabled(fill_matches and area_count > 2)
-        self.start_dca.setEnabled(has_group and self.area_started)
+        baseline = len(self.area_edit_snapshot[2]) if self.area_edit_snapshot else 0
+        for button in (self.undo_area_button, self.undo_button):
+            button.setEnabled(len(self.canvas.history) > baseline)
+        for button in (self.redo_area_button, self.redo_button):
+            button.setEnabled(bool(self.canvas.redo_stack))
+        self.fill_button.setEnabled(has_group and area_count > 0 and not pending
+                                    and (not excluding or area_count > self.dca_start))
+        self.fill_settings_button.setEnabled(has_group and area_count > 0 and not pending and not excluding)
+        last = self.last_fill
+        self.no_fill_button.setEnabled(bool(last and not excluding and not last.endpoints_only
+                                           and area_count - last.start >= 2))
+        self.start_dca.setEnabled(has_group and self.area_started and area_count > 0 and not pending
+                                  and self.state["groups"][self.active_group].get("kind") != "DCA")
+        if hasattr(self, "finish_button"):
+            self.finish_button.setEnabled(not self.area_started and self.grow_shrink_editor is None
+                                          and self.panes.isEnabled())
+            self.overwrite_finish_button.setEnabled(self.finish_button.isEnabled() and self.can_overwrite)
         if hasattr(self, "groups"):
             self._update_group_commands()
 
@@ -1535,7 +1726,7 @@ class CareAreasDialog(QDialog):
         self.more_button.setEnabled(unlocked)
         self.group_tabs.setEnabled(unlocked)
         manual_area = editable and kind != "ACA" and not is_page_break_group(group)
-        self.start_area_button.setEnabled(unlocked and manual_area)
+        self.start_area_button.setEnabled(manual_area)
         if not manual_area:
             self.fill_button.setEnabled(False)
             self.no_fill_button.setEnabled(False)
@@ -1604,7 +1795,34 @@ class CareAreasDialog(QDialog):
         self._image_window.show()
         self._image_window.raise_()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.area_started:
+            self._connect_area_stage()
+
+    def hideEvent(self, event):
+        self._disconnect_area_stage()
+        super().hideEvent(event)
+
+    def _connect_area_stage(self):
+        stage_link.subscribe(self._stage_listener)
+        self.joystick_timer.activate()
+
+    def _disconnect_area_stage(self):
+        stage_link.unsubscribe(self._stage_listener)
+        self.joystick_timer.stop()
+
+    def _follow_stage(self, x, y):
+        left, top = wafer_origin_um(self.state, self.wafer_map)
+        width, height = self.state["die_size_um"]
+        self.canvas.set_stage_position((x - left) / width, (y - top) / height, notify=False)
+
     def _stage_moved(self, position):
+        if self.area_started:
+            left, top = wafer_origin_um(self.state, self.wafer_map)
+            width, height = self.state["die_size_um"]
+            stage_link.publish(left + position[0] * width, top + position[1] * height,
+                               origin=self._stage_listener)
         if self.blank_wafer:
             position = (position[0] - 0.5, 0.5 - position[1])
         x_um = position[0] * self.state["die_size_um"][0]
@@ -1614,9 +1832,14 @@ class CareAreasDialog(QDialog):
     def _position_inspected(self, position):
         self.info.setText(self.canvas._position_text(position).replace("\n", " | "))
 
-    def _nudge_stage(self, dx, dy):
+    def _step_stage(self, dx, dy):
+        if self.canvas.measurement_enabled or not self.panes.isEnabled():
+            return
+        step = self.stage_step.currentData()
+        width, height = self.state["die_size_um"]
         x, y = self.canvas.stage_position or (0.5, 0.5)
-        self.canvas.set_stage_position(x + float(dx), y + float(dy))
+        self.canvas.set_stage_position(x + dx * (step / width if step else .01),
+                                       y + dy * (step / height if step else .01))
 
     def _center_stage(self):
         self.canvas.set_stage_position(0.5, 0.5)
@@ -1781,12 +2004,8 @@ class CareAreasDialog(QDialog):
             self._edit_page_breaks()
             return
         self.active_group = row
-        self._start_area()
         self.redrawing_group = True
-        self.edit_instruction.setText(
-            "Drag from inside a rectangle to redraw it, or drag from an empty area to add one. "
-            "Click Done to keep changes or Cancel to restore the group."
-        )
+        self._begin_area_edit()
         self.info.setText(f"Editing {group['name']}.")
 
     def _sensitivity_pane(self):
@@ -1799,6 +2018,7 @@ class CareAreasDialog(QDialog):
         sensitivity_layout.addWidget(QLabel("Sensitivity"))
         buttons = QHBoxLayout()
         buttons.addWidget(QLabel("Threshold"))
+        self.threshold_buttons = {}
         for label, handler in [
             ("New", self._add_threshold),
             ("Edit", self._edit_threshold),
@@ -1808,16 +2028,26 @@ class CareAreasDialog(QDialog):
                 buttons.addStretch()
             button = QPushButton(label)
             button.setAccessibleName(f"{label} Threshold")
+            button.setIcon(care_area_command_icon(button.accessibleName()))
+            button.setIconSize(QSize(20, 20))
+            self.threshold_buttons[label] = button
             button.clicked.connect(handler)
             buttons.addWidget(button)
+        self.threshold_buttons["Edit"].setToolTip("Edit Thresholds — Sensitivity Parameters")
         sensitivity_layout.addLayout(buttons)
-        self.thresholds = QTableWidget(0, 3)
-        self.thresholds.setHorizontalHeaderLabels(["Name", "Algorithm", "Threshold"])
-        self.thresholds.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.thresholds = QTableWidget(0, 1)
+        self.thresholds.setHorizontalHeaderLabels(["Name"])
+        self.thresholds.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.thresholds.setColumnWidth(0, 160)
+        self.thresholds.verticalHeader().hide()
+        self.thresholds.verticalHeader().setDefaultSectionSize(28)
+        self.thresholds.setItemDelegate(_ThresholdNameDelegate(self.thresholds))
+        self.thresholds.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.thresholds.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.thresholds.setEditTriggers(self.groups.editTriggers())
+        self.thresholds.itemChanged.connect(self._threshold_name_changed)
+        self.thresholds.itemSelectionChanged.connect(self._update_threshold_buttons)
         sensitivity_layout.addWidget(self.thresholds, 1)
-        hint = QLabel("Thresholds are assigned to Care Area Groups. Up to 32 regions are supported.")
-        hint.setWordWrap(True)
-        sensitivity_layout.addWidget(hint)
         layout.addWidget(self.sensitivity_content, 1)
         self.workflow_help = QLabel()
         self.workflow_help.setWordWrap(True)
@@ -1826,8 +2056,7 @@ class CareAreasDialog(QDialog):
         layout.addWidget(self.workflow_help, 1)
         return pane
 
-    def _new_group(self, kind):
-        self._save_area_edit_snapshot()
+    def _append_group(self, kind):
         threshold = self.state["thresholds"][0]["name"]
         valid = kind not in {"Derived", "Imported"}
         self.state["groups"].append(
@@ -1845,8 +2074,14 @@ class CareAreasDialog(QDialog):
             }
         )
         self.active_group = len(self.state["groups"]) - 1
-        self._start_area()
-        self._changed(f"{kind} group created. Drag from upper-left to lower-right.")
+
+    def _new_group(self, kind):
+        self._save_area_edit_snapshot()
+        self._append_group(kind)
+        self._begin_area_edit()
+        if not self.blank_wafer:
+            self.canvas.set_stage_position(.23, .35)
+        self._changed(f"{kind} group created. Position the crosshair and click Start Care Area.")
 
     def _new_auto_group(self):
         existing_names = {group.get("name") for group in self.state["groups"]}
@@ -1912,7 +2147,7 @@ class CareAreasDialog(QDialog):
                     "Select two ordinary or Page Break Care Area Groups.",
                 )
                 return
-            self._new_group("Derived")
+            self._append_group("Derived")
             group = self.state["groups"][self.active_group]
             group.update({
                 "name": f"{parents[0]['name']}_{parents[1]['name']}_Intersect",
@@ -1922,7 +2157,6 @@ class CareAreasDialog(QDialog):
                 "verified": True,
                 "status": "OK",
             })
-            self._finish_area()
             self._changed("Intersection Care Area Group created from the two selected groups.")
             return
         if len(indexes) != 1:
@@ -2063,7 +2297,7 @@ class CareAreasDialog(QDialog):
                 "The edge adjustments remove every Care Area. Reduce the shrink values.",
             )
             return
-        self._new_group("Derived")
+        self._append_group("Derived")
         group = self.state["groups"][self.active_group]
         group.update({
             "name": str(name).strip(),
@@ -2074,9 +2308,6 @@ class CareAreasDialog(QDialog):
             "verified": True,
             "status": "OK",
         })
-        self.area_started = False
-        self.area_edit_snapshot = None
-        self.canvas.drawing_enabled = False
         self._close_grow_shrink_editor()
         self._changed("Grow/Shrink Care Area Group created from the selected parent.")
 
@@ -2092,8 +2323,6 @@ class CareAreasDialog(QDialog):
             self.canvas.derived_preview = []
             self.canvas.last_measurement = None
             self.canvas.update()
-        if hasattr(self, "edit_care_area_panel"):
-            self.edit_care_area_panel.setVisible(True)
         if hasattr(self, "sensitivity_content"):
             self.sensitivity_content.setVisible(True)
         if hasattr(self, "workflow_help"):
@@ -2103,17 +2332,15 @@ class CareAreasDialog(QDialog):
         self.grow_shrink_disabled_states = {}
 
     def _entire_die(self):
-        self._new_group("CA")
+        self._append_group("CA")
         group = self.state["groups"][self.active_group]
         if self.blank_wafer:
             group["name"] = "Entire Wafer"
             group["areas"] = [[0.0, 0.0, 1.0, 1.0]]
-            self._finish_area()
             self._changed("Entire wafer assigned to the current Care Area group.")
             return
         group["name"] = "Entire Die"
         group["areas"] = [[0.0, 0.0, 1.0, 1.0]]
-        self._finish_area()
         self._changed("Entire die assigned to the current Care Area group.")
 
     def _area_added(self, rect, origin=None):
@@ -2122,17 +2349,23 @@ class CareAreasDialog(QDialog):
             return
         if self.active_group < 0:
             self._new_group("CA")
-        if area_too_small(rect, self.state["die_size_um"], minimum_area_size(self.state)):
-            QMessageBox.warning(
-                self,
-                "Care Area Size",
-                "Care Area width and height must each be at least twice the configured Care Area Border.",
-            )
+        if origin is not None and (not self._valid_corner(rect[:2]) or
+                                   not self._valid_corner((rect[0] + rect[2], rect[1] + rect[3]))):
             return
-        if self.start_dca.isChecked() and self.state["groups"][self.active_group]["kind"] != "DCA":
-            rect = list(rect) + ["DCA"]
+        if area_too_small(rect, self.state["die_size_um"], minimum_area_size(self.state)):
+            self._warn_area("Care Area width and height must each be at least twice the configured Care Area Border.")
+            return
         areas = self.state["groups"][self.active_group]["areas"]
-        if self.redrawing_group and origin is not None:
+        if self.dca_start is not None:
+            if not any("DCA" not in a[4:] and contains_area(a, rect) for a in areas):
+                self._warn_area("Define the Don't Care Area completely inside a Care Area.")
+                return
+            rect = list(rect) + ["DCA"]
+        self.area_warning.hide()
+        if origin is not None:
+            self.canvas.history.append(deepcopy(self.state["groups"]))
+            self.canvas.redo_stack.clear()
+        if self.redrawing_group and origin is not None and self.dca_start is None:
             for index, area in enumerate(areas):
                 x, y, w, h = area[:4]
                 if x <= origin[0] <= x + w and y <= origin[1] <= y + h:
@@ -2143,101 +2376,130 @@ class CareAreasDialog(QDialog):
         self._changed("Care Area corners stored.")
 
     def _advanced_group_changed(self, item):
-        if self._loading or item.row() >= len(self.state["groups"]):
-            return
-        group = self.state["groups"][item.row()]
-        if item.column() == 0:
+        if not self._loading and item.column() == 0 and 0 <= item.row() < self.groups.rowCount():
+            # Reuse the Care Areas name validation and update derived group references.
             self.groups.item(item.row(), 0).setText(item.text())
-            return
-        elif item.column() == 2:
-            group["pda_care_area"] = item.text() == "Include"
-        self.changed = True
 
     def _area_selected(self, group_index):
         if self.group_tabs.isEnabled() and 0 <= group_index < self.groups.rowCount():
             self.groups.selectRow(group_index)
 
+    @property
+    def last_fill(self):
+        history = self.canvas.history
+        if self.area_started and history and isinstance(history[-1], _FillEdit):
+            return history[-1]
+        return None
+
     def _fill_settings(self):
-        if self.active_group < 0 or not self.state["groups"][self.active_group]["areas"]:
-            QMessageBox.warning(self, "Copy & Fill", "Define the first Care Area rectangle before using Fill.")
+        if not self.area_started or not self.fill_settings_button.isEnabled():
             return
+        last = self.last_fill
         dialog = CopyFillDialog(self)
-        if self.fill_configuration is not None:
-            dialog.set_configuration(self.fill_configuration)
+        config = last.config if last else self.fill_configuration
+        if config:
+            dialog.set_configuration(config)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted:
             return
-        self.fill_configuration = dialog.configuration()
-        self.info.setText(
-            "Fill settings stored: "
-            f"{self.fill_configuration['rows']} rows x "
-            f"{self.fill_configuration['columns']} columns."
-        )
-        self._update_edit_controls()
+        updated = dialog.configuration()
+        if last:
+            self._apply_fill(last.point, updated, revise=True)
+        else:
+            self.fill_configuration = updated
+            self.info.setText("Position the crosshair at the lower-right limit and click Fill.")
 
     def _fill(self):
-        if self.active_group < 0 or not self.state["groups"][self.active_group]["areas"]:
-            QMessageBox.warning(self, "Copy & Fill", "Define the first Care Area rectangle before using Fill.")
+        if not self.area_started or not self.fill_button.isEnabled():
             return
-        if self.fill_configuration is None:
-            dialog = CopyFillDialog(self)
-            result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-            if result != QDialog.Accepted:
-                return
-            self.fill_configuration = dialog.configuration()
-        source_area = self.state["groups"][self.active_group]["areas"][0]
-        x, y, width, height = source_area[:4]
-        area_suffix = list(source_area[4:])
-        areas = []
-        for row in range(self.fill_configuration["rows"]):
-            for column in range(self.fill_configuration["columns"]):
-                nx = x + column * (width + self.fill_configuration["gap_x"])
-                ny = y + row * (height + self.fill_configuration["gap_y"])
-                if nx + width <= 0.99 and ny + height <= 0.99:
-                    areas.append([nx, ny, width, height] + area_suffix)
+        if self.dca_start is not None:
+            self._fill_exclusions()
+            return
+        point = self.canvas.stage_position
+        if point is None or not self._valid_corner(point):
+            return
+        last = self.last_fill
+        if last and (point == last.point or any(new < old for new, old in zip(point, last.point))):
+            self._warn_area("Move below and to the right of the previous Fill mark to repeat this block.")
+            return
+        self._apply_fill(point, self.fill_configuration)
+
+    def _fill_exclusions(self):
+        areas = self.state["groups"][self.active_group]["areas"]
+        try:
+            copies = exclusion_copies(areas, self.dca_start)
+        except ValueError as error:
+            self._warn_area(str(error))
+            return
+        self.area_warning.hide()
+        if not copies:
+            self.info.setText("All Care Areas already contain these exclusions.")
+            return
         self.canvas.history.append(deepcopy(self.state["groups"]))
         self.canvas.redo_stack.clear()
-        self.state["groups"][self.active_group]["areas"] = areas
-        if areas:
-            top_left = min(areas, key=lambda area: (float(area[1]), float(area[0])))
-            bottom_right = max(areas, key=lambda area: (float(area[1]), float(area[0])))
-            self.last_fill = {
-                "group_index": self.active_group,
-                "generated_areas": deepcopy(areas),
-                "endpoint_areas": [deepcopy(top_left), deepcopy(bottom_right)],
-            }
-        else:
-            self.last_fill = None
-        self._changed(f"Copy & Fill created {len(areas)} Care Areas.")
+        areas.extend(copies)
+        self._changed(f"Added {len(copies)} Don't Care Area(s) at matching offsets.")
+
+    def _apply_fill(self, point, config, *, revise=False):
+        group = self.state["groups"][self.active_group]
+        areas = group["areas"]
+        last = self.last_fill
+        # Earlier, independently drawn rectangles do not belong to the repeat unit.
+        start = last.start if last else len(areas) - 1
+        source = areas[start:start + last.block_size] if revise else areas[start:]
+        try:
+            image = None if self.blank_wafer else self.canvas.die_image.toImage()
+            minimum = tuple(self.fill_min_gap_um / size for size in self.state["die_size_um"])
+            config = automatic_fill(source, point, image, minimum_gap=minimum, settings=config)
+            copies = repeat_block(source, point, config)
+        except ValueError as error:
+            self._warn_area(str(error))
+            return
+        self.area_warning.hide()
+        if revise and copies == areas[start:] and config == last.config:
+            return
+        self.canvas.history.append(_FillEdit(deepcopy(self.state["groups"]), start, len(source), point, config))
+        self.canvas.redo_stack.clear()
+        self.fill_configuration = None
+        group["areas"] = areas[:start] + copies
+        self._changed(f"Fill: {config['rows']} rows × {config['columns']} columns. "
+                      f"{len(group['areas'])} rectangles in {group['name']}.")
 
     def _no_fill(self):
-        if (
-            self.active_group < 0
-            or self.last_fill is None
-            or self.last_fill.get("group_index") != self.active_group
-        ):
+        last = self.last_fill
+        if not last or not self.no_fill_button.isEnabled():
             return
-        areas = self.state["groups"][self.active_group]["areas"]
-        generated_areas = self.last_fill.get("generated_areas", [])
-        if len(generated_areas) > 2 and areas == generated_areas:
-            self.canvas.history.append(deepcopy(self.state["groups"]))
-            self.canvas.redo_stack.clear()
-            self.state["groups"][self.active_group]["areas"] = deepcopy(
-                self.last_fill["endpoint_areas"]
-            )
-            self._changed(
-                "No Fill retained only the upper-left and lower-right Fill endpoint areas."
-            )
+        group = self.state["groups"][self.active_group]
+        areas = group["areas"]
+        self.area_warning.hide()
+        if len(areas) - last.start == 2:
+            # A two-site fill has no intermediate rectangles to undo.
+            last.endpoints_only = True
+            self.info.setText("Only the upper-left and lower-right rectangles are present.")
+            self._update_edit_controls()
+            return
+        self.canvas.history.append(deepcopy(self.state["groups"]))
+        self.canvas.redo_stack.clear()
+        # repeat_block emits rows from top to bottom and columns from left to
+        # right, so even nested fills start and end at the two outer corners.
+        group["areas"] = areas[:last.start + 1] + areas[-1:]
+        self._changed("No Fill retained only the upper-left and lower-right rectangles of the last fill.")
 
     def _undo(self):
         if self.canvas.undo():
+            self.area_warning.hide()
             self.active_group = min(self.active_group, len(self.state["groups"]) - 1)
+            if self.dca_start is not None:
+                areas = self.state["groups"][self.active_group]["areas"] if self.active_group >= 0 else []
+                if len(areas) < self.dca_start:
+                    self.start_dca.setChecked(False)
             self.changed = True
             self.info.setText("Previous Care Area edit restored.")
             self._refresh()
 
     def _redo(self):
         if self.canvas.redo():
+            self.area_warning.hide()
             self.changed = True
             self.info.setText("Most recently undone Care Area edit restored.")
             self._refresh()
@@ -2287,7 +2549,6 @@ class CareAreasDialog(QDialog):
             if answer == QMessageBox.Yes:
                 self.state["groups"] = []
                 self.active_group = -1
-                self.last_fill = None
                 self.canvas.history.clear()
                 self.canvas.redo_stack.clear()
                 self._changed("All Care Area Groups deleted.")
@@ -2685,7 +2946,7 @@ class CareAreasDialog(QDialog):
             QMessageBox.warning(self, "Import Care Area Group", str(error))
             return
         for name in names:
-            self._new_group(kind if kind != "Care Area Component" else "Imported")
+            self._append_group(kind if kind != "Care Area Component" else "Imported")
             group = self.state["groups"][self.active_group]
             image_cag = kind == "NP Image Care Area"
             group.update(
@@ -2702,26 +2963,67 @@ class CareAreasDialog(QDialog):
                 }
             )
             group.update(components.get(name, {}))
-        self._finish_area()
         self._changed(
             "NP Image Care Area Groups imported from template search."
             if kind == "NP Image Care Area"
             else "Imported Care Area Groups require registration and verification."
         )
 
+    def _set_reference_die(self, selected_die):
+        if list(selected_die) == self.state["selected_die"]:
+            return
+        self.clear_macro_image()
+        if self.canvas.measurement_enabled:
+            self.canvas.clear_tape()
+        self.state["selected_die"] = list(selected_die)
+
+    def _select_die(self):
+        if self.select_die_page is not None or self.blank_wafer or not self.panes.isEnabled():
+            return
+        page = SelectDieDialog(self.state, self.wafer_map, self.orientation, self.pages)
+        self.select_die_page = page
+        page.finished.connect(self._leave_select_die)
+        self.acquire_macro_action.setEnabled(False)
+        self.macro_view_action.setEnabled(False)
+        self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        page.canvas.setFocus()
+
+    def _leave_select_die(self, result):
+        page = self.select_die_page
+        if page is None:
+            return
+        self.select_die_page = None
+        self.pages.setCurrentWidget(self.editor_page)
+        self.pages.removeWidget(page)
+        if result == QDialog.Accepted and page.selected_die is not None:
+            self._set_reference_die(page.selected_die)
+            left, top = page.grid.corner(*page.canvas.selected)
+            stage = page.canvas.stage
+            self.canvas.set_stage_position((stage.x() - left) / page.grid.width,
+                                           (stage.y() - top) / page.grid.height)
+            self._changed(f"Reference die selected. {page.new_field.text()}")
+        self.acquire_macro_action.setEnabled(self.panes.isEnabled() and not self.blank_wafer)
+        self.macro_view_action.setEnabled(self.canvas.image_acquired)
+        self.canvas.setFocus()
+        page.deleteLater()
+
+    def reject(self):
+        if self.select_die_page is not None:
+            self.select_die_page.reject()
+            return
+        super().reject()
+
     def _more(self, section=None):
+        if section == "Select Die":
+            self._select_die()
+            return
         dialog = CareAreaOptionsDialog(self.state, self, section=section)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
-            selected_die = [dialog.die_x.value(), dialog.die_y.value()]
-            if section != "Setup Care Area Border" and selected_die != self.state["selected_die"]:
-                self.clear_macro_image()
-                if self.canvas.measurement_enabled:
-                    self.canvas.clear_tape()
-                self.state["selected_die"] = selected_die
-            if section != "Select Die":
-                self.state["border"] = {"x": dialog.border_x.value(), "y": dialog.border_y.value()}
+            self.state["border"] = {"x": dialog.border_x.value(), "y": dialog.border_y.value()}
             if not section:
+                self._set_reference_die([dialog.die_x.value(), dialog.die_y.value()])
                 self._set_layer_opacity(dialog.opacity.value(), "die_image")
                 self.state["always_use_default_expansion_order"] = dialog.always_default.isChecked()
                 self.state["expansion_order"] = dialog.expansion_order()
@@ -2740,6 +3042,11 @@ class CareAreasDialog(QDialog):
             return
         rows = self.groups.selectionModel().selectedRows()
         self.active_group = rows[0].row() if rows else -1
+        if self.group_tabs.currentIndex() == 1:
+            if self.active_group < 0:
+                self.advanced_groups.clearSelection()
+            elif self.advanced_groups.currentRow() != self.active_group:
+                self.advanced_groups.selectRow(self.active_group)
         self.canvas.active_group = self.active_group
         self._update_edit_controls()
         self._update_derived_actions()
@@ -2775,100 +3082,188 @@ class CareAreasDialog(QDialog):
             self._loading = True
             item.setText(new_name)
             item.setToolTip(new_name)
-            self.advanced_groups.item(item.row(), 0).setText(new_name)
+            advanced_name = self.advanced_groups.item(item.row(), 0)
+            advanced_name.setText(new_name)
+            advanced_name.setToolTip(new_name)
             self._loading = False
-            for child in self.state["groups"]:
-                child["parents"] = [
-                    new_name if parent == old_name else parent
-                    for parent in child.get("parents", [])
-                ]
-                if child.get("parent") == old_name:
-                    child["parent"] = new_name
+            # Undoing geometry must not roll back a subsequent Name edit.
+            for snapshot in [self.state["groups"], *self.canvas.history, *self.canvas.redo_stack]:
+                if isinstance(snapshot, _CornerMark):
+                    continue
+                if isinstance(snapshot, _FillEdit):
+                    snapshot = snapshot.groups
+                for child in snapshot:
+                    if child.get("name") == old_name:
+                        child["name"] = new_name
+                    if child.get("parents"):
+                        child["parents"] = [
+                            new_name if parent == old_name else parent for parent in child["parents"]
+                        ]
+                    if child.get("parent") == old_name:
+                        child["parent"] = new_name
         elif item.column() == 3:
             group["enabled"] = item.checkState() == Qt.Checked
             self._show_group(item.row(), group["enabled"])
         elif item.column() == 4:
             try:
-                group["cag_code"] = int(item.text())
+                code = int(item.text())
             except ValueError:
+                code = -1
+            if not 0 <= code <= 32000:
                 item.setText(str(group.get("cag_code", 0)))
+                self._warn_area("Enter a CAG Code from 1 to 32000, or 0 for unassigned.")
+                return
+            group["cag_code"] = code
         else:
             return
         self.changed = True
         refresh_derived_groups(self.state["groups"])
         self.canvas.update()
 
-    def _add_threshold(self):
-        if len(self.state["thresholds"]) >= 32:
-            QMessageBox.warning(self, "Sensitivity", "A maximum of 32 threshold regions is supported.")
+    def _selected_threshold_row(self):
+        selected = self.thresholds.selectedItems()
+        return selected[0].row() if selected else -1
+
+    def _threshold_in_use(self, name):
+        return any(group.get("threshold") == name for group in self.state["groups"])
+
+    def _update_threshold_buttons(self):
+        if self._loading:
             return
-        threshold = deepcopy(default_care_area_state()["thresholds"][0])
-        threshold["name"] = f"Threshold {len(self.state['thresholds']) + 1}"
-        dialog = ThresholdDialog(threshold, self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            if dialog.result_threshold["name"] in {item["name"] for item in self.state["thresholds"]}:
-                QMessageBox.warning(self, "Sensitivity", "Each threshold must have a unique name.")
-                return
-            self.state["thresholds"].append(dialog.result_threshold)
-            self.state["expansion_order"].append(dialog.result_threshold["name"])
-            self._changed("Threshold created.")
+        thresholds = self.state["thresholds"]
+        row = self._selected_threshold_row()
+        self.threshold_buttons["New"].setEnabled(len(thresholds) < MAX_THRESHOLD_REGIONS)
+        self.threshold_buttons["Edit"].setEnabled(row >= 0)
+        self.threshold_buttons["Delete"].setEnabled(
+            row > 0 and not self._threshold_in_use(thresholds[row]["name"])
+        )
+
+    def _add_threshold(self):
+        thresholds = self.state["thresholds"]
+        if len(thresholds) >= MAX_THRESHOLD_REGIONS:
+            QMessageBox.warning(self, "Sensitivity", f"A maximum of {MAX_THRESHOLD_REGIONS} threshold regions is supported.")
+            return
+        names = {entry["name"].casefold() for entry in thresholds}
+        number = 1
+        while f"r{number}" in names:
+            number += 1
+        threshold = default_care_area_state()["thresholds"][0]
+        threshold["name"] = f"R{number}"
+        thresholds.append(threshold)
+        self.state["expansion_order"].append(threshold["name"])
+        self._changed("Threshold created.")
+        self.thresholds.setCurrentCell(len(thresholds) - 1, 0)
+        self.thresholds.setFocus()
+
+    def _threshold_name_changed(self, item):
+        if not self._loading and item.row() >= 0:
+            self._update_threshold(item.row(), {"name": item.text()})
 
     def _edit_threshold(self):
-        row = max(0, self.thresholds.currentRow())
-        dialog = ThresholdDialog(self.state["thresholds"][row], self)
+        row = self._selected_threshold_row()
+        if row < 0:
+            return
+        dialog = ThresholdDialog(
+            self.state["thresholds"][row], self,
+            region_names=[item["name"] for item in self.state["thresholds"]],
+            sensitivity_state=self.test_parameters.get("sensitivity"),
+            segmentation_state=self.test_parameters.get("segmentation"),
+            feature_vector_version=self.test_parameters["feature_vector_version"],
+        )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            old_name = self.state["thresholds"][row]["name"]
-            new_name = dialog.result_threshold["name"]
-            if new_name != old_name and new_name in {
-                item["name"] for item in self.state["thresholds"]
-            }:
-                QMessageBox.warning(
-                    self,
-                    "Sensitivity",
-                    "Each threshold must have a unique name.",
-                )
-                return
-            for group in self.state["groups"]:
+        if result != QDialog.Accepted or dialog.result_state is None:
+            return
+        self.test_parameters.update(
+            sensitivity=dialog.result_state,
+            segmentation=dialog.result_segmentation_state,
+            feature_vector_version=dialog.result_feature_vector_version,
+        )
+        self._update_threshold(row, dialog.result_threshold)
+
+    def _update_threshold(self, row, changes):
+        thresholds = self.state["thresholds"]
+        old_name = thresholds[row]["name"]
+        name = changes["name"].strip()
+        if not name or name.casefold() == "do not inspect" or any(
+            i != row and entry["name"].casefold() == name.casefold()
+            for i, entry in enumerate(thresholds)
+        ):
+            self._loading = True
+            self.thresholds.item(row, 0).setText(old_name)
+            self._loading = False
+            QMessageBox.warning(self, "Sensitivity", "Enter a unique, non-empty threshold name. Do Not Inspect is reserved.")
+            return
+        if name != old_name:
+            self._replace_threshold_references(old_name, name)
+            remap_sensitivity_region(self.test_parameters, old_name, name)
+            self.state["expansion_order"] = [
+                name if entry == old_name else entry for entry in self.state["expansion_order"]
+            ]
+        thresholds[row].update(changes, name=name)
+        self._changed("Threshold updated.")
+
+    def _replace_threshold_references(self, old_name, new_name):
+        # Undo, Cancel and Paste can restore group snapshots without restoring thresholds.
+        snapshots = [self.state["groups"], *self.canvas.history, *self.canvas.redo_stack]
+        if self.area_edit_snapshot:
+            groups, _, history, redo, *_ = self.area_edit_snapshot
+            snapshots.extend([groups, *history, *redo])
+        if self.group_clipboard:
+            snapshots.append(self.group_clipboard if isinstance(self.group_clipboard, list) else [self.group_clipboard])
+        for groups in snapshots:
+            if isinstance(groups, _CornerMark):
+                continue
+            if isinstance(groups, _FillEdit):
+                groups = groups.groups
+            for group in groups:
                 if group.get("threshold") == old_name:
                     group["threshold"] = new_name
-            self.state["thresholds"][row] = dialog.result_threshold
-            self._changed("Threshold updated.")
 
     def _delete_threshold(self):
-        row = self.thresholds.currentRow()
+        row = self._selected_threshold_row()
         if row <= 0:
             QMessageBox.information(self, "Sensitivity", "The default threshold cannot be deleted.")
             return
         name = self.state["thresholds"][row]["name"]
-        if any(group.get("threshold") == name for group in self.state["groups"]):
+        if self._threshold_in_use(name):
             QMessageBox.warning(self, "Sensitivity", "This threshold is assigned to a Care Area Group.")
             return
         self.state["thresholds"].pop(row)
+        remap_sensitivity_region(self.test_parameters, name, None)
+        self._replace_threshold_references(name, self.state["thresholds"][0]["name"])
         self.state["expansion_order"] = [
             item for item in self.state["expansion_order"] if item != name
         ]
         self._changed("Threshold deleted.")
+        self.thresholds.setCurrentCell(min(row, self.thresholds.rowCount() - 1), 0)
 
     def _set_group_threshold(self, index, value):
-        if 0 <= index < len(self.state["groups"]):
-            self.state["groups"][index]["threshold"] = value
-            self.advanced_groups.item(index, 1).setText(value)
-            self.canvas.update()
-            self.changed = True
+        if self._loading or not 0 <= index < len(self.state["groups"]):
+            return
+        group = self.state["groups"][index]
+        if group.get("kind") == "DCA" or group.get("threshold") == value:
+            return
+        group["threshold"] = value
+        for table in (self.groups, self.advanced_groups):
+            table.cellWidget(index, 1).setCurrentText(value)
+        self.advanced_groups.item(index, 1).setText(value)
+        self._update_threshold_buttons()
+        self.canvas.update()
+        self.changed = True
 
     def update_access(self, issue, aligned):
         self.wafer_aligned = aligned
         if issue:
+            if self.select_die_page is not None:
+                self.select_die_page.reject()
             self.clear_macro_image()
             self.info.setText(issue)
         elif not self.panes.isEnabled():
             self.info.setText(f"{self.view_name} ready.")
         self.panes.setEnabled(not issue)
-        self.acquire_macro_action.setEnabled(not issue and not self.blank_wafer)
-        self.finish_button.setEnabled(not issue)
-        self.overwrite_finish_button.setEnabled(not issue and self.can_overwrite)
+        self.acquire_macro_action.setEnabled(not issue and not self.blank_wafer and self.select_die_page is None)
+        self.finish_button.setEnabled(not issue and not self.area_started)
+        self.overwrite_finish_button.setEnabled(self.finish_button.isEnabled() and self.can_overwrite)
         self.review_button.setEnabled(not issue and aligned and bool(self.review_rows))
 
     def clear_macro_image(self):
@@ -2892,6 +3287,7 @@ class CareAreasDialog(QDialog):
     def _refresh(self):
         self._loading = True
         self.groups.setRowCount(len(self.state["groups"]))
+        self.advanced_groups.setRowCount(len(self.state["groups"]))
         swatches = {}
         for name, color in threshold_colors(self.state).items():
             swatch = QPixmap(10, 16)
@@ -2899,27 +3295,27 @@ class CareAreasDialog(QDialog):
             swatches[name] = QIcon(swatch)
         readonly = Qt.ItemIsEnabled | Qt.ItemIsSelectable
         for row, group in enumerate(self.state["groups"]):
-            name = QTableWidgetItem(group["name"])
-            name.setToolTip(group["name"])
-            self.groups.setItem(row, 0, name)
-            threshold = QComboBox()
-            threshold.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            threshold.view().setMinimumWidth(142)
-            for label, icon in swatches.items():
-                threshold.addItem(icon, label)
-            assigned = group.get("threshold") or threshold.itemText(0)
-            if group.get("kind") == "DCA":
-                assigned = "Do Not Inspect"
-                threshold.setEnabled(False)
-            if assigned not in swatches:
-                threshold.addItem(assigned)
-            threshold.setCurrentText(assigned)
-            threshold.setToolTip(assigned)
-            threshold.currentTextChanged.connect(threshold.setToolTip)
-            threshold.currentTextChanged.connect(
-                lambda value, index=row: self._set_group_threshold(index, value)
-            )
-            self.groups.setCellWidget(row, 1, threshold)
+            is_dca = group.get("kind") == "DCA"
+            assigned = "Do Not Inspect" if is_dca else group.get("threshold") or next(iter(swatches))
+            for table in (self.groups, self.advanced_groups):
+                name = QTableWidgetItem(group["name"])
+                name.setToolTip(group["name"])
+                table.setItem(row, 0, name)
+                threshold = QComboBox()
+                threshold.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                threshold.view().setMinimumWidth(142)
+                for label, icon in swatches.items():
+                    threshold.addItem(icon, label)
+                if assigned not in swatches:
+                    threshold.addItem(assigned)
+                threshold.setEnabled(not is_dca)
+                threshold.setCurrentText(assigned)
+                threshold.setToolTip(assigned)
+                threshold.currentTextChanged.connect(threshold.setToolTip)
+                threshold.currentTextChanged.connect(
+                    lambda value, index=row: self._set_group_threshold(index, value)
+                )
+                table.setCellWidget(row, 1, threshold)
             code, status_text = care_area_status(group, self.state)
             status = QTableWidgetItem(code)
             status.setFlags(readonly)
@@ -2940,27 +3336,32 @@ class CareAreasDialog(QDialog):
             self.groups.setItem(row, 6, count)
             for column in (2, 4, 6):
                 self.groups.item(row, column).setTextAlignment(Qt.AlignCenter)
-        self.advanced_groups.setRowCount(len(self.state["groups"]))
-        for row, group in enumerate(self.state["groups"]):
-            self.advanced_groups.setItem(row, 0, QTableWidgetItem(group["name"]))
-            assigned = QTableWidgetItem(self.groups.cellWidget(row, 1).currentText())
-            assigned.setFlags(readonly)
-            self.advanced_groups.setItem(row, 1, assigned)
+            # Keep the underlying item readable for keyboard navigation and accessibility.
+            threshold_item = QTableWidgetItem(assigned)
+            threshold_item.setFlags(readonly)
+            self.advanced_groups.setItem(row, 1, threshold_item)
             pda = QComboBox()
+            pda.setToolTip("Include or exclude this group in Pixel Design Align (PDA) for this test.")
             pda.addItems(["Include", "Exclude"])
             pda.setCurrentText("Include" if group.get("pda_care_area", False) else "Exclude")
             pda.currentTextChanged.connect(
                 lambda value, index=row: self._set_group_pda(index, value)
             )
             self.advanced_groups.setCellWidget(row, 2, pda)
-        self._loading = False
         self.thresholds.setRowCount(len(self.state["thresholds"]))
         for row, threshold in enumerate(self.state["thresholds"]):
-            self.thresholds.setItem(row, 0, QTableWidgetItem(swatches[threshold["name"]], threshold["name"]))
-            self.thresholds.setItem(row, 1, QTableWidgetItem(threshold.get("algorithm", "HLAT")))
-            self.thresholds.setItem(
-                row, 2, QTableWidgetItem(f"{float(threshold.get('threshold', 0)):g}")
-            )
+            item = self.thresholds.item(row, 0)
+            if item is None:
+                item = QTableWidgetItem()
+                self.thresholds.setItem(row, 0, item)
+            item.setText(threshold["name"])
+            item.setIcon(swatches[threshold["name"]])
+            item.setToolTip(f"{threshold['name']} — {threshold.get('algorithm', 'HLAT')} "
+                            f"({float(threshold.get('threshold', 0)):g})")
+        if self.thresholds.currentRow() < 0:
+            self.thresholds.setCurrentCell(0, 0)
+        self._loading = False
+        self._update_threshold_buttons()
         if 0 <= self.active_group < self.groups.rowCount():
             self.groups.selectRow(self.active_group)
             self._sync_group_tab(self.group_tabs.currentIndex())
@@ -3251,12 +3652,15 @@ class CareAreaCanvas(QWidget):
         return (f"{wafer}\nDie index: ({col}, {row})\n"
                 f"Die position: X {x:.2f} µm, Y {h - y:.2f} µm")
 
-    def set_stage_position(self, x, y):
+    def set_stage_position(self, x, y, *, notify=True):
         self.stage_position = (
             max(0.0, min(1.0, float(x))),
             max(0.0, min(1.0, float(y))),
         )
-        if self.on_stage_moved:
+        if self.drawing_enabled and not QRectF(self.contentsRect()).contains(*self._to_view(*self.stage_position)):
+            self.view_center = self.stage_position
+            self.sync_scrollbars()
+        if notify and self.on_stage_moved:
             self.on_stage_moved(self.stage_position)
         self.update()
         return self.stage_position
@@ -3425,7 +3829,7 @@ class CareAreaCanvas(QWidget):
                 self._tape_anchor = None
             self.setMouseTracking(starting)
             return
-        if event.modifiers() & Qt.ShiftModifier:
+        if event.modifiers() & Qt.ShiftModifier or self.first_corner is not None:
             self.set_stage_position(*position)
             return
         # Delay selection until release so dragging across a group only zooms.
@@ -3474,9 +3878,9 @@ class CareAreaCanvas(QWidget):
         x2, y2 = self._to_view(*end_position)
         start_position = self._from_view(x1, y1)
         if abs(x2 - x1) < 6 or abs(y2 - y1) < 6:
+            self.set_stage_position(*end_position)
             return
-        self.history.append(deepcopy(self.state["groups"]))
-        self.redo_stack.clear()
+        self.set_stage_position(*end_position)
         self.on_added([
             min(start_position[0], end_position[0]),
             min(start_position[1], end_position[1]),
@@ -3484,21 +3888,32 @@ class CareAreaCanvas(QWidget):
             abs(end_position[1] - start_position[1]),
         ], start_position)
 
+    @property
+    def first_corner(self):
+        if self.history and isinstance(self.history[-1], _CornerMark):
+            return self.history[-1].position
+        return None
+
+    def _restore_edit(self, source, target):
+        if not source:
+            return False
+        entry = source.pop()
+        if isinstance(entry, _CornerMark):
+            target.append(entry)
+        elif isinstance(entry, _FillEdit):
+            self.state["groups"], entry.groups = entry.groups, self.state["groups"]
+            target.append(entry)
+        else:
+            target.append(deepcopy(self.state["groups"]))
+            self.state["groups"] = entry
+        self.update()
+        return True
+
     def undo(self):
-        if self.history:
-            self.redo_stack.append(deepcopy(self.state["groups"]))
-            self.state["groups"] = self.history.pop()
-            self.update()
-            return True
-        return False
+        return self._restore_edit(self.history, self.redo_stack)
 
     def redo(self):
-        if self.redo_stack:
-            self.history.append(deepcopy(self.state["groups"]))
-            self.state["groups"] = self.redo_stack.pop()
-            self.update()
-            return True
-        return False
+        return self._restore_edit(self.redo_stack, self.history)
 
     def _visible_groups(self):
         if self.show_care_areas:
@@ -3558,24 +3973,22 @@ class CareAreaCanvas(QWidget):
             colors = threshold_colors(self.state)
             for index, group in reversed(list(self._visible_groups())):
                 color = QColor(colors.get(group.get("threshold"), GROUP_COLORS[0]))
-                painter.setPen(
-                    QPen(
-                        color,
-                        3 if index == self.active_group else 1,
-                    )
-                )
+                current = index == self.active_group
+                painter.setPen(QPen(QColor("#232323") if current else color, 1))
                 for area in group.get("areas", []):
                     excluded = excluded_group(group) or "DCA" in area[4:]
                     painter.setBrush(QBrush(color, Qt.BDiagPattern if excluded else Qt.SolidPattern))
                     x, y, width, height = area[:4]
                     left, top = self._to_view(x, y)
                     right, bottom = self._to_view(x + width, y + height)
-                    painter.drawRect(
-                        int(left),
-                        int(top),
-                        max(1, int(right - left)),
-                        max(1, int(bottom - top)),
-                    )
+                    rect = QRectF(left, top, max(1, right - left), max(1, bottom - top))
+                    if "DCA" in area[4:]:
+                        painter.fillRect(rect, QColor("#353c42"))
+                        painter.setBrush(QBrush(QColor("#afb9bf"), Qt.BDiagPattern))
+                    elif current and not excluded:
+                        painter.fillRect(rect, color)
+                        painter.setBrush(QBrush(QColor("#ffffff"), Qt.FDiagPattern))
+                    painter.drawRect(rect)
             for area in self.derived_preview if self.show_care_areas else ():
                 x, y, width, height = [float(value) for value in area[:4]]
                 left, top = self._to_view(x, y)
@@ -3623,6 +4036,11 @@ class CareAreaCanvas(QWidget):
                     else:
                         painter.drawLine(cx - 5, cy, cx + 5, cy)
                         painter.drawLine(cx, cy - 5, cx, cy + 5)
+            if self.first_corner is not None:
+                x, y = map(round, self._to_view(*self.first_corner))
+                painter.setPen(QPen(QColor("#143aff"), 2))
+                painter.drawLine(x - 6, y, x + 6, y)
+                painter.drawLine(x, y - 6, x, y + 6)
             if self.stage_position is not None or self.state.get("coordinate_space") != "wafer":
                 x, y = self._to_view(*(self.stage_position or (0.5, 0.5)))
                 x = int(x)
@@ -3665,17 +4083,32 @@ class CareAreaCanvas(QWidget):
             painter.end()
 
 
-class ThresholdDialog(QDialog):
-    def __init__(self, threshold, parent=None):
-        super().__init__(parent)
+class ThresholdDialog(SensitivityDialog):
+    """Full Test sensitivity editor with the selected Care Area's threshold details."""
+
+    def __init__(
+        self, threshold, parent=None, *, region_names=None, sensitivity_state=None,
+        segmentation_state=None, feature_vector_version="3.0A",
+    ):
+        selected_name = threshold.get("name", "Threshold")
+        super().__init__(
+            sensitivity_state, region_names or [selected_name], parent,
+            feature_vector_version=feature_vector_version,
+            segmentation_state=segmentation_state,
+        )
+        self._select_region(selected_name)
+        self.other_names = {name.casefold() for name in self.state["regions"] if name != selected_name}
         self.result_threshold = None
-        self.setWindowTitle("Sensitivity Parameters")
-        self.setFixedSize(500, 360)
-        layout = QGridLayout(self)
-        self.name = QLineEdit(threshold.get("name", "Threshold"))
-        self.algorithm = QComboBox()
-        self.algorithm.addItems(["HLAT", "NanoPoint", "MDS", "BHLAT", "SLAT"])
-        self.algorithm.setCurrentText(threshold.get("algorithm", "HLAT"))
+        details = QWidget()
+        layout = QGridLayout(details)
+        layout.setColumnStretch(4, 1)
+        layout.setRowStretch(6, 1)
+        layout.addWidget(QLabel(f"Care Area threshold settings for {selected_name}"), 0, 0, 1, 4)
+        self.name = QLineEdit(selected_name)
+        self.name.setMinimumWidth(260)
+        self.threshold_algorithm = QComboBox()
+        self.threshold_algorithm.addItems(["HLAT", "NanoPoint", "MDS", "BHLAT", "SLAT"])
+        self.threshold_algorithm.setCurrentText(threshold.get("algorithm", "HLAT"))
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.0, 1000.0)
         self.threshold.setValue(float(threshold.get("threshold", 45.0)))
@@ -3685,33 +4118,34 @@ class ThresholdDialog(QDialog):
         self.minimum_size.setValue(float(threshold.get("minimum_size", 0.12)))
         rows = [
             ("Threshold Name:", self.name),
-            ("Selected Algorithm:", self.algorithm),
+            ("Selected Algorithm:", self.threshold_algorithm),
             ("Detection Threshold:", self.threshold),
             ("Minimum Defect Size:", self.minimum_size),
         ]
-        for row, (label, control) in enumerate(rows):
+        for row, (label, control) in enumerate(rows, start=1):
             layout.addWidget(QLabel(label), row, 0)
             layout.addWidget(control, row, 1, 1, 3)
-        layout.addWidget(QLabel("Channels:"), 4, 0)
+        layout.addWidget(QLabel("Channels:"), 5, 0)
         selected = threshold.get("channels", [1, 2, 3])
         self.channels = []
         for index in range(3):
             check = QCheckBox(str(index + 1))
             check.setChecked(index + 1 in selected)
             self.channels.append(check)
-            layout.addWidget(check, 4, index + 1)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self._accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(ok, 6, 2)
-        layout.addWidget(cancel, 6, 3)
+            layout.addWidget(check, 5, index + 1)
+        self.details_tab = self.tabs.addTab(details, "Care Area Threshold")
+        self.tabs.setCurrentIndex(1)
+
+    def _finish(self):
+        self._accept()
 
     def _accept(self):
         channels = [
             index + 1 for index, check in enumerate(self.channels) if check.isChecked()
         ]
-        if not self.name.text().strip() or not channels:
+        name = self.name.text().strip()
+        if not name or name.casefold() in self.other_names | {"do not inspect"} or not channels:
+            self.tabs.setCurrentIndex(self.details_tab)
             QMessageBox.warning(
                 self,
                 "Sensitivity",
@@ -3719,13 +4153,13 @@ class ThresholdDialog(QDialog):
             )
             return
         self.result_threshold = {
-            "name": self.name.text().strip(),
-            "algorithm": self.algorithm.currentText(),
+            "name": name,
+            "algorithm": self.threshold_algorithm.currentText(),
             "channels": channels,
             "minimum_size": self.minimum_size.value(),
             "threshold": self.threshold.value(),
         }
-        self.accept()
+        super()._finish()
 
 
 class GrowShrinkCareAreaDialog(QDialog):
@@ -3989,49 +4423,73 @@ class CopyFillDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Copy-Fill Settings")
-        self.setFixedSize(420, 270)
+        self.die_size = parent.state["die_size_um"] if parent else default_care_area_state()["die_size_um"]
         layout = QGridLayout(self)
-        self.rows = QSpinBox()
-        self.rows.setRange(1, 20)
-        self.rows.setValue(3)
-        self.columns = QSpinBox()
-        self.columns.setRange(1, 20)
-        self.columns.setValue(3)
-        self.gap_x = QDoubleSpinBox()
-        self.gap_x.setRange(0.0, 0.5)
-        self.gap_x.setSingleStep(0.01)
-        self.gap_y = QDoubleSpinBox()
-        self.gap_y.setRange(0.0, 0.5)
-        self.gap_y.setSingleStep(0.01)
-        rows = [
-            ("Rows:", self.rows),
-            ("Columns:", self.columns),
-            ("Gap X:", self.gap_x),
-            ("Gap Y:", self.gap_y),
-        ]
-        for row, (label, control) in enumerate(rows):
-            layout.addWidget(QLabel(label), row, 0)
-            layout.addWidget(control, row, 1)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self.accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(ok, 5, 0)
-        layout.addWidget(cancel, 5, 1)
+        layout.setContentsMargins(30, 22, 24, 18)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(7)
+        self.default_mode = QRadioButton("Default")
+        self.count_mode = QRadioButton("Specify number of Rows/Columns")
+        self.gap_mode = QRadioButton("Specify Gap Between Care Areas")
+        for row, option in ((0, self.default_mode), (2, self.count_mode), (6, self.gap_mode)):
+            layout.addWidget(option, row, 0, 1, 4)
+        self.rows, self.columns = QSpinBox(), QSpinBox()
+        self.gap_x, self.gap_y = QDoubleSpinBox(), QDoubleSpinBox()
+        for count in (self.rows, self.columns):
+            count.setRange(1, 10000)
+        self.rows.setValue(2)
+        for gap, size in zip((self.gap_x, self.gap_y), self.die_size):
+            gap.setDecimals(3)
+            gap.setRange(0.0, size)
+            gap.setSingleStep(.001)
+        for row, label, field, mode in (
+            (3, "Row:", self.rows, self.count_mode),
+            (4, "Column:", self.columns, self.count_mode),
+            (7, "X:", self.gap_x, self.gap_mode),
+            (8, "Y:", self.gap_y, self.gap_mode),
+        ):
+            field.setAccessibleName(label.rstrip(":"))
+            field.setMinimumWidth(120)
+            field.setEnabled(False)
+            mode.toggled.connect(field.setEnabled)
+            layout.addWidget(QLabel(label), row, 0, Qt.AlignRight | Qt.AlignVCenter)
+            layout.addWidget(field, row, 1)
+            if mode is self.gap_mode:
+                layout.addWidget(QLabel("µm"), row, 2)
+        self.default_mode.setChecked(True)
+        for row in (1, 5, 9):
+            layout.setRowMinimumHeight(row, 12)
+        layout.setColumnMinimumWidth(0, 105)
+        layout.setColumnStretch(3, 1)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(12)
+        buttons.addStretch()
+        self.ok_button = QPushButton("OK")
+        self.cancel_button = QPushButton("Cancel")
+        self.ok_button.setDefault(True)
+        self.ok_button.clicked.connect(self.accept)
+        self.cancel_button.clicked.connect(self.reject)
+        for button in (self.ok_button, self.cancel_button):
+            button.setMinimumSize(94, 30)
+            buttons.addWidget(button)
+        layout.addLayout(buttons, 10, 0, 1, 4)
+        self.resize(395, 386)
 
     def configuration(self):
-        return {
-            "rows": self.rows.value(),
-            "columns": self.columns.value(),
-            "gap_x": self.gap_x.value(),
-            "gap_y": self.gap_y.value(),
-        }
+        if self.count_mode.isChecked():
+            return {"mode": "counts", "rows": self.rows.value(), "columns": self.columns.value()}
+        if self.gap_mode.isChecked():
+            return {"mode": "gap", "gap_x": self.gap_x.value() / self.die_size[0],
+                    "gap_y": self.gap_y.value() / self.die_size[1]}
+        return {"mode": "default"}
 
     def set_configuration(self, configuration):
-        self.rows.setValue(int(configuration.get("rows", 3)))
-        self.columns.setValue(int(configuration.get("columns", 3)))
-        self.gap_x.setValue(float(configuration.get("gap_x", 0.0)))
-        self.gap_y.setValue(float(configuration.get("gap_y", 0.0)))
+        self.rows.setValue(configuration.get("rows", 2))
+        self.columns.setValue(configuration.get("columns", 1))
+        self.gap_x.setValue(configuration.get("gap_x", 0) * self.die_size[0])
+        self.gap_y.setValue(configuration.get("gap_y", 0) * self.die_size[1])
+        modes = {"counts": self.count_mode, "gap": self.gap_mode}
+        modes.get(configuration.get("mode"), self.default_mode).setChecked(True)
 
 
 class CareAreaImportDialog(QDialog):
@@ -5289,7 +5747,7 @@ class CareAreaOptionsDialog(QDialog):
             ("MacroView opacity:", self.opacity),
         ]
         for row, (label, control) in enumerate(rows):
-            if section and row not in ((0, 1) if section == "Select Die" else (2, 3)):
+            if section and row not in (2, 3):
                 continue
             layout.addWidget(QLabel(label), row, 0)
             layout.addWidget(control, row, 1)

@@ -3753,6 +3753,10 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(care.state["groups"][0]["kind"], "CA")
         self.assertTrue(care.canvas.drawing_enabled)
         self.assertTrue(all(not button.isEnabled() for button in care.group_buttons.values()))
+        self.assertFalse(care.finish_area_button.isEnabled())
+        care.start_area_button.click()
+        care.canvas.set_stage_position(.6, .6)
+        care.start_area_button.click()
         care.finish_area_button.click()
         care.group_buttons["Copy"].click()
         self.assertTrue(care.group_buttons["Paste"].isEnabled())
@@ -3902,7 +3906,8 @@ class WaferSetupTests(unittest.TestCase):
 
         editor.done_button.click()
         self.assertIsNone(dialog.grow_shrink_editor)
-        self.assertTrue(dialog.edit_care_area_panel.isVisibleTo(dialog))
+        self.assertFalse(dialog.area_started)
+        self.assertFalse(dialog.edit_care_area_panel.isVisibleTo(dialog))
         self.assertFalse(dialog.workflow_help.isVisible())
         self.assertTrue(dialog.finish_button.isEnabled())
         self.assertTrue(dialog.cancel_button.isEnabled())
@@ -4029,19 +4034,21 @@ class WaferSetupTests(unittest.TestCase):
         preview.resize(400, 240)
         width = preview.width()
         height = preview.height()
+        # The square image is centered, with side margins in a landscape pane.
+        margin = (width - height) // 2
 
         self.assertEqual(
             preview._region_view_rect([0.25, 0.25, 0.5, 0.5]),
-            (int(width * 0.375), int(height * 0.375), int(width * 0.25), int(height * 0.25)),
+            (margin + int(height * 0.375), int(height * 0.375), int(height * 0.25), int(height * 0.25)),
         )
-        self.assertEqual(preview._view_to_normalized(width * 0.375, height * 0.375), (0.25, 0.25))
+        self.assertEqual(preview._view_to_normalized(margin + height * 0.375, height * 0.375), (0.25, 0.25))
 
         dialog.state["zoom"] = 200
         self.assertEqual(
             preview._region_view_rect([0.25, 0.25, 0.5, 0.5]),
-            (0, 0, width, height),
+            (margin, 0, height, height),
         )
-        self.assertEqual(preview._view_to_normalized(0, 0), (0.25, 0.25))
+        self.assertEqual(preview._view_to_normalized(margin, 0), (0.25, 0.25))
 
     def test_nanopoint_sem_mode_and_blink_are_cleaned_up_on_close(self):
         original = {
@@ -4098,12 +4105,13 @@ class WaferSetupTests(unittest.TestCase):
         result_state = deepcopy(setup.tests[0]["nano_point_templates"])
         result_state["defect_source"] = "demo.klarf"
 
-        with patch(
-            "puma_ui.modules.inspection_tests.dialog.NanoPointImageTemplatesDialog"
-        ) as dialog_type:
-            dialog_type.return_value.exec.return_value = QDialog.Accepted
-            dialog_type.return_value.result_state = result_state
-            setup._nanopoint_templates()
+        setup._nanopoint_templates()
+        dialog = setup.nanopoint_page
+        self.assertIs(setup.pages.currentWidget(), dialog)
+        self.assertFalse(dialog.isWindow())
+        dialog.state["defect_source"] = "demo.klarf"
+        dialog.finish_button.click()
+        self.assertIs(setup.pages.currentWidget(), setup.summary_page)
 
         self.assertEqual(setup.tests[0]["nano_point_templates"], result_state)
         self.assertEqual(setup.tests[0]["care_areas"], care_before)
@@ -4255,20 +4263,44 @@ class WaferSetupTests(unittest.TestCase):
     def test_copy_fill_preserves_embedded_dont_care_area_semantics(self):
         dialog = CareAreasDialog()
         dialog._new_group("CA")
-        dialog.start_dca.setChecked(True)
-        dialog._area_added([0.1, 0.1, 0.1, 0.1])
+        dialog._area_added([0.1, 0.1, 0.2, 0.2])
         fill = CopyFillDialog()
+        fill.count_mode.setChecked(True)
         fill.rows.setValue(2)
         fill.columns.setValue(2)
 
         with patch.object(fill, "exec", return_value=QDialog.Accepted), patch(
             "puma_ui.modules.inspection_tests.care_areas.CopyFillDialog", return_value=fill
         ):
-            dialog._fill()
-
+            dialog._fill_settings()
+        dialog.canvas.set_stage_position(.7, .7)
+        dialog._fill()
+        original = deepcopy(dialog.state["groups"][0]["areas"])
+        self.assertEqual(len(original), 4)
+        dialog.start_dca.setChecked(True)
+        self.assertFalse(dialog.fill_button.isEnabled())
+        for x, y in ((.52, .53), (.6, .6)):
+            dialog.canvas.set_stage_position(x, y)
+            dialog.start_area_button.click()
+            dialog.canvas.set_stage_position(x + .04, y + .05)
+            dialog.start_area_button.click()
+        dialog.fill_button.click()
         areas = dialog.state["groups"][0]["areas"]
-        self.assertEqual(len(areas), 4)
-        self.assertTrue(all(area[4] == "DCA" for area in areas))
+        self.assertEqual(areas[:4], original)
+        self.assertEqual(len(areas), 12)
+        expected = {(round(x + dx, 6), round(y + dy, 6))
+                    for x, y, *_ in original for dx, dy in ((.02, .03), (.1, .1))}
+        self.assertEqual({(round(a[0], 6), round(a[1], 6)) for a in areas[4:]}, expected)
+        self.assertTrue(all(a[4:] == ["DCA"] for a in areas[4:]))
+        dialog.fill_button.click()
+        self.assertEqual(len(areas), 12)
+        dialog.undo_area_button.click()
+        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 6)
+        dialog.redo_area_button.click()
+        self.assertEqual(dialog.state["groups"][0]["areas"], areas)
+        dialog.finish_area_button.click()
+        dialog.finish_button.click()
+        self.assertEqual(dialog.result_state["groups"][0]["areas"], areas)
 
     def test_no_fill_is_enabled_only_for_the_most_recent_fill_result(self):
         dialog = CareAreasDialog()
@@ -4278,25 +4310,47 @@ class WaferSetupTests(unittest.TestCase):
         self.assertFalse(dialog.no_fill_button.isEnabled())
 
         dialog.fill_configuration = {
+            "mode": "counts",
             "rows": 3,
             "columns": 3,
             "gap_x": 0.04,
             "gap_y": 0.04,
         }
+        dialog.canvas.set_stage_position(.85, .85)
         dialog._fill()
-        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 9)
+        # The two previously drawn rectangles are independent of the 3 × 3 fill.
+        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 11)
         self.assertTrue(dialog.no_fill_button.isEnabled())
+        areas = deepcopy(dialog.state["groups"][0]["areas"])
+        dialog.no_fill_button.click()
+        self.assertEqual(dialog.state["groups"][0]["areas"], areas[:2] + [areas[2], areas[-1]])
+
+    def test_no_fill_two_sites_does_not_add_empty_undo_step(self):
+        dialog = CareAreasDialog()
+        dialog._new_group("CA")
+        dialog._area_added([.1, .1, .1, .1])
+        dialog.fill_configuration = {"mode": "counts", "rows": 2, "columns": 1}
+        dialog.canvas.set_stage_position(.2, .5)
+        dialog._fill()
+        self.assertTrue(dialog.no_fill_button.isEnabled())
+        dialog.no_fill_button.click()
+        self.assertFalse(dialog.no_fill_button.isEnabled())
+        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 2)
+        dialog.undo_area_button.click()
+        self.assertEqual(len(dialog.state["groups"][0]["areas"]), 1)
 
     def test_no_fill_keeps_geometric_endpoints_and_supports_undo_redo(self):
         dialog = CareAreasDialog()
         dialog._new_group("CA")
         dialog._area_added([0.1, 0.12, 0.08, 0.06])
         dialog.fill_configuration = {
+            "mode": "counts",
             "rows": 3,
             "columns": 4,
             "gap_x": 0.03,
             "gap_y": 0.04,
         }
+        dialog.canvas.set_stage_position(.6, .6)
         dialog._fill()
         generated = deepcopy(dialog.state["groups"][0]["areas"])
         expected = [

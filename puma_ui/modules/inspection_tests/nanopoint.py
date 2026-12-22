@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 
 from ...qt_compat import (
     QAbstractItemView,
+    QBrush,
     QCheckBox,
     QColor,
     QComboBox,
@@ -16,6 +18,7 @@ from ...qt_compat import (
     QHBoxLayout,
     QHeaderView,
     QIcon,
+    QImage,
     QLabel,
     QLineEdit,
     QMenu,
@@ -24,23 +27,39 @@ from ...qt_compat import (
     QPen,
     QPixmap,
     QPushButton,
+    QRectF,
+    QScrollArea,
     QSlider,
     QSize,
     QSplitter,
+    QStackedWidget,
     QSpinBox,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTimer,
+    QToolButton,
+    QTransform,
     Qt,
     QVBoxLayout,
     QWidget,
 )
 
-from .care_areas import SetupReviewDefectsDialog
+from .nanopoint_search import (
+    centered_box, difference_image, display_image, grab_die_patch, measure_wafer, patch_images, pixel_box, search_template,
+)
 
 
 MAX_NANOPOINT_TARGETS = 30
+FLIP_BUTTONS = {"Flip H": "Horizontal", "Flip V": "Vertical", "Flip Both": "Both"}
+IMAGE_MODES = ("Test", "Reference", "Difference")
+BOX_COLORS = {"care_area": "#ffe000", "noise_box": "#ef3636", "poi_box": "#10a345", "sem": "#2858ff"}
+
+
+def _preview_axes(template):
+    variants = template.get("flips") or []
+    direction = variants[-1] if variants else None
+    return direction in ("Horizontal", "Both"), direction in ("Vertical", "Both")
 
 
 def nanopoint_tool_icon(name):
@@ -48,7 +67,41 @@ def nanopoint_tool_icon(name):
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
     painter.setPen(QPen(QColor("#57554f"), 1))
-    if name == "Mark":
+    if name in ("Search POI", "Finish", "Cancel", "Information"):
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = {"Cancel": "#c93327", "Information": "#2259ad"}.get(name, "#258c30")
+        painter.setPen(QPen(QColor(color), 1))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(2, 2, 22, 22)
+        painter.setPen(QPen(QColor("white"), 2))
+        if name == "Finish":
+            painter.drawLine(7, 13, 11, 17)
+            painter.drawLine(11, 17, 19, 8)
+        elif name == "Cancel":
+            painter.drawLine(8, 8, 18, 18)
+            painter.drawLine(8, 18, 18, 8)
+        elif name == "Information":
+            painter.drawLine(13, 7, 13, 8)
+            painter.drawLine(13, 11, 13, 19)
+        else:
+            for x in range(9):
+                painter.drawLine(10 + x, 8 + x * 5 // 8, 10 + x, 18 - x * 5 // 8)
+    elif name == "Reference Die":
+        painter.setBrush(QColor("#f9f9f6"))
+        painter.drawEllipse(2, 2, 22, 22)
+        painter.setPen(QColor("#bcbeb9"))
+        for x in (7, 11, 15, 19):
+            painter.drawLine(x, 6, x, 20)
+            painter.drawLine(6, x, 20, x)
+        painter.fillRect(11, 11, 5, 5, QColor("#37ab39"))
+    elif name == "Grab Images":
+        painter.setBrush(QColor("#babbb9"))
+        painter.drawRect(6, 4, 8, 5)
+        painter.drawRect(2, 7, 22, 15)
+        painter.setBrush(QColor("#444752"))
+        painter.drawEllipse(8, 9, 10, 10)
+        painter.fillRect(11, 11, 3, 3, QColor("#e6f2fe"))
+    elif name == "Mark":
         painter.setBrush(QColor("#e7efec"))
         painter.drawRect(3, 3, 18, 19)
         painter.setBrush(QColor("#56bcae"))
@@ -74,19 +127,61 @@ def nanopoint_tool_icon(name):
         painter.setPen(QPen(QColor("#ffffff"), 2))
         painter.drawLine(14, 16, 21, 16)
     elif name.startswith("Flip"):
-        painter.setPen(QPen(QColor("#bd6b73"), 2))
-        if name in {"Flip H", "Flip Both"}:
-            painter.drawLine(4, 13, 22, 13)
-            painter.drawLine(4, 13, 8, 9)
-            painter.drawLine(4, 13, 8, 17)
-            painter.drawLine(22, 13, 18, 9)
-            painter.drawLine(22, 13, 18, 17)
-        if name in {"Flip V", "Flip Both"}:
-            painter.drawLine(13, 4, 13, 22)
-            painter.drawLine(13, 4, 9, 8)
-            painter.drawLine(13, 4, 17, 8)
-            painter.drawLine(13, 22, 9, 18)
-            painter.drawLine(13, 22, 17, 18)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(13, 13)
+        if name == "Flip V":
+            painter.rotate(90)
+        painter.setPen(QPen(QColor("#c04c4e"), 1, Qt.DashLine))
+        if name == "Flip Both":
+            painter.drawLine(-10, 10, 10, -10)
+        else:
+            painter.drawLine(0, -12, 0, 12)
+        painter.setPen(QPen(QColor("#494944"), 3))
+        for sign in (-1, 1):
+            y = -sign if name == "Flip Both" else 1
+            painter.drawLine(sign * 10, -8 * y, sign * 5, -4 * y)
+            painter.drawLine(sign * 5, -4 * y, sign * 5, 8 * y)
+    elif name.startswith("Zoom"):
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#bb7341"), 4))
+        painter.drawLine(4, 22, 11, 15)
+        painter.setPen(QPen(QColor("#3b729e"), 1))
+        painter.setBrush(QColor("#bde5fa"))
+        painter.drawEllipse(8, 2, 16, 16)
+        painter.setPen(QPen(QColor("#205987"), 2))
+        if name == "Zoom to Fit":
+            painter.drawRect(12, 6, 8, 8)
+        else:
+            painter.drawLine(12, 10, 20, 10)
+            if name == "Zoom In":
+                painter.drawLine(16, 6, 16, 14)
+    elif name == "Magnifier":
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#404b57"), 2))
+        painter.setBrush(QColor("#e1effb"))
+        for x in (3, 15):
+            painter.drawLine(x + 7, 14, x + 3, 5)
+            painter.drawEllipse(x, 11, 8, 9)
+        painter.drawLine(11, 14, 15, 14)
+    elif name == "Magnifier Grid":
+        painter.setPen(QPen(QColor("#385c82"), 1))
+        painter.fillRect(4, 4, 18, 18, QColor("#e2eaf5"))
+        for i in range(4, 23, 6):
+            painter.drawLine(i, 4, i, 22)
+            painter.drawLine(4, i, 22, i)
+    elif name == "Blink":
+        painter.fillRect(4, 2, 18, 22, QColor("#333333"))
+        for y in (4, 14):
+            painter.fillRect(8, y, 10, 8, QColor("#edefed"))
+        for y in range(4, 23, 4):
+            for x in (5, 19):
+                painter.fillRect(x, y, 2, 2, QColor("#fefefe"))
+    elif name == "Draw CA":
+        painter.fillRect(2, 4, 22, 18, QColor("#555555"))
+        painter.setPen(QPen(QColor(BOX_COLORS["care_area"]), 2))
+        painter.drawRect(7, 8, 12, 10)
+        painter.drawLine(3, 13, 10, 13)
+        painter.drawLine(16, 13, 23, 13)
     elif name == "Edit Box":
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(QColor("#ee2721"), 2, Qt.DashLine))
@@ -103,19 +198,17 @@ def nanopoint_tool_icon(name):
     return QIcon(pixmap)
 
 
-def nanopoint_thumbnail_icon(has_sem=False):
-    pixmap = QPixmap(68, 30)
-    pixmap.fill(QColor("#080a0b"))
+def nanopoint_thumbnail_icon(template):
+    pixmap = QPixmap(100, 48)
+    pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
-    painter.setPen(QPen(QColor("#e5e8e6"), 1))
-    for left in (2, 36):
-        painter.drawLine(left + 3, 15, left + 29, 15)
-        painter.drawLine(left + 12, 12, left + 19, 12)
-        painter.drawLine(left + 12, 18, left + 19, 18)
-        painter.drawRect(left, 1, 30, 27)
-    if has_sem:
+    for left, image in zip((0, 52), patch_images(template)):
+        thumb = image.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        painter.drawImage(left + (48 - thumb.width()) // 2, (48 - thumb.height()) // 2,
+                          thumb.mirrored(*_preview_axes(template)))
+    if template.get("has_sem_image"):
         painter.setPen(QPen(QColor("#55d88b"), 1))
-        painter.drawRect(48, 8, 10, 14)
+        painter.drawRect(70, 17, 10, 14)
     painter.end()
     return QIcon(pixmap)
 
@@ -136,6 +229,7 @@ def default_nanopoint_state():
         "zoom": 100,
         "mca_size": 5,
         "noise_box_size": 64,
+        "noise_multiplier": 3.0,
         "sem_opacity": 60,
         "show_sem_bounding_box": True,
         "magnifier": False,
@@ -171,9 +265,9 @@ def normalize_nanopoint_state(state):
         sem.update(deepcopy(template.get("sem") or {}))
         template["sem"] = sem
         template["has_sem_image"] = bool(template.get("has_sem_image") or sem.get("path"))
-        template.setdefault("care_area", [0.30, 0.34, 0.40, 0.24])
-        template.setdefault("noise_box", [0.15, 0.15, 0.70, 0.62])
-        template.setdefault("poi_box", [0.47, 0.45, 0.06, 0.08])
+        template.setdefault("care_area", centered_box(result["mca_size"]))
+        template.setdefault("noise_box", centered_box(result["noise_box_size"]))
+        template.setdefault("poi_box", centered_box(63))
     die = result.get("reference_die") or [0, 0]
     result["reference_die"] = [int(die[0]), int(die[1])]
     return result
@@ -269,23 +363,69 @@ def imported_template(number, care_area_names, defect=None):
     sem = default_sem_state()
     sem["path"] = str(defect.get("sem_path") or "")
     return {
-        "name": str(defect.get("name") or f"Target {defect_id}"),
+        "name": str(defect.get("name") or f"Defect_{defect_id}"),
         "confidence": 0.0,
         "uniqueness": 0.0,
         "search_threshold": 0.75,
         "search": True,
-        "class_code": int(defect.get("class_code", defect_id)),
+        "class_code": int(defect.get("class_code") or 0),
         "location": [x, y],
-        "linked_care_area": care_area_names[0] if care_area_names else "",
-        "care_area": [0.30, 0.34, 0.40, 0.24],
-        "noise_box": [0.15, 0.15, 0.70, 0.62],
-        "poi_box": [0.47, 0.45, 0.06, 0.08],
+        "die_pixel": defect.get("die_pixel"),
+        "linked_care_area": "",
+        "image_path": str(defect.get("image_path") or ""),
+        "reference_path": str(defect.get("reference_path") or ""),
+        "golden_path": str(defect.get("golden_path") or ""),
+        "care_area": centered_box(5),
+        "noise_box": centered_box(64),
+        "poi_box": centered_box(63),
         "flips": [],
         "source_defect_id": defect_id,
         "has_patch_images": bool(defect.get("has_image", defect.get("image_path"))),
         "has_sem_image": bool(sem["path"] or defect.get("has_sem_image")),
         "sem": sem,
     }
+
+
+class TemplatesGrid(QTableWidget):
+    """Keep the image pair in view when the template pane is narrow."""
+
+    def __init__(self):
+        super().__init__(0, 9)
+        self._compact = None
+        self.verticalHeader().hide()
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.setIconSize(QSize(100, 48))
+        self._size_columns()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._size_columns()
+
+    def _size_columns(self):
+        compact = self.viewport().width() < 715
+        if self._compact == compact:
+            return
+        self._compact = compact
+        headers = (
+            ("Name", "Name"),
+            ("Conf." if compact else "Confidence\nScore", "Confidence Score (0–1)"),
+            ("Unique" if compact else "Uniqueness\nScore", "Uniqueness Score (0–1)"),
+            ("Search\nThr." if compact else "Search\nThreshold", "Search Threshold (0.5–1)"),
+            ("Search", "Search"),
+            ("Class\nCode", "Class Code"),
+            ("Location", "Location"),
+            ("Image", "Image"),
+            ("Linked Care Area", "Linked Care Area"),
+        )
+        widths = ((87, 47, 55, 54, 54, 45, 112, 112, 135) if compact
+                  else (110, 81, 82, 70, 54, 46, 148, 112, 135))
+        for column, (label, tooltip) in enumerate(headers):
+            item = QTableWidgetItem(label)
+            item.setToolTip(tooltip)
+            self.setHorizontalHeaderItem(column, item)
+            self.setColumnWidth(column, widths[column])
 
 
 class NanoPointImageTemplatesDialog(QDialog):
@@ -300,12 +440,27 @@ class NanoPointImageTemplatesDialog(QDialog):
         light_trained=False,
         premap_defined=False,
         test_name="Test 1",
+        wafer_map=None,
+        orientation="Down",
+        embedded=False,
         parent=None,
     ):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
         self.state = normalize_nanopoint_state(state)
         self.care_area_names = list(care_area_names or [])
-        self.defect_data = deepcopy(defect_data or {})
+        self.wafer_map = dict(wafer_map or {})
+        self.orientation = orientation
+        self.reference_die_page = None
+        self.recipe_store = getattr(parent.window(), "recipe_store", None) if parent else None
+        self.defect_data = {}
+        if self.state.get("lot_source"):
+            from ...recipe_store import RecipeStore
+            self.recipe_store = self.recipe_store or RecipeStore()
+            self.defect_data = self.recipe_store.get_result(self.state["lot_source"]) or {}
+        elif not self.state.get("file_source") and not self.state.get("source_detached"):
+            self.defect_data = deepcopy(defect_data or {})
         self.wafer_loaded = bool(wafer_loaded)
         self.wafer_aligned = bool(wafer_aligned)
         self.light_trained = bool(light_trained)
@@ -315,42 +470,85 @@ class NanoPointImageTemplatesDialog(QDialog):
             self.state["defect_source"] = str(
                 self.defect_data.get("path") or self.defect_data.get("name") or "Attached Lot Result"
             )
+            for key in ("die_image_path", "die_image_paths"):
+                if self.defect_data.get(key):
+                    self.state[key] = self.defect_data[key]
+        if not self.state["marked_defects"] and not self.state.get("marks_reviewed"):
+            self.state["marked_defects"] = [d for d in self.defect_data.get("defects", []) if d.get("marked")]
         self.result_state = None
         self._loading = False
         self.blink_timer = QTimer(self)
         self.blink_timer.setInterval(600)
         self.blink_timer.timeout.connect(self._blink_step)
+        self.blink_sequence = IMAGE_MODES
+        self._before_sem = "Test"
         self.setWindowTitle("NP Image Templates")
         self.resize(1500, 860)
-        self.setMinimumSize(1120, 680)
+        self.setMinimumSize(760, 450)
         self.setStyleSheet(
             "QDialog { background: #cfcbc2; color: #111111; font-family: 'Segoe UI'; font-size: 9pt; }"
             "QWidget { color: #111111; }"
             "QPushButton { background: #e8e6dd; border: 1px solid #77736b; min-height: 24px; padding: 2px 7px; }"
             "QPushButton:hover { background: #f4f2eb; }"
+            "QPushButton:checked { background: #b4c7e4; border-color: #506b93; }"
             "QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #ffffff; color: #111111; border: 1px solid #8c8982; min-height: 22px; }"
+            "QSpinBox, QDoubleSpinBox, QSpinBox QLineEdit, QDoubleSpinBox QLineEdit { padding: 0px; min-height: 20px; }"
+            "QSpinBox QLineEdit, QDoubleSpinBox QLineEdit { border: none; }"
             "QTableWidget { background: #f4f3ef; color: #111111; gridline-color: #aaa69d; }"
             "QHeaderView::section { background: #dad7cf; color: #111111; border: 1px solid #9a968d; padding: 3px; }"
             "QFrame#npPanel { border: 1px solid #8c8982; background: #ddd9d0; }"
         )
         root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        self.workspace = QSplitter(Qt.Vertical)
+        self.workspace.setChildrenCollapsible(False)
         self.panes = QSplitter(Qt.Horizontal)
-        templates = QWidget()
-        templates.setLayout(self._templates_pane())
-        image = QWidget()
-        image.setLayout(self._image_pane())
-        self.panes.addWidget(templates)
-        self.panes.addWidget(image)
+        self.panes.setChildrenCollapsible(False)
+        for layout in (self._templates_pane(), self._image_pane()):
+            self.panes.addWidget(self._scroll_panel(layout))
         self.panes.setSizes([720, 780])
-        root.addWidget(self.panes, 1)
-        root.addLayout(self._generic_controls())
+        editor = QWidget()
+        editor_layout = QVBoxLayout(editor)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
+        editor_layout.setSpacing(3)
+        editor_layout.addWidget(self.panes, 1)
+        self.information_panel = QLabel()
+        self.information_panel.setObjectName("npPanel")
+        self.information_panel.setMargin(6)
+        self.information_panel.setTextFormat(Qt.PlainText)
+        self.information_panel.setWordWrap(True)
+        self.information_panel.hide()
+        editor_layout.addWidget(self.information_panel)
+        self.workspace.addWidget(editor)
+        toolbar = self._scroll_panel(self._generic_controls())
+        toolbar.setMinimumHeight(69)
+        self.workspace.addWidget(toolbar)
+        self.workspace.setSizes([760, 72])
+        self.workspace.setStretchFactor(0, 1)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.workspace)
+        root.addWidget(self.pages)
         self._refresh()
+
+    @staticmethod
+    def _scroll_panel(layout):
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(4)
+        content = QWidget()
+        content.setLayout(layout)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        scroll.setMinimumWidth(220)
+        return scroll
 
     def _templates_pane(self):
         layout = QVBoxLayout()
         self.template_toolbar = QHBoxLayout()
         self.template_toolbar.setSpacing(4)
-        self.template_toolbar.addWidget(QLabel(f"{self.test_name} - Templates"))
+        self.template_title = QLabel(f"{self.test_name} - Templates")
+        self.template_toolbar.addWidget(self.template_title)
         self.template_buttons = {}
         for text, handler, icon_name in (
             ("Mark HotSpots", self._mark_hotspots, "Mark"),
@@ -364,44 +562,23 @@ class NanoPointImageTemplatesDialog(QDialog):
             self.template_buttons[text] = button
             self.template_toolbar.addWidget(button)
         self.template_toolbar.addWidget(QLabel("Flip:"))
-        for text, handler in (
-            ("Flip H", lambda: self._flip("Horizontal")),
-            ("Flip V", lambda: self._flip("Vertical")),
-            ("Flip Both", lambda: self._flip("Both")),
-        ):
+        for text, direction in FLIP_BUTTONS.items():
             button = QPushButton("")
             button.setAccessibleName(text)
-            button.setToolTip(text)
+            button.setToolTip(f"Flip {direction} — toggle this search variant and preview it")
+            button.setCheckable(True)
             button.setIcon(nanopoint_tool_icon(text))
             button.setIconSize(QSize(22, 22))
             button.setFixedWidth(34)
-            button.clicked.connect(handler)
+            button.clicked.connect(lambda checked=False, value=direction: self._flip(value))
             self.template_buttons[text] = button
             self.template_toolbar.addWidget(button)
         self.template_toolbar.addStretch(1)
         layout.addLayout(self.template_toolbar)
-        self.table = QTableWidget(0, 9)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        headers = (
-            ("Name", "Name"),
-            ("Conf.", "Confidence"),
-            ("Unique", "Uniqueness"),
-            ("Threshold", "Search Threshold"),
-            ("Search", "Search"),
-            ("Class", "Class Code"),
-            ("Location", "Location"),
-            ("Image", "Image"),
-            ("Care Area", "Linked Care Area"),
-        )
-        for column, (label, tooltip) in enumerate(headers):
-            item = QTableWidgetItem(label)
-            item.setToolTip(tooltip)
-            self.table.setHorizontalHeaderItem(column, item)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for column, width in enumerate((108, 58, 60, 72, 54, 50, 92, 74, 92)):
-            self.table.setColumnWidth(column, width)
-        self.table.setIconSize(QSize(68, 30))
+        self.table = TemplatesGrid()
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._template_menu)
+        self.table.itemSelectionChanged.connect(self._update_template_buttons)
         self.table.itemChanged.connect(self._item_changed)
         self.table.currentCellChanged.connect(
             lambda _row, _column, _previous_row, _previous_column: self._selection_changed()
@@ -421,49 +598,52 @@ class NanoPointImageTemplatesDialog(QDialog):
         )
         self.image_type.currentTextChanged.connect(self._image_changed)
         self.image_type.setVisible(False)
-        zoom_out = QPushButton("-")
-        zoom_out.setToolTip("Zoom Out")
-        zoom_out.setFixedWidth(30)
-        zoom_out.clicked.connect(lambda: self.zoom.setValue(self.zoom.value() - 25))
-        self.image_toolbar.addWidget(zoom_out)
+        def tool(name):
+            button = QPushButton()
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            button.setIcon(nanopoint_tool_icon(name))
+            button.setIconSize(QSize(22, 22))
+            button.setFixedWidth(34)
+            self.image_toolbar.addWidget(button)
+            return button
+
+        self.zoom_out = tool("Zoom Out")
         self.zoom = QSlider(Qt.Horizontal)
         self.zoom.setRange(25, 300)
         self.zoom.setValue(int(self.state["zoom"]))
+        self.zoom.setAccessibleName("Template image zoom")
         self.zoom.valueChanged.connect(self._zoom_changed)
         self.image_toolbar.addWidget(self.zoom, 1)
-        zoom_in = QPushButton("+")
-        zoom_in.setToolTip("Zoom In")
-        zoom_in.setFixedWidth(30)
-        zoom_in.clicked.connect(lambda: self.zoom.setValue(self.zoom.value() + 25))
-        self.image_toolbar.addWidget(zoom_in)
-        fit = QPushButton("Fit")
-        fit.clicked.connect(lambda: self.zoom.setValue(100))
-        self.image_toolbar.addWidget(fit)
-        self.magnifier_button = QPushButton("")
-        self.magnifier_button.setAccessibleName("Magnifier")
-        self.magnifier_button.setToolTip("Magnifier")
-        self.magnifier_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogContentsView))
-        self.magnifier_button.setCheckable(True)
-        self.magnifier_button.setChecked(bool(self.state.get("magnifier")))
-        self.magnifier_button.toggled.connect(
-            lambda checked: self._set_option("magnifier", checked)
-        )
-        self.image_toolbar.addWidget(self.magnifier_button)
-        self.magnifier_grid_button = QPushButton("")
-        self.magnifier_grid_button.setAccessibleName("Magnifier Grid")
-        self.magnifier_grid_button.setToolTip("Magnifier Grid")
-        self.magnifier_grid_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
-        self.magnifier_grid_button.setCheckable(True)
-        self.magnifier_grid_button.setChecked(bool(self.state.get("magnifier_grid")))
-        self.magnifier_grid_button.toggled.connect(
-            lambda checked: self._set_option("magnifier_grid", checked)
-        )
-        self.image_toolbar.addWidget(self.magnifier_grid_button)
-        self.blink_button = QPushButton("Blink")
+        self.zoom_in = tool("Zoom In")
+        self.zoom_out.clicked.connect(lambda: self.zoom.setValue(self.zoom.value() - 25))
+        self.zoom_in.clicked.connect(lambda: self.zoom.setValue(self.zoom.value() + 25))
+        self.fit_button = tool("Zoom to Fit")
+        self.fit_button.clicked.connect(self._fit_images)
+        self.magnifier_button = tool("Magnifier")
+        self.magnifier_grid_button = tool("Magnifier Grid")
+        for button, key in ((self.magnifier_button, "magnifier"),
+                            (self.magnifier_grid_button, "magnifier_grid")):
+            button.setCheckable(True)
+            button.setChecked(bool(self.state.get(key)))
+            button.toggled.connect(lambda checked, field=key: self._set_option(field, checked))
+        self.blink_button = QToolButton()
+        self.blink_button.setText("Blink")
+        self.blink_button.setIcon(nanopoint_tool_icon("Blink"))
+        self.blink_button.setIconSize(QSize(22, 22))
+        self.blink_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.blink_button.setPopupMode(QToolButton.MenuButtonPopup)
         self.blink_button.setCheckable(True)
         self.blink_button.toggled.connect(self._toggle_blink)
         blink_menu = QMenu(self.blink_button)
-        blink_menu.addAction("Test / Reference / Difference", lambda: self.blink_button.setChecked(True))
+        self.blink_actions = {}
+        for sequence in (IMAGE_MODES[:2], IMAGE_MODES[::2], IMAGE_MODES[1:], IMAGE_MODES):
+            action = blink_menu.addAction(" / ".join(sequence))
+            action.setCheckable(True)
+            action.setChecked(sequence == self.blink_sequence)
+            action.triggered.connect(lambda checked=False, modes=sequence: self._start_blink(modes))
+            self.blink_actions[sequence] = action
+        blink_menu.addSeparator()
         blink_menu.addAction("Stop Blink", lambda: self.blink_button.setChecked(False))
         self.blink_button.setMenu(blink_menu)
         self.image_toolbar.addWidget(self.blink_button)
@@ -472,11 +652,11 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.image_headers = QHBoxLayout()
         self.image_headers.addWidget(QLabel("Defect Image"))
         self.image_mode_buttons = {}
-        for mode in ("Test", "Reference", "Difference"):
+        for mode in IMAGE_MODES:
             button = QPushButton(mode)
             button.setCheckable(True)
             button.clicked.connect(
-                lambda checked=False, value=mode: self.image_type.setCurrentText(value)
+                lambda checked=False, value=mode: self._choose_image(value)
             )
             self.image_mode_buttons[mode] = button
             self.image_headers.addWidget(button)
@@ -504,7 +684,7 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.draw_ca_button = QPushButton("")
         self.draw_ca_button.setAccessibleName("Draw CA")
         self.draw_ca_button.setToolTip("Draw Care Area")
-        self.draw_ca_button.setIcon(nanopoint_tool_icon("Edit Box"))
+        self.draw_ca_button.setIcon(nanopoint_tool_icon("Draw CA"))
         self.draw_ca_button.clicked.connect(self._draw_ca)
         vertical_tools.addWidget(self.draw_ca_button)
         self.reset_boxes_button = QPushButton("")
@@ -513,9 +693,13 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.reset_boxes_button.setIcon(nanopoint_tool_icon("Reset Boxes"))
         self.reset_boxes_button.clicked.connect(self._reset_boxes)
         vertical_tools.addWidget(self.reset_boxes_button)
+        for button in (self.edit_box_button, self.draw_ca_button, self.reset_boxes_button):
+            button.setIconSize(QSize(22, 22))
+            button.setFixedWidth(42)
         vertical_tools.addStretch(1)
         image_workspace.addLayout(vertical_tools)
         self.image_splitter = QSplitter(Qt.Horizontal)
+        self.image_splitter.setChildrenCollapsible(False)
         self.preview = NanoPointPreview(self.state, self._box_changed)
         self.golden_preview = NanoPointPreview(self.state, forced_image_type="Golden")
         self.image_splitter.addWidget(self.preview)
@@ -529,7 +713,7 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.template_parameters_panel = QFrame()
         self.template_parameters_panel.setObjectName("npPanel")
         parameters = QVBoxLayout(self.template_parameters_panel)
-        parameters.setContentsMargins(6, 4, 6, 4)
+        parameters.setContentsMargins(4, 4, 4, 4)
         parameters.addWidget(QLabel("Template Parameters"))
         self.show_ca = QCheckBox("Care Area")
         self.show_noise = QCheckBox("Noise")
@@ -547,38 +731,49 @@ class NanoPointImageTemplatesDialog(QDialog):
         ):
             check.setChecked(bool(self.state[key]))
             check.toggled.connect(lambda value, field=key: self._set_option(field, value))
-        for check in (self.show_ca, self.show_noise, self.show_poi, self.show_sem_box):
+        for check, color in zip((self.show_ca, self.show_noise, self.show_poi, self.show_sem_box),
+                                BOX_COLORS.values()):
+            swatch = QPixmap(14, 14)
+            swatch.fill(Qt.transparent)
+            painter = QPainter(swatch)
+            painter.setPen(QPen(QColor(color), 2))
+            painter.drawRect(1, 1, 12, 12)
+            painter.end()
+            check.setIcon(QIcon(swatch))
+            check.setIconSize(QSize(14, 14))
             parameters.addWidget(check)
         sizes = QGridLayout()
         sizes.addWidget(QLabel("MCA"), 0, 0)
         self.mca_size = QSpinBox()
-        self.mca_size.setMinimumWidth(68)
+        self.mca_size.setFixedWidth(49)
         self.mca_size.setRange(5, 21)
         self.mca_size.setValue(int(self.state.get("mca_size", 5)))
         self.mca_size.valueChanged.connect(lambda value: self._set_numeric("mca_size", value))
         sizes.addWidget(self.mca_size, 0, 1)
-        sizes.addWidget(QLabel("Noise"), 1, 0)
+        sizes.addWidget(QLabel("Noise"), 0, 2)
         self.noise_box_size = QSpinBox()
-        self.noise_box_size.setMinimumWidth(68)
+        self.noise_box_size.setFixedWidth(49)
         self.noise_box_size.setRange(48, 80)
         self.noise_box_size.setValue(int(self.state.get("noise_box_size", 64)))
         self.noise_box_size.valueChanged.connect(
             lambda value: self._set_numeric("noise_box_size", value)
         )
-        sizes.addWidget(self.noise_box_size, 1, 1)
+        sizes.addWidget(self.noise_box_size, 0, 3)
         parameters.addLayout(sizes)
         bottom_panels.addWidget(self.template_parameters_panel, 3)
 
         self.scores_panel = QFrame()
         self.scores_panel.setObjectName("npPanel")
         scores = QGridLayout(self.scores_panel)
-        scores.setContentsMargins(6, 4, 6, 4)
+        scores.setContentsMargins(4, 4, 4, 4)
         scores.addWidget(QLabel("Scores"), 0, 0, 1, 2)
         scores.addWidget(QLabel("Confidence"), 1, 0)
         self.confidence_value = QLabel("-")
+        self.confidence_value.setStyleSheet("color: #176c36;")
         scores.addWidget(self.confidence_value, 1, 1)
         scores.addWidget(QLabel("Uniqueness"), 2, 0)
         self.uniqueness_value = QLabel("-")
+        self.uniqueness_value.setStyleSheet("color: #a63732;")
         scores.addWidget(self.uniqueness_value, 2, 1)
         search_threshold_label = QLabel("Search Thr.")
         search_threshold_label.setToolTip("Search Threshold")
@@ -587,41 +782,44 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.search_threshold.setRange(0.5, 1.0)
         self.search_threshold.setDecimals(2)
         self.search_threshold.setSingleStep(0.01)
-        self.search_threshold.setMinimumWidth(72)
+        self.search_threshold.setFixedWidth(66)
         self.search_threshold.valueChanged.connect(self._search_threshold_changed)
         scores.addWidget(self.search_threshold, 3, 1)
+        scores.addWidget(QLabel("Noise ×"), 4, 0)
+        self.noise_multiplier = QDoubleSpinBox()
+        self.noise_multiplier.setFixedWidth(66)
+        self.noise_multiplier.setDecimals(1)
+        self.noise_multiplier.setRange(.1, 100)
+        self.noise_multiplier.setSingleStep(.1)
+        self.noise_multiplier.setValue(self.state["noise_multiplier"])
+        self.noise_multiplier.setToolTip("Detection threshold in multiples of local RMS noise")
+        self.noise_multiplier.valueChanged.connect(lambda value: self.state.update(noise_multiplier=value))
+        scores.addWidget(self.noise_multiplier, 4, 1)
         bottom_panels.addWidget(self.scores_panel, 2)
 
         self.colors_panel = QFrame()
         self.colors_panel.setObjectName("npPanel")
         colors = QGridLayout(self.colors_panel)
-        colors.setContentsMargins(6, 4, 6, 4)
+        colors.setContentsMargins(4, 4, 4, 4)
         colors.addWidget(QLabel("Colorscale"), 0, 0, 1, 2)
         colors.addWidget(self.false_colors, 1, 0, 1, 2)
         colors.addWidget(self.auto_scale, 2, 0, 1, 2)
+        self.color_low = QSlider(Qt.Horizontal)
         self.color_scale = QSlider(Qt.Horizontal)
-        self.color_scale.setRange(0, 4095)
-        self.color_scale.setValue(int(self.state.get("color_scale_max", 4000)))
-        self.color_scale.valueChanged.connect(
-            lambda value: self._set_numeric("color_scale_max", value)
-        )
-        colors.addWidget(self.color_scale, 3, 0, 1, 2)
         self.color_min = QSpinBox()
-        self.color_min.setMinimumWidth(64)
-        self.color_min.setRange(0, 4095)
-        self.color_min.setValue(int(self.state.get("color_scale_min", 0)))
-        self.color_min.valueChanged.connect(
-            lambda value: self._set_numeric("color_scale_min", value)
-        )
         self.color_max = QSpinBox()
-        self.color_max.setMinimumWidth(64)
-        self.color_max.setRange(0, 4095)
-        self.color_max.setValue(int(self.state.get("color_scale_max", 4000)))
-        self.color_max.valueChanged.connect(
-            lambda value: self._set_numeric("color_scale_max", value)
-        )
-        colors.addWidget(self.color_min, 4, 0)
-        colors.addWidget(self.color_max, 4, 1)
+        for index, (slider, spin, key) in enumerate(((self.color_low, self.color_min, "color_scale_min"),
+                                                    (self.color_scale, self.color_max, "color_scale_max"))):
+            spin.setFixedWidth(54)
+            spin.setKeyboardTracking(False)
+            for widget in (slider, spin):
+                widget.setRange(0, 4095)
+                widget.setToolTip("Difference image " + ("minimum" if index == 0 else "maximum"))
+                widget.setAccessibleName(widget.toolTip())
+                widget.valueChanged.connect(lambda value, field=key: self._set_color_limit(field, value))
+            colors.addWidget(slider, 3 + index, 0, 1, 2)
+            colors.addWidget(spin, 5, index)
+        self._sync_colors()
         bottom_panels.addWidget(self.colors_panel, 2)
 
         self.sem_panel = QFrame()
@@ -635,13 +833,13 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.show_sem_button = QPushButton("Show SEM Image")
         self.show_sem_button.clicked.connect(self._show_sem)
         sem_controls.addWidget(self.show_sem_button)
-        sem_more = QPushButton("SEM Tools...")
-        sem_menu = QMenu(sem_more)
+        self.sem_more = QPushButton("SEM Tools...")
+        sem_menu = QMenu(self.sem_more)
         sem_menu.addAction("FOV Settings", self._sem_fov)
         sem_menu.addAction("Rotate 90", self._rotate_sem)
         sem_menu.addAction("Draw Care Area on SEM", self._draw_sem_care_area)
-        sem_more.setMenu(sem_menu)
-        sem_controls.addWidget(sem_more)
+        self.sem_more.setMenu(sem_menu)
+        sem_controls.addWidget(self.sem_more)
         bottom_panels.addWidget(self.sem_panel, 2)
         layout.addLayout(bottom_panels)
 
@@ -669,63 +867,76 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.details.setWordWrap(True)
         self.details.setMinimumHeight(32)
         layout.addWidget(self.details)
-        self._image_changed(self.image_type.currentText())
         return layout
 
     def _generic_controls(self):
         layout = QVBoxLayout()
+        row = QHBoxLayout()
+        row.addStretch()
         self.generic_toolbar = QHBoxLayout()
-        self.generic_toolbar.setSpacing(6)
-        self.select_source_button = QPushButton("")
-        self.select_source_button.setAccessibleName("Select Defect Data")
-        self.select_source_button.setToolTip("Select Defect Data")
-        self.select_source_button.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
-        self.select_source_button.setMenu(QMenu(self.select_source_button))
-        self.select_source_button.menu().addAction("Select Defect Data...", self._select_source)
-        self.generic_toolbar.addWidget(self.select_source_button)
-        self.review_button = QPushButton("Review")
-        self.review_button.setIcon(nanopoint_tool_icon("Mark"))
-        self.review_button.clicked.connect(self._review)
-        self.generic_toolbar.addWidget(self.review_button)
-        self.reference_die_button = QPushButton("")
-        self.reference_die_button.setAccessibleName("Reference Die")
-        self.reference_die_button.setToolTip("Reference Die")
-        self.reference_die_button.setIcon(self.style().standardIcon(QStyle.SP_DialogResetButton))
-        self.reference_die_button.clicked.connect(self._reference_die)
-        self.generic_toolbar.addWidget(self.reference_die_button)
+        self.generic_toolbar.setSpacing(7)
+
+        def control(name, callback, *, icon_only=False, split=False, icon=None):
+            if split:
+                button = QToolButton()
+                button.setPopupMode(QToolButton.MenuButtonPopup)
+                button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+                button.setMenu(QMenu(button))
+                button.setStyleSheet(
+                    "QToolButton { background: #e8e6dd; border: 1px solid #77736b; padding: 2px 6px; }"
+                    "QToolButton:hover { background: #f4f2eb; }"
+                    "QToolButton::menu-button { width: 16px; border-left: 1px solid #aaa69d; }"
+                )
+            else:
+                button = QPushButton()
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            if not icon_only:
+                button.setText(name)
+            button.setIcon(icon or nanopoint_tool_icon(name))
+            button.setIconSize(QSize(23, 23))
+            button.setFixedHeight(34)
+            button.clicked.connect(callback)
+            self.generic_toolbar.addWidget(button)
+            return button
+
+        self.select_source_button = control(
+            "Select Defect Data", self._select_defect_data, icon_only=True, split=True,
+            icon=self.style().standardIcon(QStyle.SP_DirOpenIcon),
+        )
+        self.select_source_button.setFixedWidth(54)
+        self.select_source_button.menu().addAction("Select Defect Data...", self._select_defect_data)
+        self.select_source_button.menu().addAction("Open JSON or KLARF...", self._select_source)
+        self.review_button = control("Review", self._review, icon=nanopoint_tool_icon("Mark"))
+        self.review_button.setMaximumWidth(max(100, self.review_button.sizeHint().width()))
+        self.reference_die_button = control("Reference Die", self._reference_die, icon_only=True)
+        self.grab_button = control("Grab Images", self._grab_images, split=True)
+        self.grab_button.menu().addAction("Grab Missing Images", lambda: self._grab_images(False))
+        self.grab_button.menu().addAction("Re-Grab all Images", lambda: self._grab_images(True))
+        self.search_poi_button = control("Search POI", self._search_poi)
+        self.generic_toolbar.addSpacing(12)
+        self.finish_button = control("Finish", self._finish)
+        self.cancel_button = control("Cancel", self.reject)
+        self.information_button = control("Information", self._information, icon_only=True)
+        self.information_button.setCheckable(True)
+        for button in (self.reference_die_button, self.information_button):
+            button.setFixedWidth(40)
+        for button in (self.grab_button, self.search_poi_button, self.finish_button, self.cancel_button):
+            button.setMaximumWidth(max(154, self.grab_button.sizeHint().width() + 8))
+            self.generic_toolbar.setStretchFactor(button, 1)
+        row.addLayout(self.generic_toolbar, 1)
         self.source = QLabel()
-        self.grab_button = QPushButton("Grab Images")
-        self.grab_button.setIcon(self.style().standardIcon(QStyle.SP_ComputerIcon))
-        self.grab_button.clicked.connect(self._grab_images)
-        grab_menu = QMenu(self.grab_button)
-        grab_menu.addAction("Grab Missing Images", lambda: self._grab_images(False))
-        grab_menu.addAction("Re-Grab all Images", lambda: self._grab_images(True))
-        self.grab_button.setMenu(grab_menu)
-        self.generic_toolbar.addWidget(self.grab_button)
-        self.search_poi_button = QPushButton("Search POI")
-        self.search_poi_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-        self.search_poi_button.clicked.connect(self._search_poi)
-        self.generic_toolbar.addWidget(self.search_poi_button)
-        self.generic_toolbar.addStretch(1)
-        self.finish_button = QPushButton("Finish")
-        self.finish_button.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
-        self.finish_button.clicked.connect(self._finish)
-        self.generic_toolbar.addWidget(self.finish_button)
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
-        self.cancel_button.clicked.connect(self.reject)
-        self.generic_toolbar.addWidget(self.cancel_button)
-        self.information_button = QPushButton("")
-        self.information_button.setAccessibleName("Information")
-        self.information_button.setToolTip("Information")
-        self.information_button.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxInformation))
-        self.information_button.clicked.connect(self._information)
-        self.generic_toolbar.addWidget(self.information_button)
-        layout.addLayout(self.generic_toolbar)
+        self.source.setTextFormat(Qt.PlainText)
+        self.source.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addWidget(self.source)
+        layout.addLayout(row)
         return layout
 
     def _mark_hotspots(self):
+        if self.state.get("file_source") and not self.defect_data:
+            self.defect_data = self._read_source(self.state["defect_source"]) or {}
+            if not self.defect_data:
+                return
         defects = self.defect_data.get("defects") or []
         if not defects:
             QMessageBox.warning(
@@ -734,14 +945,67 @@ class NanoPointImageTemplatesDialog(QDialog):
                 "Select defect data containing defects before marking hotspots.",
             )
             return
-        dialog = SetupReviewDefectsDialog(
-            defects,
-            self.state.get("marked_defects"),
-            self,
+        from ..results_review.dialogs import ReviewWorkspace
+
+        marks = {d["id"] for d in self.state["marked_defects"] if d.get("marked")}
+        rows = [dict(d, marked=d["id"] in marks) for d in defects]
+        dialog = ReviewWorkspace(
+            dict(self.defect_data, defects=rows, defect_count=len(rows)),
+            setup_review=True, parent=self,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.state["marked_defects"] = deepcopy(dialog.result_defects)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            # Keep marks outside the current filter, without copying other Review edits.
+            marks = {d["id"] for d in dialog.result["defects"] if d.get("marked")}
+            self.state["marked_defects"] = [dict(d, marked=True) for d in rows if d["id"] in marks]
+            self.state["marks_reviewed"] = True
+            self._update_template_buttons()
+        finally:
+            dialog.deleteLater()
+
+    def _selected_rows(self):
+        return sorted(index.row() for index in self.table.selectionModel().selectedRows())
+
+    def _update_template_buttons(self):
+        if self._loading:
+            return
+        self._update_status()
+        templates = self.state["templates"]
+        rows = self._selected_rows()
+        can_review = bool(self.defect_data.get("defects") or self.state.get("file_source"))
+        self.template_buttons["Mark HotSpots"].setEnabled(can_review)
+        self.review_button.setEnabled(can_review)
+        imported = {t.get("source_defect_id") for t in templates}
+        available = any(d.get("marked") and int(d.get("id", -1)) not in imported
+                        for d in self.state["marked_defects"])
+        self.template_buttons["Import Marked"].setEnabled(
+            available and len(templates) < MAX_NANOPOINT_TARGETS
+        )
+        self.template_buttons["Delete"].setEnabled(bool(rows))
+        for label, variant in FLIP_BUTTONS.items():
+            button = self.template_buttons[label]
+            button.setEnabled(bool(rows))
+            button.setChecked(bool(rows) and all(variant in templates[i].get("flips", []) for i in rows))
+
+    def _template_menu(self, position):
+        row = self.table.rowAt(position.y())
+        if row < 0:
+            return
+        if row not in self._selected_rows():
+            self.table.selectRow(row)
+        menu = QMenu(self.table)
+        for label, direction in FLIP_BUTTONS.items():
+            button = self.template_buttons[label]
+            action = menu.addAction(button.icon(), f"Flip {direction}", button.click)
+            action.setCheckable(True)
+            action.setChecked(button.isChecked())
+        menu.addSeparator()
+        delete = self.template_buttons["Delete"]
+        menu.addAction(delete.icon(), "Delete", delete.click)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.table.viewport().mapToGlobal(position))
+
 
     def _import_marked(self):
         marked = [
@@ -760,10 +1024,12 @@ class NanoPointImageTemplatesDialog(QDialog):
             int(template.get("source_defect_id", -1))
             for template in self.state["templates"]
         }
-        additions = [
-            defect for defect in marked
-            if int(defect.get("id", -1)) not in existing_ids
-        ]
+        additions = []
+        for defect in marked:
+            defect_id = int(defect.get("id", -1))
+            if defect_id not in existing_ids:
+                additions.append(defect)
+                existing_ids.add(defect_id)
         if not additions:
             QMessageBox.information(
                 self,
@@ -780,13 +1046,14 @@ class NanoPointImageTemplatesDialog(QDialog):
             )
             return
         for defect in additions[:available]:
-            self.state["templates"].append(
-                imported_template(
-                    len(self.state["templates"]) + 1,
-                    self.care_area_names,
-                    defect,
-                )
-            )
+            template = imported_template(len(self.state["templates"]) + 1, self.care_area_names, defect)
+            for key in ("image_path", "reference_path", "golden_path"):
+                if template[key]:
+                    template[key] = str(self._image_root() / template[key])
+            if template["sem"]["path"]:
+                template["sem"]["path"] = str(self._image_root() / template["sem"]["path"])
+            self._set_default_boxes(template)
+            self.state["templates"].append(template)
         if len(additions) > available:
             QMessageBox.information(
                 self,
@@ -800,25 +1067,51 @@ class NanoPointImageTemplatesDialog(QDialog):
             self.table.selectRow(len(self.state["templates"]) - 1)
 
     def _delete(self):
-        row = self.table.currentRow()
-        if 0 <= row < len(self.state["templates"]):
-            self.state["templates"].pop(row)
-            if not self.state["templates"]:
-                self.state["images_grabbed"] = False
-            self.state["poi_search_complete"] = False
-            self._refresh()
+        rows = self._selected_rows()
+        if not rows:
+            return
+        templates = self.state["templates"]
+        for row in reversed(rows):
+            templates.pop(row)
+        if not templates:
+            self.state.update(images_grabbed=False, poi_search_complete=False)
+        self._refresh()
+        if templates:
+            self.table.selectRow(min(rows[0], len(templates) - 1))
 
     def _flip(self, direction):
-        row = self.table.currentRow()
-        if not 0 <= row < len(self.state["templates"]):
+        rows = self._selected_rows()
+        if not rows:
             return
-        flips = self.state["templates"][row].setdefault("flips", [])
-        if direction not in flips:
-            flips.append(direction)
-            self.state["poi_search_complete"] = False
-        self.details.setText(
-            f"Template variants: Original, {', '.join(flips)}"
-        )
+        templates = self.state["templates"]
+        remove = all(direction in templates[row].get("flips", []) for row in rows)
+        self._loading = True
+        for row in rows:
+            template = templates[row]
+            flips = template.setdefault("flips", [])
+            if direction in flips:
+                flips.remove(direction)
+            if not remove:
+                flips.append(direction)
+            self.table.item(row, 7).setIcon(nanopoint_thumbnail_icon(template))
+        self._loading = False
+        self._invalidate_search()
+        self._selection_changed()
+
+
+    def _select_defect_data(self):
+        from ..defect_data.dialogs import SelectDefectDataDialog
+
+        attached = self.defect_data
+        if self.state.get("file_source"):
+            attached = dict(attached, name=Path(self.state["defect_source"]).name)
+        dialog = SelectDefectDataDialog(attached, parent=self, store=self.recipe_store)
+        try:
+            if dialog.exec() == QDialog.Accepted and dialog.changed:
+                self.recipe_store = dialog.store
+                self._apply_source(dialog.attached_data)
+        finally:
+            dialog.deleteLater()
 
     def _select_source(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -827,21 +1120,100 @@ class NanoPointImageTemplatesDialog(QDialog):
             "",
             "Lot Results (*.json *.klarf *.001);;All Files (*.*)",
         )
-        if path:
-            self.state["defect_source"] = path
-            self.source.setText(f"Defect Source: {Path(path).name}")
+        if not path:
+            return
+        data = self._read_source(path)
+        if not data:
+            return
+        self._apply_source(data, path)
+
+    def _apply_source(self, data, path=""):
+        lot = None if path else data.get("source")
+        if (path and self.state.get("file_source") and path == self.state["defect_source"]
+                or lot and lot == self.state.get("lot_source")):
+            return
+        if self.state["templates"] and QMessageBox.question(
+            self, "Select Defect Data",
+            "Changing the source clears this draft's templates and POI results. Continue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self.blink_button.setChecked(False)
+        self.defect_data = deepcopy(data)
+        source = path or data.get("name") or data.get("lot_id") or lot or ""
+        self.state.update(defect_source=source, file_source=bool(path), lot_source=lot,
+                          source_detached=not data, templates=[], valid=True,
+                          die_image_path=data.get("die_image_path", ""),
+                          die_image_paths=data.get("die_image_paths", {}),
+                          marked_defects=[d for d in data.get("defects", []) if d.get("marked")], marks_reviewed=False,
+                          images_grabbed=False, poi_search_complete=False)
+        self._refresh()
+
+    def _image_root(self):
+        path = self.state["defect_source"]
+        if not self.state.get("file_source"):
+            path = self.defect_data.get("source_path") or path
+        return Path(path).parent
+
+    def _read_source(self, path):
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+            if path.lower().endswith(".json"):
+                data = json.loads(text)
+            else:
+                from ..results_review.models import import_klarf_text
+                data = import_klarf_text(text, source_path=path)
+            if not isinstance(data, dict) or not data.get("defects") or not all(
+                isinstance(d, dict) for d in data["defects"]
+            ):
+                raise ValueError("No defect records found.")
+            if data.get("die_image_path") and not isinstance(data["die_image_path"], str):
+                raise ValueError("Expected a die image path.")
+            paths = data.get("die_image_paths", {})
+            if not isinstance(paths, dict) or not all(isinstance(p, str) and p for p in paths.values()):
+                raise ValueError("Expected a map of die indices to image paths.")
+            for index, defect in enumerate(data["defects"], 1):
+                defect["id"] = int(defect.get("id", index))
+                imported_template(index, self.care_area_names, defect)
+            return data
+        except (OSError, TypeError, ValueError, OverflowError) as error:
+            QMessageBox.warning(self, "Select Defect Data", str(error))
+            return None
 
     def _review(self):
         self._mark_hotspots()
 
     def _reference_die(self):
-        dialog = ReferenceDieDialog(self.state["reference_die"], self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.state["reference_die"] = [dialog.column.value(), dialog.row.value()]
-            self.state["images_grabbed"] = False
-            self.state["poi_search_complete"] = False
-            self._selection_changed()
+        from .select_die import SelectDieDialog
+
+        if self.reference_die_page is not None:
+            return
+        size = [self.wafer_map.get(key, 0) for key in ("die_pitch_width", "die_pitch_height")]
+        state = {"selected_die": self.state["reference_die"], "die_size_um": size}
+        self.blink_button.setChecked(False)
+        page = SelectDieDialog(state, self.wafer_map, self.orientation, self.pages,
+                               die_images=self.state.get("die_image_paths"))
+        self.reference_die_page = page
+        page.finished.connect(self._leave_reference_die)
+        self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        page.canvas.setFocus()
+
+    def _leave_reference_die(self, result):
+        page = self.reference_die_page
+        self.reference_die_page = None
+        self.pages.setCurrentWidget(self.workspace)
+        self.pages.removeWidget(page)
+        page.deleteLater()
+        self.reference_die_button.setFocus()
+        if result != QDialog.Accepted or not page.selected_die or page.selected_die == page.old_die:
+            return
+        self.state.update(reference_die=list(page.selected_die), images_grabbed=False, poi_search_complete=False)
+        for template in self.state["templates"]:
+            template.update(has_patch_images=False, confidence=0.0, uniqueness=0.0)
+            for key in ("poi_sites", "poi_matches", "grabbed_patch"):
+                template.pop(key, None)
+        self._refresh()
 
     def _grab_images(self, regrab_all=False):
         if not (
@@ -862,11 +1234,35 @@ class NanoPointImageTemplatesDialog(QDialog):
         if not self.state["defect_source"]:
             QMessageBox.warning(self, "Grab Images", "Select defect data first.")
             return
-        for index, template in enumerate(self.state["templates"]):
-            if not regrab_all and template.get("has_patch_images") and template.get("confidence", 0):
-                continue
-            template["confidence"] = round(0.94 - index * 0.007, 3)
-            template["uniqueness"] = round(0.91 - index * 0.006, 3)
+        if not self._check_patches(self.state["templates"]):
+            return
+        pending = [t for t in self.state["templates"]
+                   if regrab_all or not t.get("has_patch_images") or not self.state["valid"]
+                   or (t.get("die_pixel") is not None and not t.get("grabbed_patch"))]
+        if not pending and self.state["images_grabbed"]:
+            return
+        try:
+            die = self._read_reference_die()
+            patches = {}
+            for index, template in enumerate(pending):
+                if template.get("die_pixel") is not None:
+                    if die is None:
+                        raise ValueError("Provide a die image to grab from die_pixel coordinates.")
+                    patches[index] = grab_die_patch(die, template)
+        except ValueError as error:
+            QMessageBox.warning(self, "Grab Images", str(error))
+            return
+        for index, template in enumerate(pending):
+            reset_boxes = not self.state["valid"]
+            if index in patches:
+                old_size = patch_images(template)[0].size()
+                template["grabbed_patch"] = patches[index]
+                reset_boxes = reset_boxes or old_size != patch_images(template)[0].size()
+            if reset_boxes:
+                self._set_default_boxes(template)
+            template["confidence"] = template["uniqueness"] = 0.0
+            template.pop("poi_sites", None)
+            template.pop("poi_matches", None)
             template["has_patch_images"] = True
             if template.get("has_sem_image"):
                 template.setdefault("sem", default_sem_state())
@@ -891,13 +1287,16 @@ class NanoPointImageTemplatesDialog(QDialog):
             "POI": "poi_box",
         }[self.box_target.currentText()]
 
-    def _edit_box(self):
+    def _edit_box(self, *, draw=False):
         template = self._selected_template()
         if template is None:
             return
         key = self._selected_box_key()
-        self.preview.editing_box = key
-        self.details.setText(f"Drag in Template Image to redefine {self.box_target.currentText()}.")
+        self.blink_button.setChecked(False)
+        {"care_area": self.show_ca, "noise_box": self.show_noise, "poi_box": self.show_poi}[key].setChecked(True)
+        self.preview.begin_edit(key, draw)
+        self.details.setText("Drag to draw a Care Area." if draw else
+                             f"Drag inside {self.box_target.currentText()} to move it, or drag an edge to resize.")
 
     def _edit_selected_box(self, target):
         self.box_target.setCurrentText(target)
@@ -905,40 +1304,59 @@ class NanoPointImageTemplatesDialog(QDialog):
 
     def _draw_ca(self):
         self.box_target.setCurrentText("Care Area")
-        self._edit_box()
+        self._edit_box(draw=True)
 
     def _reset_boxes(self):
         template = self._selected_template()
         if template is None:
             return
-        template["care_area"] = [0.30, 0.34, 0.40, 0.24]
-        template["noise_box"] = [0.15, 0.15, 0.70, 0.62]
-        template["poi_box"] = [0.47, 0.45, 0.06, 0.08]
-        self.state["poi_search_complete"] = False
-        self.preview.editing_box = None
+        self._set_default_boxes(template)
+        self._invalidate_search()
+        self.preview.begin_edit(None)
         self.preview.update()
         self._selection_changed()
+
+    def _set_default_boxes(self, template):
+        image, _ = patch_images(template)
+        for key, size in (("care_area", self.state["mca_size"]), ("noise_box", self.state["noise_box_size"]),
+                          ("poi_box", 63)):
+            template[key] = centered_box(size, image.width(), image.height())
 
     def _box_changed(self, key, region):
         template = self._selected_template()
         if template is None:
             return
         template[key] = list(region)
-        self.state["poi_search_complete"] = False
-        self.preview.editing_box = None
+        self._invalidate_search()
+        self.preview.begin_edit(None)
         self._selection_changed()
+
+    def _choose_image(self, mode):
+        self.blink_button.setChecked(False)
+        self.image_type.setCurrentText(mode)
+        self.image_mode_buttons[mode].setChecked(True)
+
+    def _start_blink(self, sequence):
+        self.blink_sequence = sequence
+        for modes, action in self.blink_actions.items():
+            action.setChecked(modes == sequence)
+        self.blink_button.setChecked(True)
+        self.image_type.setCurrentText(sequence[0])
+        self.blink_timer.start()
 
     def _toggle_blink(self, enabled):
         if enabled:
+            self.preview.begin_edit(None)
             self.blink_timer.start()
             self._blink_step()
         else:
             self.blink_timer.stop()
 
     def _blink_step(self):
-        sequence = ["Test", "Reference", "Difference"]
+        sequence = self.blink_sequence
         current = self.image_type.currentText()
-        self.image_type.setCurrentText(sequence[(sequence.index(current) + 1) % 3] if current in sequence else "Test")
+        self.image_type.setCurrentText(sequence[(sequence.index(current) + 1) % len(sequence)]
+                                       if current in sequence else sequence[0])
 
     def _selected_template(self, *, require_sem=False):
         row = self.table.currentRow()
@@ -962,24 +1380,19 @@ class NanoPointImageTemplatesDialog(QDialog):
             "SEM Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;All Files (*.*)",
         )
         if path:
-            sem = default_sem_state()
-            sem.update(template.get("sem") or {})
-            sem["path"] = path
-            template["sem"] = sem
+            if QImage(path).isNull():
+                QMessageBox.warning(self, "SEM Image", f"Cannot read SEM image: {path}")
+                return
+            template["sem"] = dict(default_sem_state(), path=path)
             template["has_sem_image"] = True
+            self.preview.clear_cache()
             self._selection_changed()
 
     def _show_sem(self):
         template = self._selected_template(require_sem=True)
         if template is None:
             return
-        sem = template.setdefault("sem", default_sem_state())
-        visible = not bool(sem.get("visible"))
-        sem["visible"] = visible
-        self.image_type.setCurrentText("SEM" if visible else "Test")
-        self.show_sem_button.setText("Hide SEM Image" if visible else "Show SEM Image")
-        self.sem_detail_widget.setVisible(visible)
-        self.preview.update()
+        self.image_type.setCurrentText(self._before_sem if self.image_type.currentText() == "SEM" else "SEM")
 
     def _sem_fov(self):
         template = self._selected_template(require_sem=True)
@@ -1031,46 +1444,160 @@ class NanoPointImageTemplatesDialog(QDialog):
         template.update(accept_sem_correlation_match(template, selected))
         self._selection_changed()
 
+    def _check_patches(self, templates):
+        for template in templates:
+            for key in ("image_path", "reference_path"):
+                path = template.get(key)
+                if path and QImage(path).isNull():
+                    QMessageBox.warning(self, "NP Image Templates", f"Cannot read image: {path}")
+                    return False
+        return True
+
+    def _read_reference_die(self):
+        paths = self.state.get("die_image_paths") or {}
+        if not isinstance(paths, dict) or not all(isinstance(p, str) and p for p in paths.values()):
+            raise ValueError("Expected a map of die indices to image paths.")
+        key = ",".join(map(str, self.state["reference_die"]))
+        source_path = paths.get(key) if paths else self.state.get("die_image_path")
+        if paths and not source_path:
+            raise ValueError(f"Select a reference die with an image. Missing die {key}.")
+        if not source_path:
+            return None
+        path = self._image_root() / source_path
+        die = QImage(str(path))
+        if die.isNull():
+            raise ValueError(f"Cannot read die image: {path}")
+        return die
+
     def _search_poi(self):
         searchable = [item for item in self.state["templates"] if item.get("search", True)]
-        if not searchable or not self.state.get("images_grabbed"):
+        if not searchable or not self.state.get("images_grabbed") or not self.state["valid"]:
             QMessageBox.warning(self, "Search POI", "Grab images for at least one searchable template first.")
             return
-        for index, template in enumerate(searchable, start=1):
-            template["poi_matches"] = [[index, index], [index + 2, index - 1]]
+        if not self._check_patches(searchable):
+            return
+        try:
+            die = self._read_reference_die()
+        except ValueError as error:
+            QMessageBox.warning(self, "Search POI", str(error))
+            return
+        self._invalidate_search()
+        paths = self.state.get("die_image_paths")
+        root = self._image_root()
+        total = 0
+        reserved = {name.casefold() for name in self.care_area_names}
+        for template in self.state["templates"]:
+            if not template.get("search", True):
+                template.pop("poi_matches", None)
+                template.pop("poi_sites", None)
+        for template in searchable:
+            sites = search_template(template, die)
+            template["poi_sites"] = sites
+            template["poi_matches"] = [s["pixel"] for s in sites]
+            template["confidence"] = max((s["score"] for s in sites), default=0.0)
+            template["uniqueness"] = round(1 / len(sites), 4) if sites else 0.0
+            total += len(sites)
+            if not sites:
+                template["linked_care_area"] = ""
+                continue
+            base = template.get("linked_care_area") or f"CA_{template['name']}"
+            name = base
+            suffix = 1
+            while name.casefold() in reserved:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            template["linked_care_area"] = name
+            reserved.add(name.casefold())
+        if paths:
+            try:
+                measure_wafer(searchable, {k: root / p for k, p in paths.items()}, die.size())
+            except ValueError as error:
+                QMessageBox.warning(self, "Search POI", str(error))
+                return
         self.state["poi_search_complete"] = True
-        QMessageBox.information(self, "Search POI", "POI locations were attached to the recipe.")
+        self._refresh()
+        source = "reference die" if die is not None else "simulated die"
+        QMessageBox.information(self, "Search POI", f"{total} POI locations found on the {source}.")
 
     def _information(self):
-        searched = sum(
-            len(template.get("poi_matches") or [])
-            for template in self.state["templates"]
-        )
-        QMessageBox.information(
-            self,
-            "NanoPoint Image Templates",
-            f"Templates: {len(self.state['templates'])} / {MAX_NANOPOINT_TARGETS}\n"
-            f"Reference Die: {self.state['reference_die']}\n"
-            f"MCA Size: {self.state['mca_size']} x {self.state['mca_size']}\n"
-            f"Noise Box: {self.state['noise_box_size']} x {self.state['noise_box_size']}\n"
-            f"POI Matches: {searched}",
+        self.information_panel.setVisible(self.information_button.isChecked())
+
+    def _update_status(self):
+        state = self.state
+        templates = state["templates"]
+        selected = [t for t in templates if t.get("search", True)]
+        ready = state["images_grabbed"] and state["valid"]
+        self.grab_button.setEnabled(bool(templates and state["defect_source"]))
+        self.search_poi_button.setEnabled(bool(ready and selected))
+        source = Path(state["defect_source"]).name if state["defect_source"] else "Not selected"
+        col, row = state["reference_die"]
+        kind = "Reference die" if state.get("die_image_path") or state.get("die_image_paths") else "Simulated die"
+        self.source.setText(f"Defect Source: {source}    |    {kind}: Col {col}, Row {row}")
+        self.source.setToolTip(state["defect_source"])
+        matches = sum(len(t.get("poi_matches") or []) for t in selected)
+        result = str(matches) if state["poi_search_complete"] else "Not searched"
+        mca, noise = state["mca_size"], state["noise_box_size"]
+        marked = sum(bool(d.get("marked")) for d in state["marked_defects"])
+        self.information_panel.setText(
+            f"{self.test_name}    |    Reference Die: ({col}, {row})    |    Marked: {marked}"
+            f"    |    Templates: {len(templates)} / {MAX_NANOPOINT_TARGETS}    |    Search: {len(selected)}\n"
+            f"Images: {'Ready' if ready else 'Not grabbed'}    |    MCA Size: {mca} x {mca} px"
+            f"    |    Noise Box: {noise} x {noise} px    |    POI Matches: {result}"
         )
 
     def _set_option(self, key, value):
         self.state[key] = bool(value)
+        if key == "magnifier_grid" and value:
+            self.magnifier_button.setChecked(True)
+        if key == "magnifier" and not value:
+            self.magnifier_grid_button.setChecked(False)
+        if key in ("auto_scale", "false_colors"):
+            self._sync_colors()
         self.preview.update()
         self.golden_preview.update()
 
+    def _set_color_limit(self, key, value):
+        if key == "color_scale_min":
+            self.state[key] = min(value, self.state["color_scale_max"] - 1)
+        else:
+            self.state[key] = max(value, self.state["color_scale_min"] + 1)
+        self._sync_colors(update_gradient=False)
+        self.preview.update()
+
+    def _sync_colors(self, *, update_gradient=True):
+        lo = min(4094, max(0, int(self.state["color_scale_min"])))
+        hi = min(4095, max(lo + 1, int(self.state["color_scale_max"])))
+        self.state.update(color_scale_min=lo, color_scale_max=hi)
+        for widgets, value in (((self.color_min, self.color_low), lo), ((self.color_max, self.color_scale), hi)):
+            for control in widgets:
+                control.blockSignals(True)
+                if control is self.color_min:
+                    control.setRange(0, hi - 1)
+                elif control is self.color_max:
+                    control.setRange(lo + 1, 4095)
+                control.setValue(value)
+                control.setEnabled(not self.state["auto_scale"])
+                control.blockSignals(False)
+        if not update_gradient:
+            return
+        gradient = ("stop:0 blue, stop:0.25 cyan, stop:0.5 lime, stop:0.75 yellow, stop:1 red"
+                    if self.state["false_colors"] else "stop:0 black, stop:1 white")
+        for slider in (self.color_low, self.color_scale):
+            slider.setStyleSheet("QSlider::groove:horizontal { height: 6px; background: "
+                                  "qlineargradient(x1:0,y1:0,x2:1,y2:0," + gradient + "); }")
+
     def _set_numeric(self, key, value):
         self.state[key] = int(value)
+        if key in ("mca_size", "noise_box_size"):
+            box = "care_area" if key == "mca_size" else "noise_box"
+            for template in self.state["templates"]:
+                image, _ = patch_images(template)
+                x, y, w, h = template[box]
+                template[box] = centered_box(value, image.width(), image.height(), (x + w / 2, y + h / 2))
+            self._invalidate_search()
+            self._selection_changed()
         self.preview.update()
         self.golden_preview.update()
-        if key == "color_scale_max":
-            for control in (self.color_scale, self.color_max):
-                if control.value() != int(value):
-                    control.blockSignals(True)
-                    control.setValue(int(value))
-                    control.blockSignals(False)
 
     def _search_threshold_changed(self, value):
         row = self.table.currentRow()
@@ -1082,7 +1609,13 @@ class NanoPointImageTemplatesDialog(QDialog):
             self._loading = True
             item.setText(f"{float(value):.3f}")
             self._loading = False
-        self.state["poi_search_complete"] = False
+        self._invalidate_search()
+
+    def _invalidate_search(self):
+        if self.state["poi_search_complete"]:
+            self.state["poi_search_complete"] = False
+            self._refresh_locations()
+            self._update_status()
 
     def _image_changed(self, value):
         row = self.table.currentRow()
@@ -1101,12 +1634,25 @@ class NanoPointImageTemplatesDialog(QDialog):
             item.setdefault("sem", default_sem_state())["visible"] = False
         if value == "SEM" and template is not None:
             template.setdefault("sem", default_sem_state())["visible"] = True
+        if value == "SEM" and self.state["image_type"] in IMAGE_MODES:
+            self._before_sem = self.state["image_type"]
         self.state["image_type"] = "Golden" if value == "Golden Image" else value
         for mode, button in getattr(self, "image_mode_buttons", {}).items():
             button.blockSignals(True)
             button.setChecked(value == mode)
             button.blockSignals(False)
         sem_visible = value == "SEM"
+        if sem_visible or template is None:
+            self.blink_button.setChecked(False)
+            self.preview.begin_edit(None)
+        self.show_sem_box.setEnabled(sem_visible)
+        self.browse_sem_button.setEnabled(template is not None)
+        has_sem = bool(template and template.get("has_sem_image"))
+        self.show_sem_button.setEnabled(has_sem)
+        self.sem_more.setEnabled(has_sem)
+        for control in (self.edit_box_button, self.draw_ca_button, self.reset_boxes_button, self.blink_button):
+            control.setEnabled(template is not None and not sem_visible)
+        self.search_threshold.setEnabled(template is not None)
         if hasattr(self, "sem_detail_widget"):
             self.sem_detail_widget.setVisible(sem_visible)
         if hasattr(self, "show_sem_button"):
@@ -1114,24 +1660,35 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.preview.update()
         self.golden_preview.update()
 
+    def _fit_images(self):
+        for preview in (self.preview, self.golden_preview):
+            preview.focus_point = (.5, .5)
+            preview.update()
+        self.zoom.setValue(100)
+
     def _zoom_changed(self, value):
         self.state["zoom"] = int(value)
+        self.zoom.setToolTip(f"{value}%")
         self.preview.update()
         self.golden_preview.update()
 
     def _selection_changed(self):
+        if self._loading:
+            return
+        self._update_template_buttons()
         row = self.table.currentRow()
+        if self.preview.selected != row:
+            self.preview.begin_edit(None)
+            self.preview.focus_point = self.golden_preview.focus_point = (.5, .5)
         self.preview.selected = row
         self.golden_preview.selected = row
-        self.preview.update()
-        self.golden_preview.update()
+        self._image_changed(self.image_type.currentText())
         if not 0 <= row < len(self.state["templates"]):
             self.confidence_value.setText("-")
             self.uniqueness_value.setText("-")
+            self.details.setText("Select a template to inspect its image parameters.")
             return
         template = self.state["templates"][row]
-        if self.image_type.currentText() == "SEM" and not template.get("has_sem_image"):
-            self.image_type.setCurrentText("Test")
         sem = template.setdefault("sem", default_sem_state())
         self.sem_match.blockSignals(True)
         self.sem_match.clear()
@@ -1146,23 +1703,11 @@ class NanoPointImageTemplatesDialog(QDialog):
         self.search_threshold.blockSignals(True)
         self.search_threshold.setValue(float(template.get("search_threshold", 0.75)))
         self.search_threshold.blockSignals(False)
-        mca = int(self.state.get("mca_size", 5))
-        noise = int(self.state.get("noise_box_size", 64))
-        care_area = template.get("care_area", [0.30, 0.34, 0.40, 0.24])
-        noise_box = template.get("noise_box", [0.15, 0.15, 0.70, 0.62])
-        poi_box = template.get("poi_box", [0.47, 0.45, 0.06, 0.08])
-        self.show_ca.setText(
-            f"Care Area  {mca} x {mca} pixels @ {care_area[0]:.2f}, {care_area[1]:.2f}"
-        )
-        self.show_noise.setText(
-            f"Noise  {noise} x {noise} pixels @ {noise_box[0]:.2f}, {noise_box[1]:.2f}"
-        )
-        self.show_poi.setText(
-            f"POI  {max(1, int(poi_box[2] * 100))} x {max(1, int(poi_box[3] * 100))} pixels"
-        )
-        sem_visible = self.image_type.currentText() == "SEM"
-        self.sem_detail_widget.setVisible(sem_visible)
-        self.show_sem_button.setText("Hide SEM Image" if sem_visible else "Show SEM Image")
+        image, _ = patch_images(template)
+        for check, label, key in ((self.show_ca, "Care Area", "care_area"),
+                                  (self.show_noise, "Noise", "noise_box"), (self.show_poi, "POI", "poi_box")):
+            x, y, w, h = pixel_box(template[key], image)
+            check.setText(f"{label}  {w} × {h} px @ {x}, {y}")
         self.details.setText(
             f"Reference Die: {self.state['reference_die']}    "
             f"Location: {template.get('location')}    "
@@ -1180,21 +1725,48 @@ class NanoPointImageTemplatesDialog(QDialog):
             if item.column() == 0:
                 template["name"] = item.text().strip()
             elif item.column() == 3:
-                template["search_threshold"] = float(item.text())
+                threshold = float(item.text())
+                if not .5 <= threshold <= 1:
+                    raise ValueError
+                template["search_threshold"] = threshold
             elif item.column() == 4:
                 template["search"] = item.checkState() == Qt.Checked
-            elif item.column() == 5:
-                template["class_code"] = int(item.text())
-            elif item.column() == 8:
-                template["linked_care_area"] = item.text().strip()
         except ValueError:
-            QMessageBox.warning(self, "Template Settings", "Enter a valid numeric value.")
+            QMessageBox.warning(self, "Template Settings", "Search Threshold must be between 0.5 and 1.")
             self._refresh()
             return
-        self.state["poi_search_complete"] = False
+        if item.column() in (3, 4):
+            if item.column() == 3 or (template["search"] and "poi_sites" not in template):
+                self.state["poi_search_complete"] = False
+            self._refresh_locations()
+            self._selection_changed()
+
+    def _refresh_locations(self):
+        self._loading = True
+        for row, template in enumerate(self.state["templates"]):
+            current = self.state["poi_search_complete"] and template.get("search", True)
+            matches = template.get("poi_matches") if current else None
+            location = self.table.item(row, 6)
+            if matches:
+                points = [f"({x}, {y})" for x, y in matches]
+                location.setText(points[0] + (f"  +{len(points) - 1}" if len(points) > 1 else ""))
+                location.setToolTip("POI (pixels)\n" + "\n".join(points))
+            else:
+                point = template.get("location") or []
+                text = "(" + ", ".join(f"{float(v):.3f}" for v in point) + ")" if point else ""
+                location.setText(text)
+                location.setToolTip(f"Source location {text}" if text else "")
+            care = self.table.item(row, 8)
+            name = template.get("linked_care_area", "") if current and template.get("poi_sites", True) else ""
+            care.setText(name)
+            care.setToolTip(name)
+            care.setBackground(QBrush() if name else QBrush(QColor("#d2d2cf"), Qt.BDiagPattern))
+        self._loading = False
 
     def _refresh(self):
         self._loading = True
+        self.preview.clear_cache()
+        self.golden_preview.clear_cache()
         self.table.setRowCount(len(self.state["templates"]))
         for row, template in enumerate(self.state["templates"]):
             values = [
@@ -1204,31 +1776,32 @@ class NanoPointImageTemplatesDialog(QDialog):
                 f"{float(template.get('search_threshold', 0.75)):.3f}",
                 "",
                 str(template.get("class_code", 0)),
-                ", ".join(str(value) for value in template.get("location", [])),
                 "",
-                template.get("linked_care_area", ""),
+                "",
+                "",
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                if column in (1, 2, 6, 7):
+                if column in (0, 5):
+                    item.setToolTip(value)
+                if column not in (0, 3):
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if column in (1, 2, 3, 5, 6):
+                    item.setTextAlignment(Qt.AlignCenter)
                 if column == 7:
-                    item.setIcon(nanopoint_thumbnail_icon(template.get("has_sem_image")))
+                    item.setIcon(nanopoint_thumbnail_icon(template))
                 if column == 4:
                     item.setCheckState(Qt.Checked if template.get("search", True) else Qt.Unchecked)
                 self.table.setItem(row, column, item)
-            self.table.setRowHeight(row, 42)
-        self._loading = False
-        source = self.state.get("defect_source")
-        self.source.setText(
-            f"Defect Source: {Path(source).name}" if source else "Defect Source: Not selected"
-        )
+            self.table.setRowHeight(row, 56)
+        self._refresh_locations()
         self.preview.state = self.state
         self.golden_preview.state = self.state
         self.preview.update()
         self.golden_preview.update()
         if self.state["templates"] and self.table.currentRow() < 0:
             self.table.selectRow(0)
+        self._selection_changed()
 
     def _finish(self):
         errors = validate_nanopoint_state(self.state)
@@ -1236,6 +1809,10 @@ class NanoPointImageTemplatesDialog(QDialog):
             QMessageBox.warning(self, "NanoPoint Image Templates", "\n".join(errors))
             return
         self.result_state = deepcopy(self.state)
+        for template in self.result_state["templates"]:
+            if not self.state["poi_search_complete"] or not template.get("search", True):
+                template.pop("poi_matches", None)
+                template.pop("poi_sites", None)
         self.accept()
 
     def done(self, result):
@@ -1299,181 +1876,209 @@ class NanoPointPreview(QWidget):
         self.forced_image_type = forced_image_type
         self.selected = -1
         self.editing_box = None
+        self.pointer = None
+        self.focus_point = (.5, .5)
+        self.begin_edit(None)
+        self.clear_cache()
+        self.setMouseTracking(True)
+        self.setMinimumSize(120, 150)
+        self.setStatusTip("Click a point to center the zoom. Use Zoom to Fit to reset.")
+        tile = QPixmap(20, 20)
+        tile.fill(QColor("#f5f5f5"))
+        painter = QPainter(tile)
+        for offset in (0, 10):
+            painter.fillRect(offset, offset, 10, 10, QColor("#d1d1d1"))
+        painter.end()
+        self.background = QBrush(tile)
+
+    def clear_cache(self):
+        self._cache_key = None
+        self._image = QImage()
+
+    def _current_image(self):
+        if not 0 <= self.selected < len(self.state["templates"]):
+            return QImage()
+        template = self.state["templates"][self.selected]
+        mode = self.forced_image_type or self.state["image_type"]
+        sem = template.get("sem") or {}
+        scale = tuple(self.state.get(k) for k in (
+            "false_colors", "auto_scale", "color_scale_min", "color_scale_max"
+        )) if mode == "Difference" else ()
+        key = (self.selected, mode, self._axes(), scale, sem.get("path"), sem.get("rotation"))
+        if key == self._cache_key:
+            return self._image
+        if mode == "SEM":
+            image = QImage(sem["path"]) if sem.get("path") else QImage()
+            if sem.get("rotation"):
+                image = image.transformed(QTransform().rotate(sem["rotation"]))
+        elif mode == "Golden" and template.get("golden_path"):
+            image = QImage(template["golden_path"])
+        else:
+            test, ref = patch_images(template)
+            if mode == "Difference":
+                image = display_image(difference_image(test, ref), self.state)
+            elif mode in ("Golden", "Reference"):
+                image = ref
+            else:
+                image = test
+        self._image = image.mirrored(*self._axes()) if any(self._axes()) else image
+        self._cache_key = key
+        return self._image
+
+    def begin_edit(self, key, draw=False):
+        self.editing_box = key
+        self.draw_new = draw
         self.drag_start = None
-        self.drag_current = None
-        self.setMinimumSize(360, 210)
+        self.draft = None
+        self.setCursor(Qt.CrossCursor if key else Qt.ArrowCursor)
+        self.update()
 
     def mousePressEvent(self, event):
-        if self.editing_box is None:
+        if event.button() != Qt.LeftButton or self._current_image().isNull():
             return
         pos = event.position() if hasattr(event, "position") else event.pos()
-        self.drag_start = (pos.x(), pos.y())
-        self.drag_current = self.drag_start
+        left, top, width, height = self._view_rect()
+        if not QRectF(left, top, width, height).contains(pos.x(), pos.y()):
+            return
+        if not self.editing_box:
+            self.focus_point = ((pos.x() - left) / width, (pos.y() - top) / height)
+            self.update()
+            return
+        self.drag_start = self._view_to_normalized(pos.x(), pos.y())
+        self.base_box = self.state["templates"][self.selected][self.editing_box]
+        x, y, w, h = self.base_box
+        u, v = self.drag_start
+        self.draft = None
+        self.drag_mode = "draw"
+        if not self.draw_new:
+            # Reserve the center for moving even when a 5-pixel MCA is very small.
+            tx, ty = min(5 / width, w / 4), min(5 / height, h / 4)
+            if not (x - tx <= u <= x + w + tx and y - ty <= v <= y + h + ty):
+                self.drag_start = None
+                return
+            horizontal = "l" if u <= x + tx else "r" if u >= x + w - tx else ""
+            vertical = "t" if v <= y + ty else "b" if v >= y + h - ty else ""
+            self.drag_mode = horizontal + vertical or "move"
+
+    def _drag_region(self, pos):
+        u, v = self._view_to_normalized(pos.x(), pos.y())
+        a, b = self.drag_start
+        if self.drag_mode == "draw":
+            return [min(a, u), min(b, v), abs(u - a), abs(v - b)]
+        x, y, w, h = self.base_box
+        if self.drag_mode == "move":
+            return [max(0, min(1 - w, x + u - a)), max(0, min(1 - h, y + v - b)), w, h]
+        right, bottom = x + w, y + h
+        if "l" in self.drag_mode:
+            x = u
+        if "r" in self.drag_mode:
+            right = u
+        if "t" in self.drag_mode:
+            y = v
+        if "b" in self.drag_mode:
+            bottom = v
+        return [x, y, right - x, bottom - y]
 
     def mouseMoveEvent(self, event):
-        if self.drag_start is None:
-            return
         pos = event.position() if hasattr(event, "position") else event.pos()
-        self.drag_current = (pos.x(), pos.y())
+        self.pointer = (pos.x(), pos.y())
+        if self.drag_start is not None:
+            self.draft = self._drag_region(pos)
+        if self.drag_start is not None or self.state.get("magnifier"):
+            self.update()
+
+    def leaveEvent(self, event):
+        self.pointer = None
         self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self.drag_start is None:
+        if self.drag_start is None or event.button() != Qt.LeftButton:
             return
         pos = event.position() if hasattr(event, "position") else event.pos()
-        x1, y1 = self.drag_start
-        x2, y2 = pos.x(), pos.y()
-        self.drag_start = None
-        self.drag_current = None
-        if abs(x2 - x1) < 5 or abs(y2 - y1) < 5:
-            return
-        nx1, ny1 = self._view_to_normalized(x1, y1)
-        nx2, ny2 = self._view_to_normalized(x2, y2)
-        region = [
-            min(nx1, nx2),
-            min(ny1, ny2),
-            abs(nx2 - nx1),
-            abs(ny2 - ny1),
-        ]
-        if self.on_box_changed:
+        region = self._drag_region(pos)
+        self.draft = self.drag_start = None
+        image = self._current_image()
+        if (region[2] * image.width() >= 1 and region[3] * image.height() >= 1
+                and self.on_box_changed and region != self.base_box):
             self.on_box_changed(self.editing_box, region)
         self.update()
+
+    def _draw_lens(self, painter, image, view):
+        if not self.pointer or not self.state.get("magnifier") or self.drag_start is not None:
+            return
+        x, y = self.pointer
+        if not view.contains(x, y):
+            return
+        size = min(144, min(self.width(), self.height()) // 2)
+        left = min(max(1, x - size / 2), self.width() - size - 1)
+        top = y + 16 if y + size + 16 < self.height() else max(1, y - size - 16)
+        lens = QRectF(left, top, size, size)
+        painter.save()
+        painter.setClipRect(lens)
+        painter.fillRect(lens, self.background)
+        # Keep the pixel under the pointer at the center, even at image boundaries.
+        factor = max(2., 8 * image.width() / view.width())
+        pitch = view.width() * factor / image.width()
+        ox = lens.center().x() - (x - view.left()) * factor
+        oy = lens.center().y() - (y - view.top()) * factor
+        painter.drawImage(QRectF(ox, oy, view.width() * factor, view.height() * factor), image)
+        if self.state.get("magnifier_grid"):
+            painter.setPen(QPen(QColor(140, 160, 180, 170), 1))
+            for i in range(int(size / pitch) + 1):
+                gx = int(left + (ox - left) % pitch + i * pitch)
+                gy = int(top + (oy - top) % pitch + i * pitch)
+                painter.drawLine(gx, int(top), gx, int(top + size))
+                painter.drawLine(int(left), gy, int(left + size), gy)
+        painter.restore()
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#365b83"), 2))
+        painter.drawRect(lens)
+
 
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            image_type = self.forced_image_type or self.state.get("image_type", "Test")
-            painter.fillRect(self.rect(), QColor("#090b0c"))
-            zoom = max(0.25, float(self.state.get("zoom", 100)) / 100)
-            left, top, view_width, view_height = self._view_rect()
-            if image_type == "SEM":
-                painter.fillRect(
-                    int(left), int(top), int(view_width), int(view_height), QColor("#55585b")
-                )
-                spacing = max(3, int(30 * zoom))
-                painter.setPen(QPen(QColor("#8e9495"), 1))
-                x = left
-                while x <= left + view_width:
-                    painter.drawLine(int(x), int(top), int(x), int(top + view_height))
-                    x += spacing
-                y = top
-                while y <= top + view_height:
-                    painter.drawLine(int(left), int(y), int(left + view_width), int(y))
-                    y += spacing
-            else:
-                band = max(6, int(view_height / 5))
-                tile = max(6, int(10 * zoom))
-                for band_top in (top, top + view_height - band):
-                    y = band_top
-                    while y < band_top + band:
-                        x = left
-                        while x < left + view_width:
-                            parity = (int((x - left) / tile) + int((y - band_top) / tile)) % 2
-                            painter.fillRect(
-                                int(x),
-                                int(y),
-                                tile,
-                                tile,
-                                QColor("#f2f2f0" if parity else "#c7c7c3"),
-                            )
-                            x += tile
-                        y += tile
-                center_x = left + view_width / 2
-                center_y = top + view_height / 2
-                painter.setPen(QPen(QColor("#f5f5f3"), 2))
-                painter.drawLine(
-                    int(left + view_width / 12),
-                    int(center_y),
-                    int(left + view_width * 11 / 12),
-                    int(center_y),
-                )
-                painter.drawRect(
-                    int(left + view_width / 3),
-                    int(center_y - 8 * zoom),
-                    int(view_width / 3),
-                    max(1, int(16 * zoom)),
-                )
-                painter.drawLine(
-                    int(center_x),
-                    int(center_y - 16 * zoom),
-                    int(center_x),
-                    int(center_y + 16 * zoom),
-                )
-                painter.setPen(QPen(QColor("#626665"), 1))
-                for offset in (-24, -12, 12, 24):
-                    painter.drawLine(
-                        int(center_x + offset * zoom),
-                        int(center_y - 12 * zoom),
-                        int(center_x + offset * zoom),
-                        int(center_y + 12 * zoom),
-                    )
-            template = (
-                self.state.get("templates", [])[self.selected]
-                if 0 <= self.selected < len(self.state.get("templates", []))
-                else {}
-            )
-            boxes = {
-                "noise_box": template.get("noise_box", [0.15, 0.15, 0.70, 0.62]),
-                "care_area": template.get("care_area", [0.30, 0.34, 0.40, 0.24]),
-                "poi_box": template.get("poi_box", [0.47, 0.45, 0.06, 0.08]),
-            }
-            if self.state.get("show_noise"):
-                painter.setBrush(QColor(110, 105, 35, 70))
-                painter.setPen(QPen(QColor("#b7aa35"), 1))
-                self._draw_normalized_box(painter, boxes["noise_box"])
-            if self.state.get("show_ca"):
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#ffe000"), 3))
-                self._draw_normalized_box(painter, boxes["care_area"])
-            if self.state.get("show_poi"):
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#ff3030"), 2))
-                self._draw_normalized_box(painter, boxes["poi_box"])
-            if self.state.get("magnifier"):
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#ffffff"), 2))
-                size = min(self.width(), self.height()) // 3
-                painter.drawRect(self.width() // 2 - size // 2, self.height() // 2 - size // 2, size, size)
-            if self.state.get("magnifier_grid"):
-                painter.setPen(QPen(QColor("#ffffff"), 1))
-                size = min(self.width(), self.height()) // 3
-                left = self.width() // 2 - size // 2
-                top = self.height() // 2 - size // 2
-                for index in range(1, 4):
-                    painter.drawLine(left + index * size // 4, top, left + index * size // 4, top + size)
-                    painter.drawLine(left, top + index * size // 4, left + size, top + index * size // 4)
-            if image_type == "SEM" and 0 <= self.selected < len(self.state.get("templates", [])):
-                template = self.state["templates"][self.selected]
+            painter.fillRect(self.rect(), self.background)
+            if not 0 <= self.selected < len(self.state["templates"]):
+                return
+            image = self._current_image()
+            mode = self.forced_image_type or self.state["image_type"]
+            if image.isNull():
+                painter.drawText(self.rect(), Qt.AlignCenter, f"{mode} image unavailable")
+                return
+            view = QRectF(*self._view_rect())
+            painter.drawImage(view, image)
+            template = self.state["templates"][self.selected]
+            painter.setBrush(Qt.NoBrush)
+            for key, option in (("noise_box", "show_noise"), ("care_area", "show_ca"), ("poi_box", "show_poi")):
+                if not self.state.get(option):
+                    continue
+                painter.setPen(QPen(QColor(BOX_COLORS[key]), 1))
+                region = template[key]
+                if self.editing_box == key and self.draft:
+                    region = self.draft
+                self._draw_normalized_box(painter, region)
+                if self.editing_box == key and not self.draw_new:
+                    x, y, w, h = self._region_view_rect(region)
+                    for cx in (x, x + w):
+                        for cy in (y, y + h):
+                            painter.fillRect(cx - 2, cy - 2, 4, 4, QColor(BOX_COLORS[key]))
+            if mode == "SEM":
                 sem = template.get("sem") or {}
-                matches = sem.get("matches") or []
-                for index, match in enumerate(matches):
-                    x, y, width, height = match.get("area", [0, 0, 0, 0])
-                    color = "#00ff66" if index == int(sem.get("selected_match", -1)) else "#ffcc00"
+                for index, match in enumerate(sem.get("matches") or []):
+                    color = "#00ff66" if index == sem.get("selected_match") else "#ffcc00"
                     painter.setPen(QPen(QColor(color), 2))
-                    painter.drawRect(*self._region_view_rect([x, y, width, height]))
+                    self._draw_normalized_box(painter, match["area"])
                 if self.state.get("show_sem_bounding_box"):
-                    bounding = QColor("#ff3030")
-                    bounding.setAlpha(max(20, int(255 * int(self.state.get("sem_opacity", 60)) / 100)))
+                    bounding = QColor(BOX_COLORS["sem"])
+                    bounding.setAlpha(int(255 * self.state.get("sem_opacity", 60) / 100))
                     painter.setPen(QPen(bounding, 2))
-                    painter.drawRect(
-                        int(left + 55 * zoom),
-                        int(top + 55 * zoom),
-                        max(1, int(view_width - 110 * zoom)),
-                        max(1, int(view_height - 110 * zoom)),
-                    )
-            if self.drag_start and self.drag_current:
-                x1, y1 = self.drag_start
-                x2, y2 = self.drag_current
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#ffffff"), 2, Qt.DashLine))
-                painter.drawRect(
-                    int(min(x1, x2)),
-                    int(min(y1, y2)),
-                    int(abs(x2 - x1)),
-                    int(abs(y2 - y1)),
-                )
+                    painter.drawRect(view.adjusted(1, 1, -1, -1))
+            self._draw_lens(painter, image, view)
         finally:
             painter.end()
+
 
     def _draw_normalized_box(self, painter, region):
         painter.drawRect(*self._region_view_rect(region))
@@ -1482,15 +2087,25 @@ class NanoPointPreview(QWidget):
         zoom = max(0.25, float(self.state.get("zoom", 100)) / 100)
         width = max(1.0, float(self.width()) * zoom)
         height = max(1.0, float(self.height()) * zoom)
-        return (
-            (float(self.width()) - width) / 2,
-            (float(self.height()) - height) / 2,
-            width,
-            height,
-        )
+        image = self._current_image()
+        if not image.isNull():
+            factor = min(width / image.width(), height / image.height())
+            width, height = factor * image.width(), factor * image.height()
+        def origin(pane, span, focus):
+            if span <= pane:
+                return (pane - span) / 2
+            return max(pane - span, min(0, pane / 2 - span * focus))
+
+        return (origin(self.width(), width, self.focus_point[0]),
+                origin(self.height(), height, self.focus_point[1]), width, height)
 
     def _region_view_rect(self, region):
         x, y, width, height = [float(value) for value in region[:4]]
+        horizontal, vertical = self._axes()
+        if horizontal:
+            x = 1 - x - width
+        if vertical:
+            y = 1 - y - height
         left, top, view_width, view_height = self._view_rect()
         return (
             int(left + x * view_width),
@@ -1499,9 +2114,16 @@ class NanoPointPreview(QWidget):
             max(1, int(height * view_height)),
         )
 
+    def _axes(self):
+        if self.state.get("image_type") == "SEM" and not self.forced_image_type:
+            return False, False
+        if 0 <= self.selected < len(self.state["templates"]):
+            return _preview_axes(self.state["templates"][self.selected])
+        return False, False
+
     def _view_to_normalized(self, x, y):
         left, top, view_width, view_height = self._view_rect()
-        return (
-            max(0.0, min(1.0, (float(x) - left) / view_width)),
-            max(0.0, min(1.0, (float(y) - top) / view_height)),
-        )
+        u = max(0.0, min(1.0, (float(x) - left) / view_width))
+        v = max(0.0, min(1.0, (float(y) - top) / view_height))
+        horizontal, vertical = self._axes()
+        return (1 - u if horizontal else u, 1 - v if vertical else v)

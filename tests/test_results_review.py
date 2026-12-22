@@ -134,7 +134,9 @@ class ResultsReviewTests(unittest.TestCase):
         self.assertEqual(normalized["operations"][0]["name"], "Sampling")
         self.assertEqual(normalized["operations"][0]["type"], "Analysis")
         self.assertEqual(normalized["operations"][1]["name"], "General Filter")
-        self.assertEqual(len(normalized["operations"]), 14)
+        self.assertEqual(len(normalized["operations"]), 15)
+        self.assertIn({"name": "CAG Code Assignment", "type": "Analysis", "enabled": False},
+                      normalized["operations"])
         self.assertIn("Production", normalized["templates"])
 
     def test_filter_analysis_executes_ordered_filter_then_analysis(self):

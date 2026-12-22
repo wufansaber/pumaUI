@@ -117,7 +117,7 @@ class SelectDefectDataDialog(QDialog):
                     "inspection_geometry", "selected_tests", "defects", "die_pitch_x", "die_pitch_y",
                     "wafer_diameter_mm", "sample_center_x", "sample_center_y", "die_origin_x", "die_origin_y",
                     "source_path", "source_lot_id", "slot", "wafer_orientation", "defect_record_spec",
-                    "source_defect_columns", "class_lookup", "sample_test_plan",
+                    "source_defect_columns", "class_lookup", "sample_test_plan", "die_image_path", "die_image_paths",
                 ) if key in lot
             }
             self.attached_data.update(
@@ -199,7 +199,7 @@ class SaveImportedLotResultDialog(SelectLotResultsDialog):
 
     def _accept(self):
         name = self.name_edit.text().strip()
-        limit = lot_result_name_limit(self.store.get_preferences())
+        limit = lot_result_name_limit(self.store.get_preferences(), self.store.path.with_name("config.xml"))
         if not name:
             error = "Lot Result Name is required."
         elif len(name) > limit:

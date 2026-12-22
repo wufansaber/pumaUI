@@ -27,6 +27,10 @@ $exe = Join-Path $projectRoot "dist\Puma9980UI\Puma9980UI.exe"
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Expected executable was not created: $exe"
 }
+$config = Join-Path (Split-Path -Parent $exe) "config.xml"
+if ((Get-FileHash -LiteralPath $config).Hash -ne (Get-FileHash -LiteralPath (Join-Path $projectRoot "config.xml")).Hash) {
+    throw "Packaged config.xml does not match the project defaults."
+}
 $keyGeneratorExe = Join-Path $projectRoot "dist\Puma9980KeyGenerator\Puma9980KeyGenerator.exe"
 if (-not (Test-Path -LiteralPath $keyGeneratorExe)) {
     throw "Expected key generator executable was not created: $keyGeneratorExe"
@@ -76,6 +80,7 @@ Compress-Archive -LiteralPath (Join-Path $projectRoot "dist\Puma9980KeyGenerator
 $adminBundle = Join-Path $releaseDir "Puma9980UI-Admin-Windows.zip"
 $bundleItems = @(
     $exe
+    $config
     (Join-Path (Split-Path -Parent $exe) "_internal")
     (Split-Path -Parent $keyGeneratorExe)
 )

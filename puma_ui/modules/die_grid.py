@@ -62,7 +62,19 @@ def excluded_group(group):
             or "do not" in str(group.get("name", "")).lower())
 
 
-def care_rectangles(test):
+def inspection_rectangle(area, state):
+    """Inset the inspection mask in die units without changing the editable rectangle."""
+    border = state.get("border")
+    size = state.get("die_size_um")
+    if not border or not size or state.get("coordinate_space") == "wafer":
+        return area[:4]
+    dx = max(0.0, float(border.get("x", 0))) / float(size[0])
+    dy = max(0.0, float(border.get("y", 0))) / float(size[1])
+    x, y, w, h = area[:4]
+    return [x + dx, y + dy, max(0, w - 2 * dx), max(0, h - 2 * dy)]
+
+
+def care_rectangles(test, *, apply_border=False):
     care, excluded = [], []
     state = test.get("care_areas") or {}
     wafer = state.get("coordinate_space") == "wafer"
@@ -76,7 +88,10 @@ def care_rectangles(test):
             if len(area) >= 4 and area[2] > 0 and area[3] > 0:
                 if wafer and wafer_care_area(area) <= 0:
                     continue
-                (excluded if skip or "DCA" in area[4:] else care).append(area[:4])
+                if skip or "DCA" in area[4:]:
+                    excluded.append(area[:4])
+                else:
+                    care.append(inspection_rectangle(area, state) if apply_border else area[:4])
     return care, excluded
 
 
@@ -379,7 +394,7 @@ def inspection_geometry(layout, tests):
         plan = test.get("sample_plan") or {}
         if plan.get("inspection_type") not in ("Partial Die", "Inner Die"):
             continue
-        care, excluded = care_rectangles(test)
+        care, excluded = care_rectangles(test, apply_border=True)
         layers[test.get("name", "Test 1")] = {
             "plan": {k: plan[k] for k in keys if k in plan}, "care": care, "excluded": excluded,
         }

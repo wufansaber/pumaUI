@@ -29,6 +29,39 @@ Use the Wafer Handling toolbar button to map a carrier, choose one of 25 slots o
 
 Open `Set Up > Tests`. Add, copy, delete, rename, and orient tests in the test matrix. Configure Inspection Optics, Collection Optics, Fourier Filter, Care Areas, Light Training, Segmentation, Sample Plan, Sensitivity, Defect Filters, iDO/NEF classifiers, and Single Die Inspection from each test row. A test must pass validation before it can be assigned to a Lot Plan.
 
+### NP Image Templates
+
+For an aligned patterned wafer with Premap and Light Training complete, open `Set Up > Tests > NP Image Templates`. Select defect data, mark targets, choose **Import Marked**, then **Grab Images** and **Search POI**. Use the splitters to resize the list, previews and controls. **Finish** applies the search to this test. **Cancel** discards the draft. Each matched target gets one Care Area Group, including its flips. A test can contain 30 target types.
+
+Use the folder button **Select Defect Data** to select a lot or import KLARF. Its arrow also opens JSON or KLARF files directly. Changing sources asks for confirmation before clearing existing templates in the draft. **Review** and **Mark HotSpots** open Review. Select defects, mark them and click **End** to return. **Import Marked** skips targets already in the grid. Use Ctrl or Shift to select multiple rows for deletion or flipping. Each flip button toggles one additional search variant. The previews show the most recently enabled variant. Turn all flips off to see the original. The row shortcut menu offers the same flip and delete actions.
+
+Click the wafer icon **Reference Die** to select a die on the map within the template page. **Cancel** keeps the previous selection. Confirming a different die clears the earlier capture and POI results. **Grab Images** collects missing images. Use the arrow and **Re-Grab all Images** to refresh every template. **Search POI** processes rows checked in the Search column. The blue **Information** button opens or closes the status panel above the controls.
+
+Edit **Search Threshold** from 0.5 to 1 and check **Search** for each target to include. After **Search POI**, **Location** shows the first matched pixel and the number of additional matches. Hover over the cell to see all locations. **Linked Care Area** shows the associated group. A hatched cell means no current link.
+
+Select a row to inspect its **Template Image**. Click a point in the image and use the zoom slider or buttons to enlarge that region. **Zoom to Fit** restores the centered view. Turn on **Magnifier** and move the pointer over either image. **Magnifier Grid** adds pixel boundaries. Use the arrow beside **Blink** to alternate between any pair of Test, Reference and Difference, or all three. Click **Blink** again to stop.
+
+Use **Draw CA** to draw a rectangle. Choose Care Area, Noise or POI under **Edit Box**, then drag inside the box to move it or drag its edge to resize. **Reset Boxes** centers all three boxes at their configured sizes. Repeat **Search POI** after changing box geometry or the search threshold.
+
+**False Colors** and **Auto Scale** affect only the Difference preview. Clear Auto Scale to adjust the lower and upper limits with the two sliders or number fields. **Browse SEM Image** attaches a local file to the current row. **Show SEM Image** enables the blue SEM bounding box control. **Hide SEM Image** returns to the previously selected optical image. Defect records may include optional `sem_path` and `golden_path` fields. The Golden panel uses the reference image if no separate golden image is supplied.
+
+For image-based evaluation, select a JSON file with image paths relative to that file. For example,
+
+```json
+{
+  "die_image_paths": {"0,0": "origin.png", "-2,1": "second.png"},
+  "defects": [
+    {"id": 1, "name": "Bridge", "marked": true, "image_path": "patch.png", "reference_path": "golden.png"}
+  ]
+}
+```
+
+Use aligned, equal-size die images keyed by column and row relative to the origin. For a single die, use `"die_image_path": "origin.png"` in place of the map. Search locates the pattern on the reference die at integer offsets and records local measurements at the same positions on each supplied die. Keep source images available for preview and repeat searches. Without a die image, the simulator labels the generated view **Simulated die**.
+
+To capture a Test patch from the selected die, supply `"die_pixel": [140, 140]` on a defect record. Coordinates are zero-based integer pixels from the top left. The simulator stores a 256 × 256 patch centered on that point, padding outside the die image with zeros. Without these coordinates, the simulator uses the supplied defect patch or its built-in pattern. A single image supplies the same data for every selection. Use the image map to compare different dies.
+
+The simulator compares the peak difference inside the MCA (default 5 × 5 pixels) with **Noise ×** times the local RMS difference outside the MCA (default window 64 × 64 pixels). The initial multiplier is 3.0. The uniqueness indicator is the reciprocal of the match count. Changes to optics require grabbing and searching again. Changing pixel size or orientation also resets the template boxes.
+
 ## Lot Plan and post processing
 
 Open Lot Plan from the left setup panel. Assign tests to any of 25 wafer slots, define test and unload repeats, choose backups/transfers, and protect the plan. A protected repeating plan exposes only Repeat Count while running.

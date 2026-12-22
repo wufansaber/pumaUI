@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import math
 import random
 import re
+import sys
+from xml.etree import ElementTree
 from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
-from ...machine_profile import UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
+from ...machine_profile import COPY_FILL_MIN_GAP_UM, UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
 from ..die_grid import (
-    InspectionGrid, care_rectangles, excluded_group, inside_care_area, inspection_geometry, inspection_layout, wafer_layers_coverage,
+    InspectionGrid, care_rectangles, excluded_group, inside_care_area, inspection_geometry,
+    inspection_layout, inspection_rectangle, wafer_layers_coverage,
 )
 from ..reticle import reticle_indices
 from ..klarf_output import ORIENTATIONS, orientation_degrees
@@ -132,20 +137,27 @@ def default_run_setup(recipe: dict) -> dict:
     }
 
 
+def default_config_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).with_name("config.xml")
+    return Path(__file__).resolve().parents[3] / "config.xml"
+
+
+@lru_cache(maxsize=1)
+def _config_defaults(path: Path) -> dict[str, str]:
+    """Read the shipped defaults once per launch, including DATA_TRANSFER."""
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError):
+        return {}
+    return {node.tag: (node.text or "").strip() for node in root.iter() if not len(node)}
+
+
 def config_tag(preferences, name: str, default: str = "0", config_path=None) -> str:
-    """Read one config.xml tag. A file on disk overrides the stored preferences."""
-    value = str(default)
-    config = {}
-    if isinstance(preferences, dict):
-        raw = preferences.get("config_xml", preferences)
-        if isinstance(raw, dict) and name in raw:
-            config = raw
-        elif name in preferences:
-            config = preferences
-    if name in config:
-        value = str(config.get(name)).strip()
+    """Per-tag precedence: local XML, saved settings, distribution XML, code."""
+    # Local overrides also accept legacy fragments with unbound dt:dt attributes.
     path = Path(config_path) if config_path else None
-    if path is not None and path.is_file():
+    if path is not None:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -156,17 +168,39 @@ def config_tag(preferences, name: str, default: str = "0", config_path=None) -> 
             re.IGNORECASE | re.DOTALL,
         )
         if match:
-            value = match.group(1).strip()
-    return value
+            return match.group(1).strip()
+    if isinstance(preferences, dict):
+        raw = preferences.get("config_xml")
+        if isinstance(raw, dict) and name in raw:
+            return str(raw[name]).strip()
+        if name in preferences:
+            return str(preferences[name]).strip()
+    return _config_defaults(default_config_path()).get(name, str(default))
 
 
-def _positive_config_limit(store, key, default):
+def cag_mapping_enabled(preferences=None, config_path=None):
+    return config_tag(preferences, "ENABLE_CAGID_TO_TESTID_MAPPING", "0", config_path) == "1"
+
+
+def _machine_setting(store, key, default):
     if store is None:
-        return default
+        return config_tag(None, key, str(default))
     path = store.path.with_name("Config.xml")
     if not path.is_file():
         path = path.with_name("config.xml")
-    value = config_tag(store.get_preferences(), key, str(default), path)
+    return config_tag(store.get_preferences(), key, str(default), path)
+
+
+def minimum_fill_gap_um(store=None):
+    try:
+        gap = float(_machine_setting(store, "COPY_FILL_MIN_GAP_UM", COPY_FILL_MIN_GAP_UM))
+    except ValueError:
+        return COPY_FILL_MIN_GAP_UM
+    return gap if math.isfinite(gap) and gap > 0 else COPY_FILL_MIN_GAP_UM
+
+
+def _positive_config_limit(store, key, default):
+    value = _machine_setting(store, key, default)
     try:
         limit = int(value)
     except ValueError:
@@ -1329,6 +1363,14 @@ def _parse_name_code_map(value) -> dict[str, int]:
     return mapping
 
 
+def _cag_test_id(value):
+    try:
+        code = int(str(value).strip())
+    except ValueError:
+        return None
+    return code if 1 <= code <= 32000 else None
+
+
 def _apply_cag_assignment(defects: list[dict], parameters: dict) -> dict:
     mapping = _parse_name_code_map(parameters.get("cag_name_code_map"))
     assigned = 0
@@ -1341,6 +1383,7 @@ def _apply_cag_assignment(defects: list[dict], parameters: dict) -> dict:
         )
         if name in mapping:
             defect["cag_code"] = mapping[name]
+        if _cag_test_id(defect.get("cag_code")) is not None:
             assigned += 1
     return {"mapping": mapping, "assigned_count": assigned}
 
@@ -1781,7 +1824,12 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
     layouts = {name: (test_layouts or {}).get(name, wafer_map or {}) for name in test_states}
     grids = {name: InspectionGrid(test.get("sample_plan") or {}, layouts[name])
              for name, test in test_states.items()}
-    rectangles = {name: care_rectangles(test) for name, test in test_states.items()}
+    # Generated micro areas belong to the NP pass only. Keep the regular scan independent.
+    rectangles = {}
+    for name, test in test_states.items():
+        care = test.get("care_areas") or {}
+        groups = [g for g in care.get("groups") or [] if not g.get("npi_template")]
+        rectangles[name] = care_rectangles({"care_areas": dict(care, groups=groups)}, apply_border=True)
     reticle_heights = {
         name: max(1, int(layout.get("reticle_size_height") or layout.get("reticle_height") or 1))
         for name, layout in layouts.items()
@@ -1812,7 +1860,10 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
         if plan.get("inspection_type") == "Inner Die" and not (grid.inner and grid.defined and positioned):
             mode = "Do Not Inspect"
         elif grid and (grid.partial or grid.defined) and positioned:
-            mode = grid.sample_point(defect, rectangles[test_name])
+            bounds = rectangles[test_name]
+            if defect.get("npi_target_id"):
+                bounds = ([], bounds[1])
+            mode = grid.sample_point(defect, bounds)
         if positioned and (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
             x, y = float(defect["x"]), float(defect["y"])
             if (x*x + y*y > 1 or not rectangles[test_name][0]
@@ -1874,13 +1925,13 @@ def _assign_care_group(defect, care, grid):
     else:
         _, _, u, v = grid.recipe_position(x, y)
     for group in care["groups"]:
-        if (not group.get("enabled", True) or excluded_group(group)
+        if (group.get("npi_template") or not group.get("enabled", True) or excluded_group(group)
                 or "Page Break" in group.get("kind", "")):
             continue
         for area in group.get("areas") or []:
             if len(area) < 4 or "DCA" in area[4:]:
                 continue
-            left, top, width, height = area[:4]
+            left, top, width, height = inspection_rectangle(area, care)
             if left <= u < left + width and top <= v < top + height:
                 defect["care_area_group"] = group.get("name", "")
                 if "cag_code" in group:
@@ -1908,7 +1959,9 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
         requested_region = str(defect.get("region_id", ""))
         threshold = (_assign_care_group(defect, test["care_areas"], grids[test_name])
                      if test_name in grids else None)
-        if threshold:
+        if defect.get("npi_target_id"):
+            region_name = requested_region or "NPI"
+        elif threshold:
             region_name = threshold
         elif requested_region in regions:
             region_name = requested_region
@@ -1922,7 +1975,9 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
             for name, settings in (region.get("algorithms") or {}).items()
             if settings.get("run")
         ]
-        if not active_algorithms:
+        if defect.get("npi_target_id"):
+            active_algorithms = ["NanoPoint"]
+        elif not active_algorithms:
             active_algorithms = ["HLAT"]
         defect["sensitivity_region"] = region_name
         defect["detection_algorithms"] = active_algorithms
@@ -2096,6 +2151,159 @@ def _apply_inspection_classifiers(defects, tests):
     return kept, execution, len(defects) - len(kept), feature_file
 
 
+def _remap_cag_result(result, recipe, selected_tests):
+    """Split the completed lot by device, leaving scan geometry and the source recipe intact."""
+    assignment = result["wpp_execution"]["cag_assignment"]
+    if not assignment or result["status"] != "Complete":
+        return
+    if not any(op.get("enabled") and op.get("name") == "Defect Limits"
+               and (op.get("parameters") or {}).get("remap_cag_to_test_id")
+               for op in recipe["wafer_post_processing"]["operations"]):
+        return
+    if not cag_mapping_enabled(recipe.get("_inspection_config"), recipe.get("_config_path")):
+        return
+
+    # Include devices with zero detections. Several groups can belong to one device.
+    originals = dict(zip(result["selected_tests"], selected_tests))
+    overrides = assignment["mapping"]
+    sources = {}
+    groups = {}
+    for source, test in originals.items():
+        for group in (test.get("care_areas") or {}).get("groups") or []:
+            if (not group.get("enabled", True) or excluded_group(group)
+                    or "Page Break" in group.get("kind", "")):
+                continue
+            code = _cag_test_id(overrides.get(group.get("name"), group.get("cag_code")))
+            if code is not None:
+                sources.setdefault(code, source)
+                groups.setdefault(code, []).append(dict(group, cag_code=code))
+
+    counts = Counter()
+    remapped = 0
+    for defect in result["defects"]:
+        source = defect["test"]
+        code = _cag_test_id(defect.get("cag_code"))
+        if code is not None and source in originals:
+            sources.setdefault(code, source)
+            defect.update(source_test=source, test_id=code, test=f"Test {code}")
+            remapped += 1
+        counts[defect["test"]] += 1
+    if not sources:
+        return
+
+    devices = {f"Test {code}": code for code in sorted(sources)}
+    # Unassigned defects (for example imported data with code 0) retain their scan.
+    names = list(devices) + [name for name in counts if name not in devices]
+    share = float(result["area"]) / len(names)
+    lot_tests = []
+    source_by_name = {name: sources.get(devices.get(name), name) for name in names}
+    for container, keys in (
+        (result, ("test_orientations", "collection_optics", "ctd_reference")),
+        (result["inspection_geometry"], ("test_layouts", "layers")),
+    ):
+        for key in keys:
+            if key in container:
+                values = container[key]
+                container[key] = {name: values[source] for name, source in source_by_name.items()
+                                  if source in values}
+    for name, source in source_by_name.items():
+        code = devices.get(name)
+        test = dict(originals.get(source, {}), name=name, area_cm2=share)
+        if code is not None:
+            test.update(test_id=code, source_test=source)
+            if code in groups:
+                test["care_areas"] = dict(test["care_areas"], groups=groups[code])
+        lot_tests.append(test)
+
+    # Private runtime keys include previous lots and machine preferences.
+    snapshot = {k: v for k, v in recipe.items() if not k.startswith("_") and k != "tests"}
+    result.update(
+        recipe=deepcopy(dict(snapshot, tests=lot_tests)),
+        selected_tests=names, test_names=names.copy(), tests=len(names),
+        test_defects=[counts[name] for name in names], test_areas=[share] * len(names),
+    )
+    assignment.update(remapped_count=remapped, test_ids=sorted(sources))
+    result["run_log"].append({
+        "time": _now(), "level": "Info",
+        "message": f"CAG Code Assignment remapped {remapped} defects to {len(devices)} device test IDs.",
+    })
+
+
+def _nanopoint_sites(sites, state, grid, simulated_cells, rng):
+    for site in sites:
+        if "observations" in site:
+            observations = site["observations"]
+        elif state.get("die_image_path"):
+            observations = [{"die": state.get("reference_die", (0, 0))}]
+        else:
+            # Synthetic wafer with no acquired images, one event per measured residual.
+            if simulated_cells:
+                yield site, rng.choice(simulated_cells)
+            continue
+        for observation in observations:
+            dx, dy = observation["die"]
+            col, row = grid.origin[0] + dx, grid.origin[1] - dy
+            if grid.eligible(col, row) and grid.mode(col, row) != "Do Not Inspect":
+                yield dict(site, **observation), (col, row)
+
+
+def _nanopoint_detections(test, layout, rng):
+    """Project reference-die hot spots onto the simulated wafer, without segmentation."""
+    state = test["nano_point_templates"]
+    grid = InspectionGrid(test.get("sample_plan") or {}, layout)
+    simulated_cells = [] if state.get("die_image_paths") or state.get("die_image_path") else list(
+        grid.cells(inspected=True)
+    )
+    groups = {g["npi_template"]: g for g in (test.get("care_areas") or {}).get("groups", [])
+              if g.get("npi_template")}
+    for index, template in enumerate(state.get("templates") or [], 1):
+        if not template.get("search", True):
+            continue
+        name = template.get("name") or f"Target {index}"
+        variants = ["Original", *template.get("flips", [])]
+        group = groups.get(name, {})
+        if not group.get("enabled", True) or group.get("requires_rescan") or excluded_group(group):
+            continue
+        sites = template.get("poi_sites")
+        if sites is None:
+            # Legacy recipes stored a completed search and scores but no site geometry.
+            sites = [dict(variant=v, area=[0, 0, 1, 1], score=template.get("confidence", 0),
+                          signal=180, noise=0, pixel=None) for v in variants]
+        elif template.get("group_created") and not group:
+            continue
+        for site, (col, row) in _nanopoint_sites(sites, state, grid, simulated_cells, rng):
+            variant = site["variant"]
+            limit = float(state.get("noise_multiplier", 3)) * site["noise"]
+            if (variant not in variants or site["score"] < template.get("search_threshold", .75)
+                    or site["signal"] <= limit):
+                continue
+            u, v, w, h = site["area"]
+            left, top = grid.corner(col, row)
+            dx, dy = grid.indices(col, row)
+            group_name = group.get("name") or template.get("linked_care_area") or "NPI"
+            threshold = group.get("threshold") or group_name
+            yield {
+                "x": (left + (u + w / 2) * grid.width) / grid.radius,
+                "y": -(top + (v + h / 2) * grid.height) / grid.radius,
+                "die_x": dx, "die_y": dy, "test": test.get("name", "Test 1"),
+                "class_code": int(template.get("class_code", 0)),
+                "size_um": round(float(state.get("mca_size", 5)) / 10, 3),
+                "signal": site["signal"], "roughbin": 0, "cluster_id": 0,
+                "region_id": threshold, "threshold_region": threshold,
+                "care_area_group": group_name, "cag_code": group.get("cag_code", 0),
+                "channel": 1, "polarity": "Bright", "die_type": "Primary",
+                "adder": True, "repeater": False, "venn_id": 0, "image_kind": 0,
+                "has_patch_image": bool(template.get("has_patch_images", True)),
+                "has_sem_image": bool(template.get("has_sem_image")),
+                "has_manual_image": False, "marked": False, "reviewed": False,
+                "detection_source": "NanoPoint Image Template",
+                "npi_target_id": f"{index}:{variants.index(variant)}",
+                "npi_template": name if variant == "Original" else f"{name} ({variant} Flip)",
+                "npi_confidence": site["score"], "npi_pixel": site["pixel"],
+                "npi_noise": site["noise"], "npi_detection_threshold": limit,
+            }
+
+
 def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, status="Complete") -> dict:
     seed_text = "|".join(
         [
@@ -2212,64 +2420,12 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
             test_name = test.get("name", "Test 1")
             counts = {}
             rng = random.Random(f"{seed_text}|nanopoint:{test_name}")
-            for template_index, template in enumerate(state.get("templates") or [], start=1):
-                if not template.get("search", True):
-                    continue
-                variants = ["Original"] + list(template.get("flips") or [])
-                template_name = str(template.get("name") or f"Target {template_index}")
-                for variant_index, variant in enumerate(variants):
-                    defect_id = next_id
-                    next_id += 1
-                    radius = math.sqrt(rng.random()) * 0.90
-                    angle = rng.random() * math.tau
-                    x = radius * math.cos(angle)
-                    y = radius * math.sin(angle)
-                    display_name = (
-                        template_name
-                        if variant == "Original"
-                        else f"{template_name} ({variant} Flip)"
-                    )
-                    confidence = round(
-                        max(
-                            float(template.get("search_threshold", 0.75)),
-                            min(0.999, float(template.get("confidence", 0.9))),
-                        ),
-                        3,
-                    )
-                    defects.append(
-                        {
-                            "id": defect_id,
-                            "x": round(x, 5),
-                            "y": round(y, 5),
-                            "die_x": int(round(x * 20)),
-                            "die_y": int(round(y * 20)),
-                            "test": test_name,
-                            "class_code": int(template.get("class_code", 0)),
-                            "size_um": round(float(state.get("mca_size", 5)) / 10.0, 3),
-                            "signal": round(180.0 + confidence * 70.0, 2),
-                            "roughbin": 0,
-                            "cluster_id": 0,
-                            "region_id": template.get("linked_care_area") or "NPI",
-                            "channel": 1,
-                            "polarity": "Bright",
-                            "die_type": "Primary",
-                            "adder": True,
-                            "repeater": False,
-                            "threshold_region": "NPI",
-                            "venn_id": 0,
-                            "image_kind": 0,
-                            "has_patch_image": bool(template.get("has_patch_images", True)),
-                            "has_sem_image": bool(template.get("has_sem_image")),
-                            "has_manual_image": False,
-                            "marked": False,
-                            "reviewed": False,
-                            "detection_source": "NanoPoint Image Template",
-                            "npi_target_id": f"{template_index}:{variant_index}",
-                            "npi_template": display_name,
-                            "npi_confidence": confidence,
-                        }
-                    )
-                    counts[display_name] = counts.get(display_name, 0) + 1
+            for defect in _nanopoint_detections(test, test_layouts.get(test_name, layout), rng):
+                defect["id"] = next_id
+                next_id += 1
+                defects.append(defect)
+                display_name = defect["npi_template"]
+                counts[display_name] = counts.get(display_name, 0) + 1
             if counts:
                 nanopoint_execution.append({"test": test_name, "counts": counts})
     defects, classifier_execution, nef_filtered_count, feature_vector_file = _apply_inspection_classifiers(
@@ -2635,12 +2791,14 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         recipe.get("_inspection_config"),
         recipe.get("_config_path"),
     )
-    return apply_high_defect_abort(
+    result = apply_high_defect_abort(
         result,
         effective_wafer_defect_limit(recipe, settings["wafer_max_defect_count"]),
         swath_limit=settings["die_swath_defect_count_limit"] if settings["die_swath_limit_enabled"] else None,
         swath_time_limit=settings["die_swath_time_limit"] if settings["die_swath_limit_enabled"] else None,
     )
+    _remap_cag_result(result, recipe, selected_test_states)
+    return result
 
 
 def default_job(recipe: dict) -> dict:

@@ -22,6 +22,7 @@ REVIEW_FILTER_ANALYSIS_OPERATIONS = [
     ("Clustering", "Analysis"),
     ("Repeater Analysis", "Analysis"),
     ("Defect Source Analysis", "Analysis"),
+    ("CAG Code Assignment", "Analysis"),
     ("Spatial Population", "Analysis"),
     ("Population Arbitration", "Analysis"),
     ("Venn", "Analysis"),
@@ -140,6 +141,14 @@ def execute_filter_analysis(
             })
             continue
         configured_operation["enabled"] = True
+        if name == "CAG Code Assignment":
+            # Replacing or clearing a Review override restores the run's code first.
+            for defect in active:
+                original = defect.setdefault("inspection_cag_code", defect.get("cag_code"))
+                if original is None:
+                    defect.pop("cag_code", None)
+                else:
+                    defect["cag_code"] = original
         processed, report = apply_wafer_post_processing(
             active,
             {**updated, "wafer_post_processing": {"operations": [configured_operation]}},
@@ -210,7 +219,7 @@ def default_filter_state() -> dict:
 
 def _recipe_feature_versions(recipe: dict) -> dict:
     return {
-        test.get("name", "Test 1"): test.get("feature_vector_version", "3.0A")
+        test.get("source_test", test.get("name", "Test 1")): test.get("feature_vector_version", "3.0A")
         for test in recipe.get("tests", [])
         if isinstance(test, dict) and test.get("mode") != "No Test"
     }
@@ -239,7 +248,7 @@ def version_match_errors(result: dict | None, recipe: dict | None) -> list[str]:
     for test in recipe.get("tests", []):
         if not isinstance(test, dict):
             continue
-        test_name = test.get("name", "Test 1")
+        test_name = test.get("source_test", test.get("name", "Test 1"))
         classifiers = list((test.get("nef") or {}).get("classifiers") or [])
         if test.get("ido_classifier"):
             classifiers.append(test["ido_classifier"])
@@ -414,7 +423,7 @@ def _matches_review_expression(defect: dict, expression: str) -> bool:
         "Class Code": defect.get("class_code"),
         "Roughbin": defect.get("roughbin"),
         "Channel": defect.get("channel"),
-        "Test ID": defect.get("test", ""),
+        "Test ID": defect.get("test_id", defect.get("test", "")),
         "Region ID": defect.get("region_id", ""),
     }
     parts = re.split(r"\s+AND\s+", expression, flags=re.IGNORECASE)
@@ -597,8 +606,8 @@ def _klarf_export_field(defect, name):
         "YREL": defect.get("yrel", defect.get("y")),
         "XINDEX": defect.get("die_x"),
         "YINDEX": defect.get("die_y"),
-        "TEST": defect.get("test"),
-        "TESTID": defect.get("test"),
+        "TEST": defect.get("test_id", defect.get("test")),
+        "TESTID": defect.get("test_id", defect.get("test")),
         "CLASSNUMBER": defect.get("class_code"),
         "CLASSCODE": defect.get("class_code"),
         "DSIZE": defect.get("size_um"),

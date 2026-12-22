@@ -6,18 +6,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from puma_ui.modules import stage_link
+from puma_ui.modules.die_grid import InspectionGrid
 from puma_ui.modules.inspection_tests.care_areas import (
     CareAreaImportDialog,
     CareAreasDialog,
+    CopyFillDialog,
     PageBreakSortingDialog,
+    ThresholdDialog,
     combine_page_break_groups,
 )
 from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test, validate_test
+from puma_ui.modules.inspection_tests.copy_fill import automatic_fill, repeat_block
 from puma_ui.modules.inspection_tests.measuring_tape import TapeReading
 from puma_ui.modules.inspection_tests.segmentation import SegmentationImageGrabDialog
+from puma_ui.modules.inspection_tests.sensitivity import SensitivityDialog
 from puma_ui.main_window import PumaMainWindow
 from puma_ui.modules.recipe_lifecycle import InsertComponentDialog, OverwriteConfirmationDialog, SaveInspectionDialog
-from puma_ui.modules.run_control.models import apply_sensitivity_settings, lot_result_name_limit
+from puma_ui.modules.run_control.models import (
+    apply_sample_plans, apply_sensitivity_settings, lot_result_name_limit, minimum_fill_gap_um,
+)
 from puma_ui.modules.select_inspection.dialog import DeleteRecipeConfirmationDialog
 from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMenu, QMessageBox, Qt, QTimer
 from puma_ui.recipe_store import RecipeStore
@@ -589,8 +597,8 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertTrue(dialog.fill_settings_button.icon().isNull())
         self.assertEqual(dialog.finish_area_button.text(), "Done")
         click(visible_button(dialog, "CA"))
-        self.assertFalse(dialog.start_area_button.isEnabled())
-        self.assertTrue(dialog.finish_area_button.isEnabled())
+        self.assertTrue(dialog.start_area_button.isEnabled())
+        self.assertFalse(dialog.finish_area_button.isEnabled())
         canvas = dialog.canvas
         start = canvas.rect().center()
         start.setX(canvas.rect().left() + 50)
@@ -608,7 +616,7 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertEqual(len(dialog.state["groups"][0]["areas"]), 1)
         click(dialog.finish_area_button)
         self.assertFalse(canvas.drawing_enabled)
-        self.assertTrue(dialog.start_area_button.isEnabled())
+        self.assertFalse(dialog.edit_care_area_panel.isVisible())
 
         click(dialog.measure_button)
         QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, start)
@@ -635,11 +643,349 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         click(visible_button(dialog, "Finish"))
         self.assertEqual(dialog.result(), QDialog.Accepted)
 
+    def test_care_area_two_marks_stage_undo_repeat_and_done(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        layout = {"die_pitch_width": 10000, "die_pitch_height": 5000}
+        grid = InspectionGrid({}, layout)
+        left, top = grid.corner(*grid.origin)
+        dialog = self.show_dialog(CareAreasDialog(wafer_map=layout))
+        click(dialog.group_buttons["CA"])
+        canvas = dialog.canvas
+        self.assertTrue(all(0 < p < .5 for p in canvas.stage_position))
+        self.assertFalse(dialog.undo_area_button.isEnabled())
+        self.assertFalse(dialog.finish_button.isEnabled())
+        stage_link.publish(left + 1000, top + 1000)
+        self.assertEqual(canvas.stage_position, (.1, .2))
+        click(dialog.move_stage_buttons["Right"])
+        self.assertAlmostEqual(stage_link.current_stage()[0], left + 1002)
+        click(dialog.start_area_button)
+        anchor = canvas.first_corner
+        self.assertEqual(anchor, canvas.stage_position)
+        self.assertEqual(dialog.start_area_button.text(), "Finish Care Area")
+        self.assertFalse(dialog.finish_area_button.isEnabled())
+        click(dialog.undo_area_button)
+        self.assertIsNone(canvas.first_corner)
+        click(dialog.redo_area_button)
+        self.assertEqual(canvas.first_corner, anchor)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, canvas.rect().center())
+        self.assertFalse(canvas.grab().isNull())
+        click(dialog.start_area_button)
+        self.assertEqual(dialog.groups.item(0, 6).text(), "1")
+        self.assertEqual(dialog.start_area_button.text(), "Start Care Area")
+        click(dialog.undo_area_button)
+        self.assertEqual(canvas.first_corner, anchor)
+        self.assertFalse(dialog.state["groups"][0]["areas"])
+        canvas.set_stage_position(.6, .6)
+        click(dialog.start_area_button)
+        self.assertFalse(dialog.redo_area_button.isEnabled())
+        self.assertAlmostEqual(dialog.state["groups"][0]["areas"][0][2], .6 - anchor[0])
+        click(dialog.start_area_button)
+        canvas.set_stage_position(.8, .8)
+        click(dialog.start_area_button)
+        click(dialog.finish_area_button)
+        self.assertTrue(dialog.finish_button.isEnabled())
+        self.assertEqual(dialog.groups.item(0, 6).text(), "2")
+        dialog.groups.item(0, 0).setText("Logic")
+        self.assertEqual(dialog.state["groups"][0]["name"], "Logic")
+        click(dialog.undo_button)
+        self.assertIsNone(canvas.first_corner)
+        self.assertEqual(dialog.state["groups"][0]["name"], "Logic")
+        self.assertEqual(dialog.groups.item(0, 6).text(), "1")
+        click(dialog.redo_button)
+        self.assertEqual(dialog.groups.item(0, 6).text(), "2")
+
+    def test_care_area_invalid_marks_are_nonmodal_and_retryable(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog({"die_size_um": [1000, 2000]}))
+        click(dialog.group_buttons["CA"])
+        dialog.canvas.set_stage_position(.0005, .25)
+        click(dialog.start_area_button)
+        self.assertTrue(dialog.area_warning.isVisible())
+        self.assertTrue(dialog.warning_timer.isActive())
+        self.assertIn("1.000", dialog.warning_text.text())
+        self.assertFalse(dialog.canvas.history)
+        dialog.warning_timer.start(1)
+        QTest.qWait(40)
+        self.assertFalse(dialog.area_warning.isVisible())
+        click(dialog.start_area_button)
+        self.assertTrue(dialog.area_warning.isVisible())
+        click(dialog.close_warning)
+        self.assertFalse(dialog.area_warning.isVisible())
+        dialog.canvas.set_stage_position(.1, .1)
+        click(dialog.start_area_button)
+        for point in ((.05, .2), (.102, .3), (.9999, .6)):
+            dialog.canvas.set_stage_position(*point)
+            click(dialog.start_area_button)
+            self.assertTrue(dialog.area_warning.isVisible())
+            self.assertEqual(dialog.canvas.first_corner, (.1, .1))
+            self.assertEqual(len(dialog.canvas.history), 1)
+        dialog.canvas.set_stage_position(.4, .4)
+        click(dialog.start_area_button)
+        self.assertFalse(dialog.area_warning.isVisible())
+        click(dialog.cancel_area_button)
+        self.assertEqual(dialog.state["groups"], [])
+        self.assertFalse(dialog.joystick_timer.isActive())
+
+    def test_care_area_joystick_uses_selected_micron_step_only_while_editing(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog({"die_size_um": [1000, 2000]}))
+        with patch("puma_ui.modules.inspection_tests.select_die._joystick_direction",
+                   return_value=(0, 0)) as stick, patch.object(dialog, "isActiveWindow", return_value=True):
+            click(dialog.group_buttons["CA"])
+            self.assertTrue(dialog.joystick_timer.isActive())
+            dialog.joystick_timer.poll()
+            dialog.stage_step.setCurrentIndex(dialog.stage_step.findData(5))
+            x, y = dialog.canvas.stage_position
+            stick.return_value = (1, -1)
+            dialog.joystick_timer.poll()
+            self.assertAlmostEqual(dialog.canvas.stage_position[0], x + .005)
+            self.assertAlmostEqual(dialog.canvas.stage_position[1], y - .0025)
+            click(dialog.cancel_area_button)
+            self.assertFalse(dialog.joystick_timer.isActive())
+            position = dialog.canvas.stage_position
+            stage_link.publish(0, 0, force=True)
+            self.assertEqual(dialog.canvas.stage_position, position)
+
+    def test_care_area_inspection_border_excludes_edges_without_resizing_marks(self):
+        layout = {"die_pitch_width": 10000, "die_pitch_height": 5000}
+        grid = InspectionGrid({}, layout)
+        left, top = grid.corner(*grid.origin)
+        area = [.2, .2, .4, .4]
+        state = {"groups": [{"kind": "CA", "areas": [area]}],
+                 "die_size_um": [10000, 5000], "border": {"x": 10, "y": 20}}
+        points = [(2005, 1200), (2300, 1015), (2100, 1100), (5995, 1700)]
+        defects = [{"id": i, "x": (left + x) / grid.radius, "y": -(top + y) / grid.radius}
+                   for i, (x, y) in enumerate(points)]
+        kept, _ = apply_sample_plans(defects, [{"care_areas": state}], layout)
+        self.assertEqual([d["id"] for d in kept], [2])
+        self.assertEqual(area, [.2, .2, .4, .4])
+        state["border"] = {"x": 0, "y": 0}
+        kept, _ = apply_sample_plans(defects, [{"care_areas": state}], layout)
+        self.assertEqual(len(kept), 4)
+
+    def test_fill_without_texture_spaces_copies_between_marks(self):
+        template = [[.1, .12, .1, .08]]
+        point = (.46, .49)
+        config = automatic_fill(template, point)
+        copies = repeat_block(template, point, config)
+        self.assertEqual(len(copies), 12)
+        self.assertGreater(config["gap_x"], 0)
+        self.assertGreater(config["gap_y"], 0)
+        self.assertAlmostEqual(copies[-1][0] + copies[-1][2], point[0])
+        self.assertAlmostEqual(copies[-1][1] + copies[-1][3], point[1])
+
+    def test_fill_settings_modes_use_microns_and_machine_minimum(self):
+        path = self.store.path.with_name("Config.xml")
+        path.write_text("<COPY_FILL_MIN_GAP_UM>50.5</COPY_FILL_MIN_GAP_UM>", encoding="utf-8")
+        gap = minimum_fill_gap_um(self.store)
+        self.assertEqual(gap, 50.5)
+        path.write_text("<COPY_FILL_MIN_GAP_UM>nan</COPY_FILL_MIN_GAP_UM>", encoding="utf-8")
+        self.assertEqual(minimum_fill_gap_um(self.store), 1)
+        parent = self.show_dialog(CareAreasDialog({"die_size_um": [1000, 2000]}, fill_min_gap_um=gap))
+        settings = self.show_dialog(CopyFillDialog(parent))
+        settings.set_configuration({"rows": 2, "columns": 1, "gap_y": 393.219 / 2000})
+        self.assertTrue(settings.default_mode.isChecked())
+        self.assertEqual(settings.gap_y.value(), 393.219)
+        self.assertEqual(settings.gap_y.decimals(), 3)
+        for field in (settings.rows, settings.columns, settings.gap_x, settings.gap_y):
+            self.assertFalse(field.isEnabled())
+        settings.count_mode.click()
+        self.assertTrue(settings.rows.isEnabled() and settings.columns.isEnabled())
+        self.assertFalse(settings.gap_x.isEnabled() or settings.gap_y.isEnabled())
+        self.assertEqual(settings.configuration(), {"mode": "counts", "rows": 2, "columns": 1})
+        settings.gap_mode.click()
+        self.assertFalse(settings.rows.isEnabled() or settings.columns.isEnabled())
+        self.assertTrue(settings.gap_x.isEnabled() and settings.gap_y.isEnabled())
+        settings.gap_x.setValue(12.345)
+        self.assertAlmostEqual(settings.configuration()["gap_x"], 12.345 / 1000)
+        self.assertAlmostEqual(settings.configuration()["gap_y"], 393.219 / 2000)
+        settings.reject()
+        parent._new_group("CA")
+        parent._area_added([.1, .1, .1, .1])
+        parent.canvas.set_stage_position(.72, .72)
+        parent._fill()
+        config = parent.last_fill.config
+        self.assertEqual((config["columns"], config["rows"]), (4, 5))
+        self.assertGreaterEqual(config["gap_x"] * 1000, gap)
+        self.assertGreaterEqual(config["gap_y"] * 2000, gap)
+
+    def test_fill_exclusions_in_edit_preserves_parents_and_rejects_partial_copy(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        parents = [[.1, .1, .3, .3], [.5, .1, .3, .3], [.1, .6, .15, .15]]
+        editor = self.show_dialog(CareAreasDialog({"groups": [
+            {"kind": "CA", "name": "A", "areas": parents},
+        ]}))
+        editor.groups.selectRow(0)
+        click(editor.group_buttons["Edit"])
+        click(editor.start_dca)
+        editor.canvas.set_stage_position(.2, .2)
+        click(editor.start_area_button)
+        editor.canvas.set_stage_position(.31, .31)
+        click(editor.start_area_button)
+        click(editor.fill_button)
+        self.assertTrue(editor.area_warning.isVisible())
+        self.assertEqual(editor.state["groups"][0]["areas"][:3], parents)
+        self.assertEqual(len(editor.state["groups"][0]["areas"]), 4)
+        click(editor.cancel_area_button)
+        self.assertEqual(editor.state["groups"][0]["areas"], parents)
+
+    def test_care_area_fill_matches_die_pattern_and_repeats_previous_block(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog({"die_size_um": [1200, 1200]}, fill_min_gap_um=9))
+        click(dialog.group_buttons["CA"])
+
+        def mark(x, y, button):
+            dialog.canvas.set_stage_position(x / 1200, y / 1200)
+            click(button)
+
+        # Lower-left contact array on the simulated die. Each 14 px square repeats every 23 px.
+        mark(59, 843, dialog.start_area_button)
+        self.assertFalse(dialog.fill_button.isEnabled())
+        mark(73, 857, dialog.start_area_button)
+        with patch.object(CopyFillDialog, "exec", side_effect=AssertionError("Unexpected dialog")):
+            mark(120, 926, dialog.fill_button)
+            block = deepcopy(dialog.state["groups"][0]["areas"])
+            self.assertEqual(len(block), 12)
+            for index, area in enumerate(block):
+                row, column = divmod(index, 3)
+                self.assertAlmostEqual(area[0] * 1200, 59 + 23 * column)
+                self.assertAlmostEqual(area[1] * 1200, 843 + 23 * row)
+                self.assertEqual(area[2:], block[0][2:])
+            mark(193, 1040, dialog.fill_button)
+        repeated = deepcopy(dialog.state["groups"][0]["areas"])
+        self.assertEqual(len(repeated), 48)
+        self.assertEqual(repeated[:12], block)
+        for original, copied in zip(block, repeated[12:24]):
+            self.assertAlmostEqual((copied[0] - original[0]) * 1200, 74)
+            self.assertEqual(copied[1:], original[1:])
+        click(dialog.no_fill_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], [repeated[0], repeated[-1]])
+        self.assertEqual(dialog.groups.item(0, 6).text(), "2")
+        self.assertFalse(dialog.no_fill_button.isEnabled())
+        click(dialog.undo_area_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], repeated)
+        click(dialog.undo_area_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], block)
+        self.assertEqual(dialog.last_fill.block_size, 1)
+        click(dialog.redo_area_button)
+        self.assertEqual(dialog.last_fill.block_size, 12)
+        click(dialog.finish_area_button)
+        self.assertIsNone(dialog.last_fill)
+        self.assertEqual(dialog.groups.item(0, 6).text(), "48")
+        click(dialog.undo_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], block)
+        click(dialog.redo_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], repeated)
+
+    def test_no_fill_keeps_only_endpoints_after_two_block_repeat(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog())
+        click(dialog.group_buttons["CA"])
+        dialog.canvas.set_stage_position(.1, .1)
+        click(dialog.start_area_button)
+        dialog.canvas.set_stage_position(.15, .15)
+        click(dialog.start_area_button)
+        dialog.fill_configuration = {"mode": "counts", "rows": 4, "columns": 3}
+        dialog.canvas.set_stage_position(.35, .45)
+        click(dialog.fill_button)
+        self.assertEqual(dialog.groups.item(0, 6).text(), "12")
+        self.assertTrue(dialog.no_fill_button.isEnabled())
+        click(dialog.no_fill_button)
+        ends = dialog.state["groups"][0]["areas"]
+        self.assertEqual(len(ends), 2)
+        self.assertEqual(ends[0][:2], [.1, .1])
+        self.assertAlmostEqual(ends[1][0], .3)
+        self.assertAlmostEqual(ends[1][1], .4)
+        click(dialog.undo_area_button)
+        dialog.canvas.set_stage_position(.75, .45)
+        click(dialog.fill_button)
+        repeated = dialog.state["groups"][0]["areas"]
+        self.assertEqual(len(repeated), 24)
+        self.assertTrue(dialog.no_fill_button.isEnabled())
+        click(dialog.no_fill_button)
+        click(dialog.finish_area_button)
+        click(dialog.finish_button)
+        self.assertEqual(dialog.result_state["groups"][0]["areas"], [repeated[0], repeated[-1]])
+
+    def test_care_area_fill_invalid_marks_and_settings(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog())
+        click(dialog.group_buttons["CA"])
+        canvas = dialog.canvas
+        canvas.set_stage_position(.05, .05)
+        click(dialog.start_area_button)
+        canvas.set_stage_position(.08, .08)
+        click(dialog.start_area_button)
+        canvas.set_stage_position(.1, .1)
+        click(dialog.start_area_button)
+        canvas.set_stage_position(.16, .16)
+        click(dialog.start_area_button)
+        original = deepcopy(dialog.state["groups"][0]["areas"])
+        depth = len(canvas.history)
+        for position in ((.16, .16), (.4, .14), (.19, .19)):
+            canvas.set_stage_position(*position)
+            click(dialog.fill_button)
+            self.assertTrue(dialog.area_warning.isVisible())
+            self.assertEqual(dialog.state["groups"][0]["areas"], original)
+            self.assertEqual(len(canvas.history), depth)
+        canvas.set_stage_position(.52, .52)
+        click(dialog.fill_button)
+        self.assertFalse(dialog.area_warning.isVisible())
+        first = deepcopy(dialog.state["groups"][0]["areas"])
+        self.assertGreater(len(first), 5)
+        self.assertEqual(first[:2], original)
+        canvas.set_stage_position(.9, .9)
+        before = len(canvas.history)
+        with patch.object(CopyFillDialog, "exec", return_value=QDialog.Accepted):
+            click(dialog.fill_settings_button)
+        self.assertEqual(len(canvas.history), before)
+
+        def change(settings, count):
+            settings.count_mode.setChecked(True)
+            settings.rows.setValue(count)
+            settings.columns.setValue(count)
+            return QDialog.Accepted
+
+        with patch.object(CopyFillDialog, "exec", lambda d: change(d, 8)):
+            click(dialog.fill_settings_button)
+        self.assertTrue(dialog.area_warning.isVisible())
+        self.assertEqual(dialog.state["groups"][0]["areas"], first)
+        with patch.object(CopyFillDialog, "exec", lambda d: change(d, 2)):
+            click(dialog.fill_settings_button)
+        revised = dialog.state["groups"][0]["areas"]
+        self.assertEqual(len(revised), 5)
+        self.assertEqual(revised[:2], original)
+        self.assertAlmostEqual(revised[-1][0], .46)
+        self.assertAlmostEqual(revised[-1][1], .46)
+        def adjust_gaps(settings):
+            self.assertTrue(settings.count_mode.isChecked())
+            settings.gap_mode.setChecked(True)
+            settings.gap_x.setValue(102)
+            settings.gap_y.setValue(498)
+            return QDialog.Accepted
+
+        with patch.object(CopyFillDialog, "exec", adjust_gaps):
+            click(dialog.fill_settings_button)
+        by_gap = dialog.state["groups"][0]["areas"]
+        self.assertEqual(len(by_gap), 26)
+        self.assertAlmostEqual(by_gap[2][0], .18)
+        self.assertAlmostEqual(by_gap[6][1], .19)
+        with patch.object(CopyFillDialog, "exec", return_value=QDialog.Rejected):
+            click(dialog.fill_settings_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], by_gap)
+        click(dialog.undo_area_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], revised)
+        click(dialog.undo_area_button)
+        self.assertEqual(dialog.state["groups"][0]["areas"], first)
+        click(dialog.cancel_area_button)
+        self.assertEqual(dialog.state["groups"], [])
+
     def test_4_5_care_area_edit_cancel_restores_previous_definition(self):
         dialog = self.show_dialog(CareAreasDialog())
         click(visible_button(dialog, "CA"))
         dialog._area_added([0.1, 0.1, 0.2, 0.2])
-        dialog.fill_configuration = {"rows": 2, "columns": 2, "gap_x": .02, "gap_y": .02}
+        dialog.fill_configuration = {"mode": "counts", "rows": 2, "columns": 2}
+        dialog.canvas.set_stage_position(.6, .6)
         click(dialog.fill_button)
         self.assertTrue(dialog.undo_button.isEnabled())
         self.assertEqual(len(dialog.state["groups"]), 1)
@@ -677,6 +1023,232 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
             click(dialog.cancel_area_button if cancel else dialog.finish_area_button)
             self.assertEqual(dialog.state["groups"] == original, cancel)
             self.assertTrue(dialog.group_buttons["Edit"].isEnabled())
+
+    def test_care_area_advanced_shared_fields_and_per_test_pda(self):
+        state = {
+            "thresholds": [{"name": "R1"}, {"name": "R2"}],
+            "groups": [
+                {"name": "Logic", "kind": "CA", "threshold": "R1", "areas": [[0, 0, 1, 1]]},
+                {"name": "Border", "kind": "DCA", "areas": [[0, 0, .1, .1]]},
+            ],
+        }
+        tests = [default_test(1), default_test(2)]
+        for test in tests:
+            test["care_areas"] = deepcopy(state)
+        page = self.show_dialog(TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True))
+        page.setAttribute(Qt.WA_DeleteOnClose)
+        page._select_test(1)
+        page._care_areas()
+        dialog = page.care_area_page
+        basic, advanced = dialog.groups, dialog.advanced_groups
+        basic.selectRow(0)
+        dialog.group_tabs.setCurrentWidget(advanced)
+        process_events()
+        self.assertGreater(dialog.group_tabs.tabBar().y(), advanced.height())
+        self.assertEqual(advanced.currentRow(), 0)
+        self.assertEqual(advanced.editTriggers(), basic.editTriggers())
+        advanced.item(0, 0).setText("  Memory  ")
+        for table in (basic, advanced):
+            self.assertEqual(table.item(0, 0).text(), "Memory")
+            self.assertEqual(table.item(0, 0).toolTip(), "Memory")
+            self.assertFalse(table.cellWidget(1, 1).isEnabled())
+            self.assertEqual(table.cellWidget(1, 1).currentText(), "Do Not Inspect")
+        threshold = advanced.cellWidget(0, 1)
+        self.assertEqual([threshold.itemText(i) for i in range(threshold.count())],
+                         ["R1", "R2", "Do Not Inspect"])
+        select_combo(threshold, "R2")
+        self.assertEqual(basic.cellWidget(0, 1).currentText(), "R2")
+        self.assertEqual(dialog.state["groups"][0]["threshold"], "R2")
+        pda = advanced.cellWidget(0, 2)
+        self.assertEqual(pda.currentText(), "Exclude")
+        select_combo(pda, "Include")
+        self.assertEqual(advanced.cellWidget(1, 2).currentText(), "Exclude")
+        dialog._area_selected(1)
+        self.assertEqual(advanced.currentRow(), 1)
+        dialog.group_tabs.setCurrentWidget(basic)
+        self.assertEqual(basic.currentRow(), 1)
+        basic.item(0, 0).setText("Core")
+        self.assertEqual(advanced.item(0, 0).text(), "Core")
+        basic.cellWidget(0, 1).setCurrentText("R1")
+        self.assertEqual(threshold.currentText(), "R1")
+        click(dialog.finish_button)
+
+        saved = page.tests[1]["care_areas"]
+        self.assertEqual(saved["groups"][0]["name"], "Core")
+        page._care_areas()
+        reopened = page.care_area_page
+        reopened.group_tabs.setCurrentWidget(reopened.advanced_groups)
+        self.assertEqual(reopened.advanced_groups.cellWidget(0, 2).currentText(), "Include")
+        reopened.advanced_groups.cellWidget(0, 2).setCurrentText("Exclude")
+        click(reopened.cancel_button)
+        self.assertTrue(page.tests[1]["care_areas"]["groups"][0]["pda_care_area"])
+        page._select_test(0)
+        page._care_areas()
+        other = page.care_area_page
+        self.assertEqual(other.advanced_groups.cellWidget(0, 2).currentText(), "Exclude")
+        self.assertEqual(other.groups.item(0, 0).text(), "Logic")
+        click(other.cancel_button)
+
+    def test_care_area_sensitivity_inline_name_and_parameters(self):
+        dialog = self.show_dialog(CareAreasDialog({
+            "thresholds": [{"name": "R1", "threshold": 52}, {"name": "R2"}],
+            "expansion_order": ["R2", "R1"],
+            "groups": [{"kind": "CA", "name": "Core", "threshold": "R1", "areas": []}],
+        }))
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        table, buttons = dialog.thresholds, dialog.threshold_buttons
+        self.assertEqual(table.columnCount(), 1)
+        self.assertEqual(table.horizontalHeaderItem(0).text(), "Name")
+        self.assertFalse(table.item(0, 0).icon().isNull())
+        self.assertTrue(all(not button.icon().isNull() for button in buttons.values()))
+        self.assertFalse(buttons["Delete"].isEnabled())
+
+        dialog.groups.selectRow(0)
+        dialog._copy_group()
+        dialog.canvas.history.append(deepcopy(dialog.state["groups"]))
+        table.setCurrentCell(0, 0)
+        table.setFocus()
+        QTest.keyClicks(table, "F")
+        QTest.keyClicks(table.focusWidget(), "ine")
+        QTest.keyClick(table.focusWidget(), Qt.Key_Return)
+        process_events()
+        self.assertEqual(dialog.state["thresholds"][0], {"name": "Fine", "threshold": 52})
+        self.assertEqual(dialog.state["expansion_order"], ["R2", "Fine"])
+        self.assertEqual(dialog.state["groups"][0]["threshold"], "Fine")
+        self.assertEqual(dialog.group_clipboard[0]["threshold"], "Fine")
+        self.assertEqual(dialog.canvas.history[0][0]["threshold"], "Fine")
+        for grid in (dialog.groups, dialog.advanced_groups):
+            self.assertEqual(grid.cellWidget(0, 1).currentText(), "Fine")
+
+        with patch.object(QMessageBox, "warning") as warning:
+            for invalid in ("  ", " R2 ", "Do Not Inspect"):
+                table.item(0, 0).setText(invalid)
+                self.assertEqual(table.item(0, 0).text(), "Fine")
+            self.assertEqual(warning.call_count, 3)
+
+        def edit_parameters(editor):
+            self.assertEqual(editor.windowTitle(), "Sensitivity Parameters")
+            self.assertEqual(editor.name.text(), "Fine")
+            editor.name.setText("Core Region")
+            editor.threshold.setValue(67)
+            editor._accept()
+            return editor.result()
+
+        with patch.object(ThresholdDialog, "exec", edit_parameters):
+            click(buttons["Edit"])
+        self.assertEqual(dialog.state["thresholds"][0]["threshold"], 67)
+        self.assertEqual(dialog.state["expansion_order"], ["R2", "Core Region"])
+        self.assertEqual(dialog.advanced_groups.cellWidget(0, 1).currentText(), "Core Region")
+        dialog._finish(False)
+        self.assertEqual(dialog.result_state["groups"][0]["threshold"], "Core Region")
+
+    def test_care_area_full_sensitivity_shared_with_tests_and_cancel(self):
+        page = self.show_dialog(TestsSetupDialog(
+            [default_test(1), default_test(2)], wafer_loaded=True, wafer_aligned=True))
+        page.setAttribute(Qt.WA_DeleteOnClose)
+        page.tests[0]["feature_vector_version"] = "2.0"
+        original = deepcopy(page.tests)
+
+        def edit(editor):
+            self.assertIsInstance(editor, SensitivityDialog)
+            self.assertEqual(editor.tabs.currentWidget(), editor.tabs.widget(1))
+            self.assertEqual(editor._selected_region(), "R1")
+            editor.algorithm.setCurrentText("HLAT")
+            editor.algorithm_matrix.item(0, 4).setText("63.5")
+            editor.enable_remap.setChecked(True)
+            editor.segmentation_table.cellWidget(1, 0).setChecked(True)
+            editor._upgrade_fx_version()
+            editor._finish()
+            return editor.result()
+
+        for cancel in (True, False):
+            page._care_areas()
+            care = page.care_area_page
+            care._entire_die()
+            click(care.threshold_buttons["New"])
+            with patch.object(SensitivityDialog, "exec", edit):
+                click(care.threshold_buttons["Edit"])
+            self.assertEqual(page.tests, original)
+            care.thresholds.item(1, 0).setText("Logic")
+            self.assertNotIn("R1", care.test_parameters["sensitivity"]["regions"])
+            if cancel:
+                click(care.cancel_button)
+                self.assertEqual(page.tests, original)
+            else:
+                click(care.overwrite_finish_button)
+
+        for key in ("sensitivity", "segmentation", "feature_vector_version"):
+            self.assertEqual(page.tests[1][key], original[1][key])
+        self.assertEqual(page.tests[0]["feature_vector_version"], "3.0A")
+
+        def verify(editor):
+            editor._select_region("Logic")
+            self.assertEqual(editor.algorithm_matrix.item(0, 4).text(), "63.5")
+            self.assertTrue(editor.enable_remap.isChecked())
+            self.assertTrue(editor.segmentation_table.cellWidget(1, 0).isChecked())
+            editor._select_region("Default")
+            self.assertEqual(editor.algorithm_matrix.item(0, 4).text(), "45")
+            self.assertFalse(editor.enable_remap.isChecked())
+            editor.algorithm_matrix.item(0, 4).setText("99")
+            editor.reject()
+            return editor.result()
+
+        saved = deepcopy(page.tests)
+        with patch.object(SensitivityDialog, "exec", verify):
+            page._sensitivity_setup()
+            page._care_areas()
+            care = page.care_area_page
+            care.thresholds.selectRow(1)
+            click(care.threshold_buttons["Edit"])
+            self.assertEqual(care.test_parameters["sensitivity"], saved[0]["sensitivity"])
+            click(care.cancel_button)
+        self.assertEqual(page.tests, saved)
+
+    def test_care_area_sensitivity_limit_assignment_and_delete(self):
+        dialog = self.show_dialog(CareAreasDialog({
+            "thresholds": [{"name": f"R{i}"} for i in range(1, 33) if i != 2],
+            "groups": [{"kind": "CA", "name": "Core", "threshold": "R1", "areas": []}],
+        }))
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        table, buttons = dialog.thresholds, dialog.threshold_buttons
+        click(buttons["New"])
+        self.assertEqual(table.rowCount(), 32)
+        self.assertEqual(table.currentItem().text(), "R2")
+        self.assertFalse(buttons["New"].isEnabled())
+        self.assertTrue(buttons["Delete"].isEnabled())
+        self.assertEqual(dialog.state["expansion_order"][-1], "R2")
+
+        def edit_last(editor):
+            self.assertEqual(editor.region_selector.count(), 32)
+            self.assertEqual(editor.region_selector.currentIndex(), 31)
+            self.assertEqual(editor._selected_region(), "R2")
+            editor.enable_remap.setChecked(True)
+            editor._finish()
+            return editor.result()
+
+        with patch.object(SensitivityDialog, "exec", edit_last):
+            click(buttons["Edit"])
+        sensitivity = dialog.test_parameters["sensitivity"]
+        self.assertTrue(sensitivity["regions"]["R2"]["enable_remap"])
+        dialog.advanced_groups.cellWidget(0, 1).setCurrentText("R2")
+        self.assertFalse(buttons["Delete"].isEnabled())
+        dialog.groups.cellWidget(0, 1).setCurrentText("R3")
+        self.assertTrue(buttons["Delete"].isEnabled())
+        table.selectRow(0)
+        self.assertFalse(buttons["Delete"].isEnabled())
+        table.selectRow(31)
+        click(buttons["Delete"])
+        self.assertTrue(buttons["New"].isEnabled())
+        self.assertEqual(table.rowCount(), 31)
+        self.assertNotIn("R2", dialog.state["expansion_order"])
+        self.assertNotIn("R2", sensitivity["regions"])
+        self.assertNotIn("R2", sensitivity["decoupled_cf"])
+        self.assertNotIn("R2", dialog.test_parameters["segmentation"]["regions"])
+        for grid in (dialog.groups, dialog.advanced_groups):
+            self.assertEqual(grid.cellWidget(0, 1).findText("R2"), -1)
+        table.clearSelection()
+        self.assertFalse(buttons["Edit"].isEnabled())
+        self.assertFalse(buttons["Delete"].isEnabled())
 
     def test_care_area_priority_threshold_and_visibility(self):
         state = {

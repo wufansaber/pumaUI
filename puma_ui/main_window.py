@@ -58,7 +58,8 @@ from .modules.run_control import (
     run_reference_results,
 )
 from .modules.run_control.models import (
-    machine_setup_errors, maximum_nef_classifiers, maximum_tests_in_recipe, orientation_setup_errors, recipe_for_test, scan_progress,
+    cag_mapping_enabled, machine_setup_errors, maximum_nef_classifiers, maximum_tests_in_recipe, minimum_fill_gap_um,
+    orientation_setup_errors, recipe_for_test, scan_progress,
 )
 from .modules.run_control.setup_view import (
     RunCommandPage,
@@ -5092,6 +5093,7 @@ class PumaMainWindow(QMainWindow):
             self.current_recipe.get("tests", []),
             maximum_tests=maximum_tests_in_recipe(self.recipe_store),
             maximum_classifiers=maximum_nef_classifiers(self.recipe_store),
+            fill_min_gap_um=minimum_fill_gap_um(self.recipe_store),
             optics_files=self.inspection_optics_files,
             wafer_type=wafer.get("type", "Patterned"),
             wafer_orientation=self._orientation_label(
@@ -5265,6 +5267,9 @@ class PumaMainWindow(QMainWindow):
         ]
         dialog = WaferPostProcessingDialog(
             self.current_recipe.get("wafer_post_processing"),
+            cag_mapping_enabled=cag_mapping_enabled(
+                self.recipe_store.get_preferences(), self.recipe_store.path.with_name("config.xml")
+            ),
             test_count=len(test_names),
             tests=test_names,
             parent=self,
@@ -5739,6 +5744,7 @@ class PumaMainWindow(QMainWindow):
                 getattr(active, "recipe", {}) or {},
                 setup,
                 repeat_index=getattr(active, "current_repeat", 1),
+                status="Running",
             )
             self._scan_result = result
             self._scan_points_by_test = {}

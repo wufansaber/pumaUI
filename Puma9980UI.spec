@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import sys
 from pathlib import Path
+from shutil import copyfile
 
 # Conda's pyexpat.pyd imports symbols by ordinal. A DLL with the same name
 # found earlier on PATH may not provide the ordinals this Python expects.
@@ -70,3 +71,6 @@ coll = COLLECT(
     upx_exclude=[],
     name='Puma9980UI',
 )
+
+# Keep the editable machine defaults beside the executable, outside _internal.
+copyfile(Path(SPECPATH) / 'config.xml', Path(coll.name) / 'config.xml')

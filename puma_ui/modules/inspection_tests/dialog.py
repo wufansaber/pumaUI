@@ -7,7 +7,7 @@ from typing import Optional
 
 from ... import theme
 from ...machine_profile import (
-    DEFAULT_LIGHT_LEVEL, DEFAULT_SCAN_LINE, INSPECTION_SAMPLE_RATES, MAX_LIGHT_LEVEL,
+    COPY_FILL_MIN_GAP_UM, DEFAULT_LIGHT_LEVEL, DEFAULT_SCAN_LINE, INSPECTION_SAMPLE_RATES, MAX_LIGHT_LEVEL,
     MIN_LIGHT_LEVEL, NORMAL_SAMPLE_RATE, SCAN_LINES, iris_options, scan_description, scan_error, scan_line,
 )
 from ..iris import IRIS_RETRAIN, set_iris_choices
@@ -508,6 +508,7 @@ class TestsSetupDialog(QDialog):
         *,
         maximum_tests: int = 50,
         maximum_classifiers: int = 5,
+        fill_min_gap_um: float = COPY_FILL_MIN_GAP_UM,
         optics_files=None,
         wafer_type: str = "Patterned",
         wafer_orientation: str = "Down (180 deg.)",
@@ -527,6 +528,7 @@ class TestsSetupDialog(QDialog):
         super().__init__(parent)
         self.maximum_tests = maximum_tests
         self.maximum_classifiers = maximum_classifiers
+        self.fill_min_gap_um = fill_min_gap_um
         self.optics_files = default_inspection_optics_files() if optics_files is None else optics_files
         self.on_edit_state_changed = None
         self.wafer_type = wafer_type
@@ -556,6 +558,7 @@ class TestsSetupDialog(QDialog):
         self.sample_plan_clipboard = None
         self.sample_plan_page = None
         self.fourier_page = None
+        self.nanopoint_page = None
         self.care_area_page = None
         self.stage_orientation = (
             self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
@@ -1334,6 +1337,7 @@ class TestsSetupDialog(QDialog):
             self._invalidate_nanopoint(index, all_data=key == "pixel_size")
             self._invalidate_np_image_care_areas(index)
         elif key in {
+            "optics_name",
             "sample_rate",
             "incident_polarization",
             "speed",
@@ -1682,6 +1686,8 @@ class TestsSetupDialog(QDialog):
         self._rebuild_matrix()
 
     def _nanopoint_templates(self):
+        if self.pages.currentWidget() is not self.summary_page:
+            return
         self._refresh_external_wafer_context()
         test = self.tests[self.current_test]
         if test.get("mode") == "No Test":
@@ -1704,27 +1710,87 @@ class TestsSetupDialog(QDialog):
                 "Load and align a patterned wafer, define Premap, and complete Light Level Training before setting up NanoPoint templates.",
             )
             return
+        groups = (test.get("care_areas") or {}).get("groups") or []
+        if any(g.get("kind") == "NP Design Care Area" for g in groups):
+            QMessageBox.warning(self, "NP Image Templates", "NP Design and NP Image Care Areas cannot coexist in one test.")
+            return
         care_names = [
             group.get("name", "")
-            for group in normalized_care_area_state(test.get("care_areas"))["groups"]
-            if group.get("kind") != "DCA"
+            for group in groups if not group.get("npi_template")
         ]
+        linked = {g["npi_template"]: g["name"] for g in groups if g.get("npi_template")}
+        state = deepcopy(test.get("nano_point_templates") or {})
+        for template in state.get("templates", []):
+            if template.get("group_created"):
+                template["linked_care_area"] = linked.get(template["name"], "")
+                if not template["linked_care_area"]:
+                    template["poi_sites"] = []
+                    template["poi_matches"] = []
         dialog = NanoPointImageTemplatesDialog(
-            test.get("nano_point_templates"),
+            state,
             care_area_names=care_names,
+            wafer_map=self._fourier_layout(test),
+            orientation=test["orientation"],
             defect_data=self.defect_data,
             wafer_loaded=self.wafer_loaded,
             wafer_aligned=self.wafer_aligned,
             light_trained=bool(test.get("light_trained")),
             premap_defined=self.wafer_geometry_defined,
-            test_name=test.get("name", f"Test {self.current_test + 1}"),
-            parent=self,
+            test_name=f"Test {self.current_test + 1}",
+            parent=self.pages,
+            embedded=True,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self.nanopoint_page = dialog
+        dialog.finished.connect(self._leave_nanopoint)
+        self.pages.addWidget(dialog)
+        self.pages.setCurrentWidget(dialog)
+        dialog.table.setFocus()
+
+    def _leave_nanopoint(self, result):
+        dialog = self.nanopoint_page
+        if dialog is None:
+            return
+        self.nanopoint_page = None
+        self.pages.setCurrentWidget(self.summary_page)
+        self.pages.removeWidget(dialog)
         if result == QDialog.Accepted and dialog.result_state is not None:
+            test = self.tests[self.current_test]
+            previous = test.get("nano_point_templates") or {}
+            same_source = all(previous.get(k) == dialog.result_state.get(k)
+                              for k in ("defect_source", "lot_source"))
             test["nano_point_templates"] = deepcopy(dialog.result_state)
-            test["status"] = "Incomplete"
-            self.changed = True
+            self._sync_nanopoint_groups(test, same_source=same_source)
+            self._mark_incomplete(self.current_test)
+            self._rebuild_matrix()
+        dialog.deleteLater()
+        self.module_buttons["NP Image\nTemplates"].setFocus()
+
+    @staticmethod
+    def _sync_nanopoint_groups(test, *, same_source=True):
+        state = test["nano_point_templates"]
+        if not state["templates"] and not any(
+            g.get("npi_template") for g in (test.get("care_areas") or {}).get("groups") or []
+        ):
+            return
+        care = test["care_areas"] = normalized_care_area_state(test.get("care_areas"))
+        old = {g.get("npi_source_id", g["npi_template"]): g
+               for g in care["groups"] if same_source and g.get("npi_template")}
+        care["groups"] = [g for g in care["groups"] if not g.get("npi_template")]
+        if not state.get("poi_search_complete"):
+            return
+        for template in state["templates"]:
+            if not template.get("search", True) or not template.get("poi_sites"):
+                continue
+            name = template["linked_care_area"]
+            source_id = template.get("source_defect_id", template["name"])
+            group = old.get(source_id, dict(enabled=True, show=True, cag_code=0,
+                                            threshold=care["thresholds"][0]["name"]))
+            template["group_created"] = True
+            group.update(name=name, kind="NP Image Care Area", npi_template=template["name"],
+                         npi_source_id=source_id,
+                         status="OK", requires_rescan=False, registered=True, verified=True,
+                         areas=[list(site["area"]) for site in template["poi_sites"]])
+            care["groups"].append(group)
 
     def _can_add_test(self):
         return sum(test["mode"] != "No Test" for test in self.tests) < self.maximum_tests
@@ -2070,6 +2136,17 @@ class TestsSetupDialog(QDialog):
         if not state["templates"]:
             return
         state["images_grabbed"] = False
+        state["poi_search_complete"] = False
+        for template in state["templates"]:
+            template.update(has_patch_images=False, confidence=0.0, uniqueness=0.0)
+            template.pop("grabbed_patch", None)
+            template.pop("poi_matches", None)
+            template.pop("poi_sites", None)
+            if all_data:
+                template.pop("sem", None)
+                template["has_sem_image"] = False
+                for key in ("care_area", "noise_box", "poi_box"):
+                    template.pop(key, None)
         if all_data:
             state["valid"] = False
         self.tests[index]["nano_point_templates"] = state
@@ -2096,7 +2173,7 @@ class TestsSetupDialog(QDialog):
         self.tests[index]["care_areas"] = state
 
     def _sample_plan(self):
-        if self.fourier_page is not None or self.care_area_page is not None:
+        if self.fourier_page is not None or self.care_area_page is not None or self.nanopoint_page is not None:
             return
         if self.sample_plan_page is not None:
             self.sample_plan_page.setFocus()
@@ -2169,13 +2246,19 @@ class TestsSetupDialog(QDialog):
             return
         test = self.tests[self.current_test]
         care_area_state = normalized_care_area_state(test.get("care_areas"))
+        layout = self.orientation_maps.get(test["orientation"], self.wafer_map) or {}
         care_area_state["die_size_um"] = list(self.die_size_um)
         care_area_state["coordinate_space"] = "wafer" if self.wafer_type == "Blank" else "die"
         dialog = CareAreasDialog(
             care_area_state,
+            fill_min_gap_um=self.fill_min_gap_um,
+            sensitivity_state=test.get("sensitivity"),
+            segmentation_state=test.get("segmentation"),
+            feature_vector_version=test.get("feature_vector_version", "3.0A"),
             can_overwrite=bool(self._care_area_overwrite_targets()),
             test_mode=test.get("mode", "Random"),
-            wafer_map=self.wafer_map,
+            wafer_map=layout,
+            orientation=test["orientation"],
             defect_data=self.defect_data,
             wafer_aligned=self.wafer_aligned,
             test_name=test.get("name", "Test 1"),
@@ -2201,6 +2284,7 @@ class TestsSetupDialog(QDialog):
             return
         test = self.tests[self.current_test]
         self._update_care_areas(test, dialog.result_state)
+        test.update(deepcopy(dialog.test_parameters))
         if dialog.overwrite_all:
             source = dialog.result_state
             defaults = default_care_area_state()["thresholds"][0]
@@ -2214,7 +2298,7 @@ class TestsSetupDialog(QDialog):
                     for name in (item["name"] for item in source["thresholds"])
                 ]
                 target["coordinate_space"] = source["coordinate_space"]
-                target["die_size_um"] = list(self.die_size_um)
+                target["die_size_um"] = list(source["die_size_um"])
                 self._update_care_areas(other, normalized_care_area_state(target))
                 other["status"] = "Incomplete"
         test["status"] = "Incomplete"

@@ -6957,6 +6957,8 @@ class STNEFTunerDialog(QDialog):
         return "Ch " + " ".join(str(bit) for bit in bits) + " Unique"
 
     def _attribute_raw(self, defect, name):
+        if name == "Test ID" and "test_id" in defect:
+            return defect["test_id"]
         if name == "Channel Detected":
             return self._channel_detected_label(defect)
         if name == "Radius":
@@ -14504,6 +14506,8 @@ class ReviewWorkspace(QDialog):
         self.summary.setText(text)
 
     def _grid_attribute(self, defect, key):
+        if key == "test" and "test_id" in defect:
+            return defect["test_id"]
         if key == "sample":
             return bool(defect.get("sampled") or defect.get("sampled_review"))
         if key == "manual_class":

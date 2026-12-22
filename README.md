@@ -135,6 +135,8 @@
   - Assign one or more tests to 25 wafer slots, configure repeat counts, protection, backup, result caching, transfer hosts, and load-port behavior.
   - Enable and order Venn, Multi-Test Merge, Clustering, Defect Source Analysis, Repeater Analysis, CAG Code Assignment, Spatial Population, Population Arbitration, Sampling, Defect Limits, and Excursion Reduction.
   - Save whole-scheme or selected-operation WPP templates inside the recipe.
+  - To report several devices from a single scan, set `<ENABLE_CAGID_TO_TESTID_MAPPING>1</ENABLE_CAGID_TO_TESTID_MAPPING>` in `%LOCALAPPDATA%\Puma9980UI\config.xml`. Assign one CAG Code per device (1–32000), reusing it across that device's groups. Enable **CAG Code Assignment** and **Defect Limits > Remap CAG Code to Test ID** before inspection. Leave the optional name mapping empty to use the grid codes.
+  - Completed lots split the inspected area equally across reported tests. Unassigned defects retain their original test. Changing CAG codes in Review leaves the saved test IDs and KLARF test numbers unchanged.
 - Design Based Binning core workflow.
   - DBB status, Alignment/Reticle/Pixel Perfect prerequisite gating, RDF metadata, and SemiAutomatic/Manual/Offsets-and-Scales registration are persisted with the recipe.
   - Configure DBC/DBG, DCI/PCI/design attributes, clip transfer, and bounded DBB sampling; simulated runs add deterministic design attributes and Review exposes a Design tab.
@@ -270,6 +272,18 @@ puma_ui/
 - `puma_ui/modules/sizing/`: tool-side Sizing setup plus the persistent offline SST maps, scatter plots, histograms, defect sets, XML recipes, and lot consolidation.
 - `puma_ui/modules/system_status/`: Chapter 12 system utilities, equipment constants, transfer queue, job/material/carrier management, security, indicators, logging, and safe administration simulations.
 - `puma_ui/modules/xp_offline/`: Chapter 13 AutoDerivative/AutoLearn/RDS/Comparator and Chapter 14 GDS2CA/CAG workflows.
+
+## Machine configuration
+
+The source project reads the default `config.xml` in the project root. Both Windows
+packages containing the simulator include this file beside `Puma9980UI.exe`.
+Restart the simulator after changing these defaults. The standalone key generator
+does not use the machine configuration.
+
+Each tag in `%LOCALAPPDATA%\Puma9980UI\config.xml` overrides the corresponding
+saved preference and packaged default. Missing tags use saved preferences first,
+then the shipped defaults and finally the built-in fallback. A local file can
+contain just the overrides you need. The default CAG mapping switch is off.
 
 ## Windows package
 

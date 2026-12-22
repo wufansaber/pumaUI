@@ -2,6 +2,8 @@ from __future__ import annotations
 
 try:
     from PySide6.QtCore import (
+        QBuffer,
+        QIODevice,
         QEasingCurve,
         QEvent,
         QEventLoop,
@@ -15,7 +17,7 @@ try:
         QUrl,
         Qt,
     )
-    from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextDocument
+    from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextDocument, QTransform
     from PySide6.QtPrintSupport import QPrintDialog, QPrinter
     from PySide6.QtWidgets import (
         QAbstractButton,
@@ -74,6 +76,8 @@ try:
 except ImportError as pyside_error:
     try:
         from PyQt5.QtCore import (
+            QBuffer,
+            QIODevice,
             QEasingCurve,
             QEvent,
             QEventLoop,
@@ -87,7 +91,7 @@ except ImportError as pyside_error:
             QUrl,
             Qt,
         )
-        from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextDocument
+        from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextDocument, QTransform
         from PyQt5.QtPrintSupport import QPrintDialog, QPrinter
         from PyQt5.QtWidgets import (
             QAbstractButton,

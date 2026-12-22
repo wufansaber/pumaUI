@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from .modules.optics_files import OpticsFiles, default_inspection_optics_files
 from .modules.results_review import filter_defects, result_matches_recipe, review_summary
 from .modules.run_control import default_run_setup, generate_inspection_result, validate_run_setup
+from .modules.run_control.models import config_tag, default_config_path
 from .recipe_store import RecipeStore
 
 
@@ -62,6 +63,9 @@ def run_packaged_smoke(data_root: Path, output_path: Path | None = None) -> dict
     }
 
     checks: dict[str, bool] = {}
+    checks["config_xml"] = default_config_path().is_file() and all(
+        config_tag(None, key, "") for key in ("MAXIMUM_TESTS_IN_RECIPE", "IS_WAFER_ID_SAME_FOR_REPEATS")
+    )
     store = RecipeStore(store_path)
     saved_recipe = store.save_recipe(recipe, event="Package Smoke Test")
     reopened = RecipeStore(store_path)
