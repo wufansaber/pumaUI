@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from ...qt_compat import (
+    QEvent,
     QHBoxLayout,
     QIcon,
     QMessageBox,
@@ -56,19 +57,30 @@ class SaveInspectionDialog(OpenInspectionRecipeDialog):
         self.setWindowTitle("Create Derivative Inspection" if derivative else "Save Inspection Recipe")
         self._resize_for_screen(1050, 840, 740, 640)
         self.table.setAlternatingRowColors(True)
-        suggested = self.original_name
-        if save_copy:
-            suggested = f"{suggested}_Copy"
-        if self.derivative:
-            suggested = f"{suggested}_Derivative"
         device = str(display.get("device") or "Device1")
         step = str(display.get("step") or "Layer1")
         self._select_device_step(device, step)
-        self._select_recipe(display)
-        self._sync_type(display)
+        reserved = self.original_name.startswith("_")
+        self._restore_destination({
+            "inspection": "" if reserved else self.original_name,
+            "device": device,
+            "step": step,
+        })
+        suggested = self.original_name
+        if save_copy or derivative:
+            suffix = "_Derivative" if derivative else "_Copy"
+            base = suggested.lstrip("_").strip() or "Inspection"
+            suggested = base[:self.recipe_name_limit - len(suffix)] + suffix
+        elif reserved:
+            suggested = ""
+            self.name_edit.setPlaceholderText("Enter a new inspection name")
         self.name_edit.setText(suggested)
-        self.device_edit.setText(device)
-        self.step_edit.setText(step)
+        for field in (self.name_edit, self.device_edit, self.step_edit):
+            field.installEventFilter(self)
+        self.name_edit.setFocus()
+        self.name_edit.selectAll()
+        # Clicking the highlighted row again after typing should restore its name.
+        self.table.itemClicked.connect(lambda _item: self._update_details())
 
     @staticmethod
     def _library_rows(store, display, include_draft=True):
@@ -128,8 +140,8 @@ class SaveInspectionDialog(OpenInspectionRecipeDialog):
         self.type_combo.setEnabled(False)
         self.clear_recipe_filter_button.hide()
         self.name_edit.setToolTip(
-            f"Recipe names can contain at most {self.recipe_name_limit} characters. "
-            "Do not start a new name with an underscore."
+            f"Use up to {self.recipe_name_limit} characters. A leading underscore is reserved for defaults. "
+            "Enter a new name to keep the previous version."
         )
 
         self.production_radio = QRadioButton("Production")
@@ -301,6 +313,14 @@ class SaveInspectionDialog(OpenInspectionRecipeDialog):
         button.clicked.connect(self._accept)
         return button
 
+    def eventFilter(self, watched, event):
+        # A typed destination is valid even when no library row is selected.
+        if (event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and watched in (self.name_edit, self.device_edit, self.step_edit)):
+            self._accept()
+            return True
+        return super().eventFilter(watched, event)
+
     def _open_selected(self):
         self._accept()
 
@@ -324,10 +344,7 @@ class SaveInspectionDialog(OpenInspectionRecipeDialog):
             if safe_recipe_part(part, "") != part or Path(part).is_reserved() or any(ord(c) < 32 for c in part):
                 QMessageBox.warning(self, "Save Inspection Recipe", "Enter valid file and folder names without paths.")
                 return
-        if name.startswith("_") and (
-            self.save_copy or self.derivative or recipe_key(target) != recipe_key(self.bound_recipe)
-            or not self._is_stored(self.bound_recipe)
-        ):
+        if name.startswith("_"):
             QMessageBox.warning(
                 self,
                 "Save Inspection Recipe",

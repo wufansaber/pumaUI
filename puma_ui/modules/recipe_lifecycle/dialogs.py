@@ -281,10 +281,10 @@ class RecipeStatusInformationDialog(QDialog):
 class OverwriteConfirmationDialog(QDialog):
     """Figure 3-131. Save overwrites the existing inspection recipe. Cancel leaves it."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, target=None):
         super().__init__(parent)
         self.setWindowTitle("Overwrite Confirmation")
-        self.setFixedSize(460, 260)
+        self.setMinimumSize(460, 260)
         self.setStyleSheet("QDialog { background: #e7e4dc; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
@@ -300,6 +300,14 @@ class OverwriteConfirmationDialog(QDialog):
         message.setStyleSheet("font-size: 13px;")
         body.addWidget(message, 1)
         layout.addLayout(body, 1)
+        if target:
+            destination = QLabel()
+            destination.setTextFormat(Qt.PlainText)
+            destination.setText(" / ".join(target[key] for key in ("device", "step", "inspection")))
+            destination.setAlignment(Qt.AlignCenter)
+            destination.setWordWrap(True)
+            destination.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(destination)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         save = QPushButton("Save")

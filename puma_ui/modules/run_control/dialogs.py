@@ -56,6 +56,7 @@ from ..wafer_alignment.dialogs import (
     LowMagDieCornerImageDialog,
 )
 from ..lot_plan import lot_plan_runtime_permissions
+from ..nanopoint_tuning import update_reported_counts
 from .models import (
     scan_progress,
     apply_high_defect_abort,
@@ -652,6 +653,18 @@ class RunOneWaferDialog(QDialog):
         radios.setContentsMargins(18, 0, 0, 0)
         radios.setSpacing(2)
         radios.addWidget(self.sensitivity_tuner_data)
+        self.np_hot_scan = QCheckBox("NP Setup Scan (Hot Scan)")
+        self.np_hot_scan.setToolTip("Collect weak NP signals at 0.1 × local noise for tuning. The recipe is unchanged.")
+        self.np_tests = {test.get("name", "Test 1") for test in recipe.get("tests", [])
+                         if (test.get("nano_point_templates") or {}).get("poi_search_complete")}
+        if self.np_tests:
+            radios.addWidget(self.np_hot_scan)
+            self.sensitivity_tuner_data.toggled.connect(self._refresh_transfer_availability)
+            if (recipe.get("xp_offline") or {}).get("mode") == "Hot Scan":
+                self.collect_sensitivity.setChecked(True)
+                self.np_hot_scan.setChecked(True)
+        else:
+            self.np_hot_scan.hide()
         radios.addWidget(self.osts_data)
         options.addLayout(radios)
         options.addSpacing(16)
@@ -733,6 +746,10 @@ class RunOneWaferDialog(QDialog):
 
     def _refresh_transfer_availability(self, *_args):
         selected = [name for name, check in self.test_checks.items() if check.isChecked()]
+        if hasattr(self, "np_hot_scan"):
+            self.np_hot_scan.setEnabled(bool(self.np_tests.intersection(selected))
+                                        and self.collect_sensitivity.isChecked()
+                                        and self.sensitivity_tuner_data.isChecked())
         patch_errors = transfer_prerequisite_errors(
             {"transfer_patches": True}, self.recipe, selected
         )
@@ -782,6 +799,7 @@ class RunOneWaferDialog(QDialog):
                 f"{RESULTS300_ROOT}\\{self.lot_id.text().strip()}" if self.lot_id.text().strip() else ""
             ),
             "collect_sensitivity_data": self.collect_sensitivity.isChecked(),
+            "np_hot_scan": self.np_hot_scan.isEnabled() and self.np_hot_scan.isChecked(),
             "osts_data": self.collect_sensitivity.isChecked() and self.osts_data.isChecked(),
             "backup_lot_result": self.backup.isChecked(),
         }
@@ -1160,6 +1178,15 @@ class RunStatusDialog(QDialog):
         self.finish_button.clicked.connect(self.accept)
         buttons.addWidget(self.pause_button)
         buttons.addWidget(self.snapshot_button)
+        self.has_np = any((test.get("nano_point_templates") or {}).get("poi_search_complete")
+                          and test.get("name") in self._inspection_test_names() for test in recipe.get("tests", []))
+        if self.has_np:
+            self.np_counts = QPushButton("NP Counts")
+            self.np_counts.setToolTip("Show current detections by test and NP Image Template")
+            self.np_menu = QMenu(self.np_counts)
+            self.np_menu.aboutToShow.connect(self._show_np_counts)
+            self.np_counts.setMenu(self.np_menu)
+            buttons.addWidget(self.np_counts)
         buttons.addStretch(1)
         buttons.addWidget(self.abort_button)
         buttons.addWidget(self.finish_button)
@@ -1372,6 +1399,10 @@ class RunStatusDialog(QDialog):
                 self._complete()
 
     def _append_result(self, result):
+        update_reported_counts(result)
+        for entry in result.get("nanopoint_execution", []):
+            for name, count in entry["reported_counts"].items():
+                self._append_log(f"{entry['test']} / {name} — NP detected {entry['counts'][name]}, reported {count}")
         started = getattr(self, "_repeat_started", None)
         if started is not None:
             result["duration"] = format_elapsed(time.monotonic() - started)
@@ -1476,6 +1507,15 @@ class RunStatusDialog(QDialog):
             if self.pending_next_repeat and not self.finished:
                 self._start_next_repeat()
 
+    def _show_np_counts(self):
+        self.np_menu.clear()
+        for entry in self._snapshot_result().get("nanopoint_execution", []):
+            self.np_menu.addSection(entry["test"])
+            for name, count in entry["counts"].items():
+                self.np_menu.addAction(f"{name}    {count}").setEnabled(False)
+        if self.np_menu.isEmpty():
+            self.np_menu.addAction("No active NP templates").setEnabled(False)
+
     def _snapshot_result(self):
         if self.finished and self.results:
             snapshot = deepcopy(self.results[-1])
@@ -1487,10 +1527,13 @@ class RunStatusDialog(QDialog):
             self.setup,
             repeat_index=self.current_repeat,
             status="Running",
+            progress=self.progress_value if self.has_np else None,
         )
-        keep = max(1, int(len(snapshot["defects"]) * max(self.progress_value, 4) / 100))
-        snapshot["defects"] = snapshot["defects"][:keep]
-        snapshot["defect_count"] = keep
+        if not self.has_np:
+            keep = max(1, int(len(snapshot["defects"]) * max(self.progress_value, 4) / 100))
+            snapshot["defects"] = snapshot["defects"][:keep]
+        snapshot["defect_count"] = len(snapshot["defects"])
+        update_reported_counts(snapshot)
         snapshot["snapshot_complete"] = False
         # Swathing ends as post-processing begins. The machine can be free
         # before the wafer data is complete.

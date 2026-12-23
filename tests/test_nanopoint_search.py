@@ -1,4 +1,6 @@
+import base64
 import json
+import os
 import tempfile
 import unittest
 from copy import deepcopy
@@ -8,7 +10,7 @@ from unittest.mock import patch
 
 from puma_ui.qt_compat import QApplication, QColor, QDialog, QFileDialog, QImage, QMessageBox, QPainter, QPointF, Qt
 from puma_ui.modules.die_grid import InspectionGrid
-from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test
+from puma_ui.modules.inspection_tests.dialog import TestsSetupDialog, default_test, validate_test
 from puma_ui.modules.inspection_tests.nanopoint import (
     NanoPointImageTemplatesDialog, validate_nanopoint_state,
 )
@@ -208,6 +210,66 @@ class NanoPointSearchTests(unittest.TestCase):
         self.assertEqual(page.golden_preview._current_image().pixelColor(2, 2), QColor(30, 30, 30))
         self.assertTrue(page.state["poi_search_complete"])
 
+    def test_template_controls_fit_embedded_page_and_sem_view(self):
+        # Qt's Windows offscreen plugin can start with an empty font database
+        # and measure every character as a full square, even spaces.
+        if os.name == "nt" and self.app.platformName() == "offscreen":
+            try:
+                from PySide6.QtGui import QFontDatabase
+            except ImportError:
+                from PyQt5.QtGui import QFontDatabase
+            font = Path(os.environ["WINDIR"]) / "Fonts" / "segoeui.ttf"
+            font_id = QFontDatabase.addApplicationFont(str(font))
+            if font_id >= 0:
+                self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
+        setup, page = self.open_page()
+        setup.setAttribute(Qt.WA_DontShowOnScreen)
+        setup.show()
+        self.addCleanup(setup.close)
+        page.state.update(defect_source="demo", marked_defects=[dict(id=3, marked=True)])
+        page._import_marked()
+        sem = QImage(80, 40, QImage.Format_RGB32)
+        sem.fill(QColor("gray"))
+        path = str(self.root / "sem.png")
+        self.assertTrue(sem.save(path))
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(path, "")):
+            page.browse_sem_button.click()
+
+        def controls(layout):
+            return [layout.itemAt(i).widget() for i in range(layout.count()) if layout.itemAt(i).widget()]
+
+        self.assertEqual(controls(page.vertical_tools),
+                         [page.edit_box_button, page.draw_ca_button, page.reset_boxes_button])
+        self.assertEqual(controls(page.sem_panel.layout()), [page.browse_sem_button, page.show_sem_button])
+        self.assertTrue(page.sem_toolbar.isAncestorOf(page.draw_sem_button))
+        toolbar = controls(page.template_toolbar)
+        self.assertEqual(toolbar[0], page.template_title)
+        self.assertEqual(toolbar[1:4], list(page.template_buttons.values())[:3])
+        self.assertEqual(toolbar[4].text(), "Flip:")
+        self.assertEqual(toolbar[5:], list(page.template_buttons.values())[3:])
+        panels = controls(page.bottom_panels)
+        self.assertEqual(panels, [page.template_parameters_panel, page.scores_panel,
+                                  page.colors_panel, page.sem_panel])
+        for show_sem in (False, True, False):
+            if page.sem_toolbar.isVisible() != show_sem:
+                page.show_sem_button.click()
+            self.assertEqual(page.draw_sem_button.isVisible(), show_sem)
+            for width in (1280, 1040, 1180, 1500):
+                with self.subTest(width=width, sem=show_sem):
+                    setup.resize(width, 760)
+                    self.app.processEvents()
+                    self.app.processEvents()
+                    for i in (0, 1):
+                        self.assertEqual(page.panes.widget(i).horizontalScrollBar().maximum(), 0)
+                    self.assertEqual(page.browse_sem_button.width(), page.show_sem_button.width())
+                    self.assertLess(page.browse_sem_button.geometry().bottom(), page.show_sem_button.y())
+                    self.assertTrue(all(b.isVisible() for b in page.template_buttons.values()))
+                    self.assertEqual(len({b.height() for b in page.template_buttons.values()}), 1)
+                    for row in (toolbar, panels):
+                        for left, right in zip(row, row[1:]):
+                            self.assertLess(left.geometry().right(), right.x())
+                            self.assertLessEqual(abs(left.geometry().center().y() - right.geometry().center().y()), 1)
+
     def test_sem_browse_show_rotate_and_restore(self):
         page = self.image_page()
         self.assertFalse(page.show_sem_box.isEnabled())
@@ -266,6 +328,147 @@ class NanoPointSearchTests(unittest.TestCase):
         page.reset_boxes_button.click()
         self.assertEqual(template["care_area"], default)
 
+    def test_grab_correlates_lot_patch_and_uses_separate_reference_die(self):
+        from puma_ui.modules.inspection_tests.nanopoint_search import pixel_box
+
+        setup, page = self.open_page()
+        patch_image = QImage(80, 80, QImage.Format_RGB32)
+        patch_image.fill(QColor("black"))
+        painter = QPainter(patch_image)
+        painter.fillRect(37, 37, 5, 5, QColor("white"))
+        painter.fillRect(41, 40, 6, 2, QColor("gray"))
+        painter.end()
+        die = QImage(280, 280, QImage.Format_RGB32)
+        die.fill(QColor("black"))
+        self.assertTrue(die.save(str(self.root / "reference.png")))
+        painter = QPainter(die)
+        painter.drawImage(112, 94, patch_image)
+        painter.end()
+        self.assertTrue(die.save(str(self.root / "defect.png")))
+        self.assertTrue(patch_image.save(str(self.root / "patch.png")))
+        page.state.update(defect_source=str(self.root / "lot.json"),
+                          die_image_paths={"1,0": "defect.png", "0,0": "reference.png"},
+                          marked_defects=[dict(id=10, marked=True, image_path="patch.png",
+                                               die_pixel=[140, 140], die_x=1, die_y=0)])
+        page._import_marked()
+        for regrab in (False, True):
+            page._grab_images(regrab)
+            template = page.state["templates"][0]
+            test, ref = patch_images(template)
+            self.assertEqual(test.pixelColor(140, 122).red(), 255)
+            self.assertEqual(ref.pixelColor(140, 122).red(), 0)
+            self.assertEqual(pixel_box(template["care_area"], test), (138, 120, 5, 5))
+            self.assertEqual(template["confidence"], 1.)
+        self.warning.assert_not_called()
+
+    def test_sem_snapshot_match_and_manual_alignment(self):
+        source = QImage(80, 80, QImage.Format_RGB32)
+        source.fill(QColor("black"))
+        source.setText("DefectBoundingBox", "36,36,8,8")
+        painter = QPainter(source)
+        painter.fillRect(37, 36, 3, 10, QColor("white"))
+        painter.fillRect(39, 42, 6, 3, QColor("gray"))
+        painter.end()
+        optical = QImage(source.size(), source.format())
+        optical.fill(QColor("black"))
+        painter = QPainter(optical)
+        painter.drawImage(11, -5, source)
+        painter.end()
+        for key, img in (("sem", source), ("test", optical), ("ref", source)):
+            self.assertTrue(img.save(str(self.root / f"{key}.png")))
+        setup, page = self.open_page()
+        page.state.update(defect_source=str(self.root / "input.json"), marked_defects=[
+            dict(id=1, marked=True, image_path="test.png", reference_path="ref.png", sem_path="sem.png")])
+        page._import_marked()
+        t = page.state["templates"][0]
+        self.assertEqual(set(t["images"]), {"test", "reference", "sem", "difference"})
+        for path in self.root.glob("*.png"):
+            path.unlink()
+        page._grab_images()
+        page.draw_sem_button.click()
+        self.assertIs(page.image_splitter.widget(0), page.golden_preview)
+        self.assertEqual(t["sem"]["box"], [.45, .45, .1, .1])
+        self.assertEqual(t["sem"]["matches"][0]["pixel"], [51, 35])
+        self.assertFalse(page.finish_button.isEnabled())
+        page.use_match.click()
+        self.assertEqual(t["care_area"], t["sem"]["matches"][0]["area"])
+        page.draw_sem_button.click()
+        page.sem_fov_value.setValue(10.)
+        page._rotate_sem()
+        page.cancel_alignment.click()
+        self.assertEqual(t["sem"]["rotation"], 0)
+        self.assertEqual(t["sem"]["fov_um"], 25.)
+        page.draw_sem_button.click()
+        page.align_button.click()
+        for view, x, y in ((page.preview, 160, 160), (page.golden_preview, 80, 240)):
+            view.resize(320, 320)
+            view.mousePressEvent(self.pointer(x, y))
+        self.assertEqual(page.sem_match.currentText(), "Manual")
+        page.use_match.click()
+        x, y, w, h = t["care_area"]
+        self.assertEqual((x+w/2, y+h/2), (.25, .75))
+        page._rotate_sem(-90)
+        page.sem_fov_value.setValue(15.)
+        page.finish_button.click()
+        saved = setup.tests[0]["nano_point_templates"]["templates"][0]
+        self.assertEqual(saved["sem"]["rotation"], 270)
+        self.assertEqual(saved["sem"]["fov_um"], 15.)
+        self.assertEqual(saved["images"], t["images"])
+        self.warning.assert_not_called()
+
+    def test_flip_rows_review_lot_and_optional_groups(self):
+        from puma_ui.modules.results_review.dialogs import ReviewWorkspace
+        setup, page = self.open_page()
+        page.state.update(defect_source="demo", marked_defects=[dict(id=3, marked=True)])
+        page._import_marked()
+        page._grab_images()
+        page._flip("Horizontal")
+        self.assertEqual(page.table.rowCount(), 2)
+        page.table.item(0, 3).setText("0.8")
+        self.assertEqual(page.table.item(1, 3).text(), "0.800")
+        page.table.selectRow(1)
+        self.assertFalse(page.edit_box_button.isEnabled())
+        self.assertFalse(page.table.item(1, 3).flags() & Qt.ItemIsEditable)
+        page.table.item(0, 4).setCheckState(Qt.Unchecked)
+        page.auto_ca.setChecked(False)
+        page._search_poi()
+        lot = page.state["poi_lot"]
+        self.assertEqual({d["npi_template_id"] for d in lot["defects"]}, {"1-X"})
+        self.assertTrue(all(d["npi_confidence"] >= .8 for d in lot["defects"]))
+        with patch.object(ReviewWorkspace, "exec", return_value=QDialog.Accepted) as review:
+            page._review()
+            review.assert_called_once()
+        page._finish()
+        test = setup.tests[0]
+        self.assertEqual(test["care_areas"]["groups"], [])
+        state = test["nano_point_templates"]
+        self.assertTrue(state["tbi_run_recipe"]["templates"][0]["poi_sites"])
+        self.assertEqual(state["poi_lot"], lot)
+        setup._nanopoint_templates()
+        page = setup.nanopoint_page
+        page.auto_ca.setChecked(True)
+        page._finish()
+        group, = test["care_areas"]["groups"]
+        self.assertEqual(len(group["areas"]), lot["defect_count"])
+        from puma_ui.main_window import PumaMainWindow
+        source = {"name": "Input wafer"}
+        recipe = {"tests": [test], "defect_data": source}
+        PumaMainWindow._sync_poi_attachment(recipe, [], 0)
+        self.assertEqual(recipe["defect_data"], lot)
+        self.assertEqual(recipe["npi_source_data"], source)
+        setup._care_areas()
+        ca = setup.care_area_page
+        self.assertFalse(ca.groups.item(0, 0).icon().isNull())
+        self.assertEqual(int(ca.groups.item(0, 6).text()), lot["defect_count"])
+        self.assertEqual(len(ca.review_rows), lot["defect_count"])
+        ca.reject()
+        previous = deepcopy(recipe["tests"])
+        setup._set_segmentation(test, {"sdi": {"groups": {"A": {"cell_pitch_x": 10}}}})
+        PumaMainWindow._sync_poi_attachment(recipe, previous, 0)
+        self.assertEqual(recipe["defect_data"], source)
+        self.assertNotIn("poi_lot", test["nano_point_templates"])
+        self.assertTrue(test["care_areas"]["groups"][0]["requires_rescan"])
+
     def search(self, multiple=False):
         setup, page = self.open_page()
         ref = QImage(80, 80, QImage.Format_RGB32)
@@ -308,6 +511,243 @@ class NanoPointSearchTests(unittest.TestCase):
         page.finish_button.click()
         self.assertIs(setup.pages.currentWidget(), setup.summary_page)
         return setup
+
+    def test_tbi_prerequisites_check_live_stage_and_premap(self):
+        test = default_test(1)
+        test["light_trained"] = True
+        setup = TestsSetupDialog([test])
+        self.addCleanup(setup.deleteLater)
+        for loaded, aligned, geometry, stage in ((False, True, True, True), (True, False, True, True),
+                                                  (True, True, False, True), (True, True, True, False)):
+            setup.update_wafer_context(wafer_loaded=loaded, wafer_aligned=aligned,
+                                       wafer_geometry_defined=geometry, stage_ready=stage)
+            setup._nanopoint_templates()
+            self.assertIsNone(setup.nanopoint_page)
+        self.assertEqual(self.warning.call_count, 4)
+
+    def test_tbi_recipes_survive_store_and_run_offline(self):
+        from puma_ui.recipe_store import RecipeStore
+        setup = self.search(multiple=True)
+        path = self.root / "recipes.json"
+        saved = RecipeStore(path).save_recipe({"inspection": "NP", "tests": setup.tests})
+        recipe = RecipeStore(path).get_recipe(saved["id"])
+        test = recipe["tests"][0]
+        state = test["nano_point_templates"]
+        run = state["tbi_run_recipe"]
+        target, = run["templates"]
+        pattern, = state["tbi_poi_search_recipe"]["templates"]
+        self.assertEqual(target["poi_png"], pattern["poi_png"])
+        self.assertEqual(QImage.fromData(base64.b64decode(pattern["poi_png"])).width(), 63)
+        self.assertEqual((run["mca_size"], run["noise_box_size"]), (5, 64))
+        self.assertEqual(target["poi_offset"], [0, 0])
+        self.assertEqual(target["noise_offset"], [0, 0])
+        self.assertEqual({tuple(s["poi_pixel"]) for s in target["poi_sites"]}, {(55, 60), (145, 60)})
+        self.assertEqual(run["detection_algorithm"], test["sensitivity"]["nanopoint"])
+        group, = test["care_areas"]["groups"]
+        self.assertEqual(group["cag_id"], target["cag_id"])
+        self.assertEqual(group["target_id"], target["target_id"])
+        # The run uses compiled results without opening source images or re-running the search.
+        state["templates"] = []
+        with patch("puma_ui.modules.inspection_tests.nanopoint_search.patch_images",
+                   side_effect=AssertionError("Unexpected image access")):
+            result = generate_inspection_result(recipe, default_run_setup(recipe))
+        hits = [d for d in result["defects"] if d.get("npi_target_id")]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual({d["npi_cag_id"] for d in hits}, {target["cag_id"]})
+        self.assertEqual({d["npi_target_id"] for d in hits}, {target["target_id"]})
+
+    def test_tbi_sizes_offsets_flip_mapping_and_stable_ids(self):
+        setup, page = self.open_page()
+        page.state.update(defect_source="demo", marked_defects=[dict(id=i, marked=True) for i in (9, 4)])
+        page._import_marked()
+        page.grab_button.click()
+        page.mca_size.setValue(21)
+        page.noise_box_size.setValue(80)
+        page.table.selectRow(1)
+        page._box_changed("noise_box", [90/256, 83/256, 80/256, 80/256])
+        page._box_changed("poi_box", [100/256, 95/256, 63/256, 63/256])
+        page._flip("Horizontal")
+        page.search_poi_button.click()
+        page.finish_button.click()
+        test = setup.tests[0]
+        run = test["nano_point_templates"]["tbi_run_recipe"]
+        first, last = run["templates"]
+        self.assertEqual((run["mca_size"], run["noise_box_size"]), (21, 80))
+        self.assertEqual(last["noise_offset"], [2, -5])
+        self.assertEqual(last["poi_offset"], [3, -2])
+        self.assertEqual({s["variant"] for s in last["poi_sites"]}, {"Horizontal", "Original"})
+        self.assertNotEqual(first["target_id"], last["target_id"])
+        self.assertNotEqual(first["cag_id"], last["cag_id"])
+        self.assertEqual(len(test["care_areas"]["groups"]), 2)
+        setup._nanopoint_templates()
+        page = setup.nanopoint_page
+        page.table.selectRow(0)
+        page._delete()
+        page.table.item(0, 0).setText("Renamed")
+        page.finish_button.click()
+        remaining, = test["nano_point_templates"]["tbi_run_recipe"]["templates"]
+        self.assertEqual(remaining["name"], "Renamed")
+        self.assertEqual(remaining["target_id"], last["target_id"])
+        self.assertEqual(remaining["cag_id"], last["cag_id"])
+
+    def test_tbi_search_only_draft_reopens_and_runs_on_the_reference_die(self):
+        setup = self.search()
+        setup._nanopoint_templates()
+        page = setup.nanopoint_page
+        page.search_threshold.setValue(.8)
+        page.finish_button.click()
+        test = setup.tests[0]
+        draft = test["nano_point_templates"]
+        self.assertNotIn("tbi_run_recipe", draft)
+        self.assertEqual(draft["tbi_poi_search_recipe"]["templates"][0]["search_threshold"], .8)
+        setup._nanopoint_templates()
+        page = setup.nanopoint_page
+        page.search_poi_button.click()
+        page.finish_button.click()
+        state = test["nano_point_templates"]
+        state.pop("die_image_path")
+        state.pop("templates")
+        recipe = {"id": "single", "tests": [test]}
+        result = generate_inspection_result(recipe, default_run_setup(recipe))
+        defect, = [d for d in result["defects"] if d.get("npi_target_id")]
+        self.assertEqual([defect["die_x"], defect["die_y"]], state["tbi_run_recipe"]["reference_die"])
+        self.warning.assert_not_called()
+
+    def test_tbi_sensitivity_retunes_without_search_and_stale_run_is_removed(self):
+        from puma_ui.modules.inspection_tests.sensitivity import SensitivityDialog
+        setup = self.search()
+        test = setup.tests[0]
+        state = test["nano_point_templates"]
+        search = deepcopy(state["tbi_poi_search_recipe"])
+
+        def retune(dialog):
+            dialog.np_noise_multiplier.setValue(6)
+            dialog._finish()
+            return dialog.result()
+
+        with patch.object(SensitivityDialog, "exec", retune):
+            setup._sensitivity_setup()
+        self.assertEqual(state["tbi_poi_search_recipe"], search)
+        self.assertEqual(state["tbi_run_recipe"]["detection_algorithm"]["noise_multiplier"], 6)
+        recipe = {"id": "tbi", "tests": [test]}
+        result = generate_inspection_result(recipe, default_run_setup(recipe))
+        self.assertFalse(any(d.get("npi_target_id") for d in result["defects"]))
+        setup._nanopoint_templates()
+        page = setup.nanopoint_page
+        page.noise_box_size.setValue(48)
+        page.finish_button.click()
+        state = test["nano_point_templates"]
+        self.assertEqual(state["tbi_poi_search_recipe"]["noise_box_size"], 48)
+        self.assertNotIn("tbi_run_recipe", state)
+        self.assertTrue(any("Search POI" in msg for msg in validate_test(test)))
+
+    def test_np_hot_scan_review_tune_and_rerun(self):
+        from puma_ui.modules.run_control.dialogs import RunOneWaferDialog, RunStatusDialog
+        from puma_ui.modules.results_review.dialogs import ReviewWorkspace, SensitivityTunerDialog
+
+        setup = self.search()
+        test = setup.tests[0]
+        state = test["nano_point_templates"]
+        state["noise_multiplier"] = 6.
+        recipe = {"id": "np", "inspection": "NP", "tests": [test]}
+        run = RunOneWaferDialog(recipe)
+        self.addCleanup(run.deleteLater)
+        self.assertFalse(run.np_hot_scan.isEnabled())
+        run.collect_sensitivity.setChecked(True)
+        run.np_hot_scan.setChecked(True)
+        hot = run._collect()
+        self.assertTrue(hot["np_hot_scan"])
+        status = RunStatusDialog(recipe, hot, auto_start=False)
+        self.addCleanup(status.deleteLater)
+        self.assertTrue(status.has_np)
+        for progress, expected in [(0, 0), (90, 1)]:
+            status.progress_value = progress
+            status._show_np_counts()
+            self.assertEqual(status.np_menu.actions()[-1].text().split()[-1], str(expected))
+        normal = dict(hot, np_hot_scan=False, collect_sensitivity_data=False)
+        cold = generate_inspection_result(recipe, normal)
+        self.assertEqual(cold["nanopoint_execution"][0]["reported_counts"], {"Bridge": 0})
+        result = generate_inspection_result(recipe, hot)
+        self.assertTrue(result["sensitivity_data"])
+        self.assertEqual(result["nanopoint_execution"][0]["reported_counts"], {"Bridge": 1})
+        self.assertEqual(state["noise_multiplier"], 6.)
+        review = ReviewWorkspace(result, current_recipe=recipe)
+        self.addCleanup(review.deleteLater)
+        self.assertTrue(review.sensitivity_tuner_button.isEnabled())
+        review.summary_mode.setCurrentText("NP Templates")
+        self.assertEqual(review.np_counts.item(0, 3).text(), "1")
+        review.chart_dimension.setCurrentText("NPI Template")
+        self.assertEqual(sum(review.chart.counts.values()), 1)
+
+        def edit(dialog):
+            if isinstance(dialog, SensitivityTunerDialog):
+                dialog.np_button.click()
+                page = dialog.np_page
+                self.assertEqual(page.multiplier.value(), 6.)
+                self.assertEqual(sum(page.chart.counts.values()), 1)
+                self.assertEqual(page.evaluation()["detected"], 0)
+                page.calculate.click()
+                self.assertEqual(page.multiplier.value(), 5.)
+                self.assertEqual(page.evaluation()["detected"], 1)
+                dialog._finish()
+            return QDialog.Accepted
+
+        with patch("puma_ui.modules.results_review.dialogs._exec", side_effect=edit):
+            review.sensitivity_tuner_button.click()
+        self.assertEqual(state["templates"][0]["noise_multiplier"], 5.)
+        self.assertEqual(state["tbi_run_recipe"]["templates"][0]["noise_multiplier"], 5.)
+        self.assertEqual(state["noise_multiplier"], 6.)
+        rerun = generate_inspection_result(recipe, normal)
+        self.assertEqual(rerun["nanopoint_execution"][0]["counts"], {"Bridge": 1})
+        self.assertEqual([d for d in cold["defects"] if not d.get("npi_template")],
+                         [d for d in rerun["defects"] if not d.get("npi_template")])
+        self.assertEqual(result["nanopoint_execution"][0]["regions"][0]["multiplier"], 6.)
+
+    def test_np_calculation_uses_marked_examples_and_strict_boundary(self):
+        from puma_ui.modules.nanopoint_tuning import calculate_multiplier, passing, sample_histogram
+
+        samples = [dict(signal=10, npi_noise=2, marked=True), dict(signal=3, npi_noise=3),
+                   dict(signal=1, npi_noise=0, marked=True)]
+        self.assertEqual(calculate_multiplier(samples), 4.9)
+        self.assertFalse(passing(samples[0], 5.))
+        self.assertEqual(calculate_multiplier(samples[2:]), None)
+        self.assertEqual(sample_histogram(samples)["Noise 0"], 1)
+        self.assertEqual(sum(sample_histogram(samples).values()), 3)
+        self.assertEqual(calculate_multiplier([dict(d, marked=False) for d in samples]), .9)
+
+    def test_np_tuner_separates_regions_and_ignores_mdat(self):
+        from puma_ui.modules.results_review.dialogs import SensitivityTunerDialog
+        from puma_ui.modules.nanopoint_tuning import apply_region_values, tuning_regions
+
+        setup, page = self.open_page()
+        page.state.update(defect_source="demo", marked_defects=[dict(id=i, marked=True) for i in (1, 2)])
+        page._import_marked()
+        page._grab_images()
+        page._flip("Horizontal")
+        page._search_poi()
+        page._finish()
+        recipe = {"id": "np", "inspection": "NP", "tests": [setup.tests[0]]}
+        run = dict(default_run_setup(recipe), np_hot_scan=True)
+        result = generate_inspection_result(recipe, run)
+        self.assertEqual(len(result["nanopoint_execution"][0]["counts"]), 3)
+        self.assertEqual(len(tuning_regions(result)), 2)
+        tuner = SensitivityTunerDialog(result, recipe)
+        self.addCleanup(tuner.deleteLater)
+        tuner.np_button.click()
+        np = tuner.np_page
+        self.assertEqual(np.table.rowCount(), 2)
+        self.assertEqual(np.evaluation(True)["considered"],
+                         sum(bool(d.get("npi_template")) for d in result["defects"]))
+        np.multiplier.setValue(8.)
+        tuner._navigate(1)
+        self.assertEqual(np.multiplier.value(), 3.)
+        np.multiplier.setValue(9.)
+        np.reset.click()
+        tuner._finish()
+        apply_region_values(recipe, tuner.result_state["np_regions"])
+        first, second = recipe["tests"][0]["nano_point_templates"]["templates"]
+        self.assertEqual(first["noise_multiplier"], 8.)
+        self.assertNotIn("noise_multiplier", second)
 
     def test_real_patch_projection_and_local_threshold(self):
         setup = self.search()
@@ -388,6 +828,8 @@ class NanoPointSearchTests(unittest.TestCase):
             self.assertFalse(state["images_grabbed"], key)
             self.assertFalse(state["poi_search_complete"])
             self.assertNotIn("poi_sites", state["templates"][0])
+            self.assertNotIn("tbi_run_recipe", state)
+            self.assertNotIn("tbi_poi_search_recipe", state)
             self.assertEqual(state["valid"], key == "optics_name")
 
     def test_cancel_and_missing_image_do_not_change_recipe(self):

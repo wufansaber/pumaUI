@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 from .. import stage_link
 from ..die_grid import InspectionGrid, excluded_group, wafer_care_area
+from ..nanopoint_design import DESIGN_MODES, NP_DESIGN, NP_IMAGE, nanopoint_care_issue, read_rlf
 from .copy_fill import automatic_fill, contains_area, exclusion_copies, repeat_block
 from .die_view_show import DieViewShowMenu, paint_rulers
 from .measuring_tape import TapeLegend, TapeReading, paint_tape, wafer_origin_um
@@ -324,6 +325,8 @@ def component_groups(path, step):
 
 def care_area_file_metadata(path: str) -> dict:
     file_path = Path(path)
+    if file_path.suffix.lower() == ".rlf":
+        return {step: list(groups) for step, groups in read_rlf(file_path).items()}
     fallback = {"Current Step": [file_path.stem or "Imported CAG"]}
     try:
         if file_path.suffix.lower() == ".json":
@@ -980,6 +983,7 @@ class CareAreasDialog(QDialog):
         state=None,
         *,
         can_overwrite=False,
+        overwrite_modes=(),
         fill_min_gap_um=COPY_FILL_MIN_GAP_UM,
         sensitivity_state=None,
         segmentation_state=None,
@@ -1041,6 +1045,7 @@ class CareAreasDialog(QDialog):
         self.grow_shrink_parent_name = ""
         self.grow_shrink_disabled_states = {}
         self.can_overwrite = bool(can_overwrite)
+        self.overwrite_modes = tuple(overwrite_modes)
         self._loading = False
         self.setWindowTitle("Care Areas")
         self.resize(1440, 860)
@@ -2340,6 +2345,7 @@ class CareAreasDialog(QDialog):
             self._changed("Entire wafer assigned to the current Care Area group.")
             return
         group["name"] = "Entire Die"
+        group["entire_die"] = True
         group["areas"] = [[0.0, 0.0, 1.0, 1.0]]
         self._changed("Entire die assigned to the current Care Area group.")
 
@@ -2612,6 +2618,11 @@ class CareAreasDialog(QDialog):
             QMessageBox.information(self, "Paste", "Copy or cut a Care Area Group first.")
             return
         source = self.group_clipboard if isinstance(self.group_clipboard, list) else [self.group_clipboard]
+        if any(group.get("kind") in (NP_DESIGN, NP_IMAGE) or group.get("npi_template") for group in source):
+            issue = nanopoint_care_issue(self.test_mode, self.state["groups"] + source)
+            if issue:
+                QMessageBox.warning(self, "Paste", issue)
+                return
         existing = {group.get("name") for group in self.state["groups"]}
         for source_group in source:
             group = deepcopy(source_group)
@@ -2906,32 +2917,21 @@ class CareAreasDialog(QDialog):
         dialog = CareAreaCoverageDialog(care_area_coverage_report(self.state["groups"]), self)
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
+    def _import_issue(self, kind):
+        if kind not in (NP_DESIGN, NP_IMAGE):
+            return ""
+        if kind == NP_DESIGN and (not self.wafer_aligned or not self.panes.isEnabled() or self.blank_wafer):
+            return "Load and align a patterned wafer before importing NP Design Care Areas."
+        return nanopoint_care_issue(self.test_mode, self.state["groups"], adding=kind)
+
     def _import_group(self):
         dialog = CareAreaImportDialog(self.test_mode, self)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted:
             return
         kind = dialog.import_type.currentText()
-        if kind in {"NP Design Care Area", "NP Image Care Area"}:
-            if not any(group.get("name") == "Entire Die" for group in self.state["groups"]):
-                QMessageBox.warning(
-                    self,
-                    "Import Care Area Group",
-                    "Define the Entire Die Care Area Group before importing NanoPoint Care Areas.",
-                )
-                return
-        incompatible = {
-            "NP Design Care Area": "NP Image Care Area",
-            "NP Image Care Area": "NP Design Care Area",
-        }.get(kind)
-        if incompatible and any(
-            group.get("kind") == incompatible for group in self.state["groups"]
-        ):
-            QMessageBox.warning(
-                self,
-                "Import Care Area Group",
-                "NanoPoint Design and NanoPoint Image Care Areas cannot coexist in one test.",
-            )
+        if issue := self._import_issue(kind):
+            QMessageBox.warning(self, "Import Care Area Group", issue)
             return
         path = dialog.path.text().strip()
         step = dialog.step.text().strip()
@@ -2941,14 +2941,22 @@ class CareAreasDialog(QDialog):
             QMessageBox.warning(self, "Import Care Area Group", "Each group must have a unique name.")
             return
         try:
-            components = component_groups(path, step) if kind == "Care Area Component" else {}
+            components = {}
+            if Path(path).suffix.lower() == ".rlf":
+                if kind != NP_DESIGN:
+                    raise ValueError("Select NP Design Care Area to import an RLF layout.")
+                components = read_rlf(path).get(step, {})
+                if not names or any(name not in components for name in names):
+                    raise ValueError("Select a step and mapped CAG from the current RLF file.")
+            elif kind in ("Care Area Component", NP_DESIGN):
+                components = component_groups(path, step)
         except (OSError, TypeError, ValueError, AttributeError) as error:
             QMessageBox.warning(self, "Import Care Area Group", str(error))
             return
+        image_cag = kind == NP_IMAGE
         for name in names:
             self._append_group(kind if kind != "Care Area Component" else "Imported")
             group = self.state["groups"][self.active_group]
-            image_cag = kind == "NP Image Care Area"
             group.update(
                 {
                     "name": name,
@@ -2959,13 +2967,15 @@ class CareAreasDialog(QDialog):
                     "registered": image_cag,
                     "verified": image_cag,
                     "requires_rescan": False,
-                    "areas": [[0.12, 0.12, 0.30, 0.30]],
+                    "areas": [] if kind == NP_DESIGN else [[0.12, 0.12, 0.30, 0.30]],
                 }
             )
             group.update(components.get(name, {}))
+            if kind == NP_DESIGN:
+                group["kind"] = NP_DESIGN
         self._changed(
             "NP Image Care Area Groups imported from template search."
-            if kind == "NP Image Care Area"
+            if image_cag
             else "Imported Care Area Groups require registration and verification."
         )
 
@@ -3300,6 +3310,24 @@ class CareAreasDialog(QDialog):
             for table in (self.groups, self.advanced_groups):
                 name = QTableWidgetItem(group["name"])
                 name.setToolTip(group["name"])
+                if group.get("design_mappings"):
+                    name.setToolTip("\n".join(
+                        f"{entry['layout']} / {entry['layer']} → {group['name']}"
+                        for entry in group["design_mappings"]
+                    ))
+                if group.get("kind") == "NP Image Care Area":
+                    badge = QPixmap(24, 24)
+                    badge.fill(QColor("#16604e"))
+                    painter = QPainter(badge)
+                    painter.setPen(QColor("#ffffff"))
+                    font = painter.font()
+                    font.setBold(True)
+                    font.setPixelSize(13)
+                    painter.setFont(font)
+                    painter.drawText(badge.rect(), Qt.AlignCenter, "NP")
+                    painter.end()
+                    name.setIcon(QIcon(badge))
+                    name.setToolTip("NP Image Care Area — " + group["name"])
                 table.setItem(row, 0, name)
                 threshold = QComboBox()
                 threshold.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -3387,6 +3415,11 @@ class CareAreasDialog(QDialog):
     def _finish(self, overwrite):
         if overwrite and not self.can_overwrite:
             return
+        modes = (self.test_mode, *self.overwrite_modes) if overwrite else (self.test_mode,)
+        for mode in modes:
+            if issue := nanopoint_care_issue(mode, self.state["groups"]):
+                QMessageBox.warning(self, "Care Areas", issue)
+                return
         if not self.state["groups"]:
             answer = QMessageBox.question(
                 self,
@@ -4510,7 +4543,7 @@ class CareAreaImportDialog(QDialog):
         layout = QGridLayout(self)
         self.import_type = QComboBox()
         self.import_type.addItems(
-            ["Care Area Component", "NP Design Care Area", "NP Image Care Area"]
+            ["Care Area Component", NP_DESIGN, NP_IMAGE]
         )
         self.path = QLineEdit()
         self.browse_button = QPushButton("Open Component...")
@@ -4535,24 +4568,33 @@ class CareAreaImportDialog(QDialog):
         layout.addWidget(self.groups, 5, 0, 1, 3)
         select_all = QPushButton("Select/Deselect All")
         select_all.clicked.connect(self._toggle_all)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self._accept)
+        self.requirements = QLabel()
+        self.requirements.setWordWrap(True)
+        self.requirements.setTextFormat(Qt.PlainText)
+        self.ok_button = QPushButton("OK")
+        self.ok_button.clicked.connect(self._accept)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        layout.addWidget(select_all, 6, 0)
-        layout.addWidget(ok, 6, 1)
-        layout.addWidget(cancel, 6, 2)
+        layout.addWidget(self.requirements, 6, 0, 1, 3)
+        layout.addWidget(select_all, 7, 0)
+        layout.addWidget(self.ok_button, 7, 1)
+        layout.addWidget(cancel, 7, 2)
         self.import_type.currentTextChanged.connect(self._type_changed)
         self._type_changed(self.import_type.currentText())
 
     def _type_changed(self, kind):
+        issue = self._issue(kind)
+        self.requirements.setText(issue)
+        self.requirements.setVisible(bool(issue))
+        self.browse_button.setEnabled(not issue)
+        self.ok_button.setEnabled(not issue)
         titles = {
-            "NP Design Care Area": "NP Design Care Area Selection",
-            "NP Image Care Area": "NP Image Care Area Selection",
+            NP_DESIGN: "NP Design Care Area Selection",
+            NP_IMAGE: "NP Image Care Area Selection",
         }
         self.setWindowTitle(titles.get(kind, "Open Recipe Component - Care Area"))
         self.browse_button.setText(
-            "Open NPCA..." if kind in {"NP Design Care Area", "NP Image Care Area"}
+            "Open NPCA..." if kind in {NP_DESIGN, NP_IMAGE}
             else "Open Component..."
         )
 
@@ -4579,8 +4621,16 @@ class CareAreaImportDialog(QDialog):
             "Care Area Files (*.json *.xml *.gds *.cbi *.rlf *.rdf);;All Files (*.*)",
         )
         if path:
+            try:
+                metadata = care_area_file_metadata(path)
+            except (OSError, ValueError) as error:
+                self.path.clear()
+                self.groups_by_step = {}
+                self.groups.setRowCount(0)
+                QMessageBox.warning(self, "Design File Browser", str(error))
+                return
             self.path.setText(path)
-            self.groups_by_step = care_area_file_metadata(path)
+            self.groups_by_step = metadata
             first_step = next(iter(self.groups_by_step), "Current Step")
             self.step.setText(first_step)
             self._populate_groups(first_step)
@@ -4598,16 +4648,16 @@ class CareAreaImportDialog(QDialog):
             registered.setCheckState(Qt.Unchecked)
             self.groups.setItem(row, 2, registered)
 
+    def _issue(self, kind):
+        if kind == NP_DESIGN and self.test_mode not in DESIGN_MODES:
+            return "NP Design Care Area is available only for Random and Mixed Mode tests."
+        if isinstance(self.parent(), CareAreasDialog):
+            return self.parent()._import_issue(kind)
+        return ""
+
     def _accept(self):
-        if self.import_type.currentText() == "NP Design Care Area" and self.test_mode not in {
-            "Random",
-            "Mixed",
-        }:
-            QMessageBox.warning(
-                self,
-                "NP Design Care Area",
-                "NP Design Care Area is available only for Random and Mixed Mode tests.",
-            )
+        if issue := self._issue(self.import_type.currentText()):
+            QMessageBox.warning(self, "Care Area Group Selection", issue)
             return
         if not self.path.text().strip() or not self.step.text().strip():
             QMessageBox.warning(

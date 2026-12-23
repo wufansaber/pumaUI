@@ -4315,7 +4315,7 @@ class PumaMainWindow(QMainWindow):
         folder = recipe_folder_for(target, self.recipe_store.recipes_root)
         if existing is None and not folder.exists():
             return True, None
-        overwrite = OverwriteConfirmationDialog(self)
+        overwrite = OverwriteConfirmationDialog(self, target=target)
         result = overwrite.exec() if hasattr(overwrite, "exec") else overwrite.exec_()
         return result == QDialog.Accepted, existing["id"] if existing else None
 
@@ -4955,7 +4955,7 @@ class PumaMainWindow(QMainWindow):
                 for key, profile in (recipe.get("orientation_setups") or {}).items()
                 if key != self._active_orientation_key(recipe)
             },
-            "defect_data": recipe.get("defect_data") or {},
+            "defect_data": recipe.get("npi_source_data", recipe.get("defect_data")) or {},
             "die_size_um": (
                 float(wafer_map.get("die_pitch_width") or 5100.0),
                 float(wafer_map.get("die_pitch_height") or 16600.0),
@@ -5161,6 +5161,7 @@ class PumaMainWindow(QMainWindow):
         if dialog.result_tests is not None:
             previous_tests = self.current_recipe.get("tests", [])
             self.current_recipe["tests"] = dialog.result_tests
+            self._sync_poi_attachment(self.current_recipe, previous_tests, dialog.current_test)
             plan = self.current_recipe.get("lot_plan")
             if plan and hasattr(dialog, "original_names") and (dialog.changed or previous_tests != dialog.result_tests):
                 updated = update_lot_plan_tests(plan, dialog.original_names, dialog.result_tests)
@@ -8599,7 +8600,24 @@ class PumaMainWindow(QMainWindow):
         return [x, y, width, height] + list(area[4:])
 
     @staticmethod
+    def _sync_poi_attachment(recipe, previous_tests, current_test):
+        """Attach a new search lot without losing the original hot spot source."""
+        def lots(tests):
+            return [(test.get("nano_point_templates") or {}).get("poi_lot") for test in tests]
+
+        previous = lots(previous_tests)
+        current = lots(recipe["tests"])
+        changes = [i for i, lot in enumerate(current) if lot and lot not in previous]
+        if changes:
+            index = current_test if current_test in changes else changes[-1]
+            recipe.setdefault("npi_source_data", recipe.get("defect_data") or {})
+            recipe["defect_data"] = current[index]
+        elif "npi_source_data" in recipe and recipe.get("defect_data") not in current:
+            recipe["defect_data"] = recipe.pop("npi_source_data")
+
+    @staticmethod
     def _replace_defect_data(recipe, attachment):
+        recipe.pop("npi_source_data", None)
         recipe["defect_data"] = dict(attachment)
         # Defect IDs are local to a wafer. Keep completed areas but never reuse old selections.
         for test in recipe.get("tests") or []:

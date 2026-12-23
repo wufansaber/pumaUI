@@ -81,6 +81,8 @@ from ...widgets import (
 )
 from .icons import icon as vector_icon
 from .icons import pixmap as vector_pixmap
+from .nanopoint import NanoPointTuner
+from ..nanopoint_tuning import apply_region_values, tuning_regions
 from ..wafer_post_processing import WaferPostProcessingDialog
 from ..classifier_icons import (
     _delete_node_icon, _nn_classifier_icon, _nuisance_bin_icon, _starter_tree_icon, _starter_tree_pixmap,
@@ -207,6 +209,10 @@ def _defect_grid_columns():
         ("design_x_nm", "Design X (nm)"),
         ("design_y_nm", "Design Y (nm)"),
         ("npi_template", "NPI Template"),
+        ("npi_template_id", "NPI Template ID"),
+        ("npi_noise", "NPI Local Noise"),
+        ("npi_detection_threshold", "NPI Threshold"),
+        ("detection_source", "Detection Source"),
         ("npi_confidence", "NPI Confidence"),
         ("sensitivity_region", "Sensitivity Region"),
         ("detection_algorithms", "Detection Algorithms"),
@@ -8553,8 +8559,11 @@ class SensitivityTunerDialog(QDialog):
         self.review_result = result
         self.recipe = recipe
         self.state = deepcopy(state or {})
-        if initial_test and not self.state.get("test"):
+        if initial_test and (not self.state.get("test") or result.get("nanopoint_execution")):
             self.state["test"] = initial_test
+        if self.state.get("algorithm") == "NanoPoint":
+            self.state["regions"] = self.state.get("st_regions")
+            self.state.pop("value", None)
         self.result_state = None
         self.state_persisted = False
         self.selected_regions = deepcopy(self.state.get("regions"))
@@ -8620,8 +8629,11 @@ class SensitivityTunerDialog(QDialog):
             ("NextU", "nextu", False, "Go to the next uncommitted parameter.", lambda: self._navigate(1, True)),
             ("Commit", "commit", False, "Commit the current parameter. Committed channel parameters turn green.", self._commit),
         )
+        self.st_only_tools = []
         for label, kind, caret, tooltip, callback in tool_buttons:
             button = TunerToolButton(label, kind, caret=caret)
+            if label in ("PrevU", "NextU", "Commit"):
+                self.st_only_tools.append(button)
             button.setToolTip(tooltip)
             button.clicked.connect(callback)
             toolbar.addWidget(button)
@@ -8641,6 +8653,7 @@ class SensitivityTunerDialog(QDialog):
             "Group similar classification codes in the Tuner Chart, Scatter Chart, and summary."
         )
         self.manual_code.setFixedSize(132, 26)
+        self.st_only_tools.append(self.manual_code)
         toolbar.addWidget(self.manual_code)
         toolbar.addWidget(self._toolbar_rule())
         self.st_button = TunerToolButton("ST", "st")
@@ -8655,6 +8668,15 @@ class SensitivityTunerDialog(QDialog):
         self.stnef_button.clicked.connect(self._switch_nef)
         self.stnef_button.caret_handler = self._show_stnef_menu
         toolbar.addWidget(self.stnef_button)
+        allowed = result.get("sensitivity_data_tests")
+        self.np_regions = {key: region for key, region in tuning_regions(result).items()
+                           if allowed is None or key[0] in allowed}
+        self.np_button = QPushButton("NP")
+        self.np_button.setCheckable(True)
+        self.np_button.setToolTip("NP Image Templates — tune sensitivity by region")
+        self.np_button.clicked.connect(self._show_np_page)
+        self.np_button.setVisible(bool(self.np_regions))
+        toolbar.addWidget(self.np_button)
         toolbar.addWidget(self._toolbar_rule())
         options_button = TunerToolButton("Options", "options", caret=True)
         options_button.setToolTip(
@@ -8932,6 +8954,9 @@ class SensitivityTunerDialog(QDialog):
         self._algorithm_changed()
         self._install_tuner_pages()
         self._update()
+        if self.np_page and (self.state.get("algorithm") == "NanoPoint" or
+                             not any(not d.get("npi_template") for d in result.get("defects", []))):
+            self._show_np_page()
         self._fit_inside_parent()
         self.fullscreen_adapter = FullscreenWindowAdapter(self, base=(1180, 760), scale_with_size=True)
         self.window_buttons.sync()
@@ -9038,10 +9063,39 @@ class SensitivityTunerDialog(QDialog):
         self.stnef_page.hide()
         layout.addWidget(self.st_page, 1)
         layout.addWidget(self.stnef_page, 1)
+        self.np_page = None
+        if self.np_regions:
+            self.np_page = NanoPointTuner(self.np_regions, self.state.get("np_regions", {}),
+                                          DefectChart(), self.test.currentText())
+            self.np_page.hide()
+            layout.addWidget(self.np_page, 1)
         # Both pages sit above the strip, so it spans the whole window width.
         layout.addWidget(self.summary_panel, 0)
 
+    def _show_np_page(self, *_args):
+        self._capture_stnef()
+        for tool in self.st_only_tools:
+            tool.setEnabled(False)
+        self.st_button.setChecked(False)
+        self.stnef_button.setChecked(False)
+        self.np_button.setChecked(True)
+        self.section_label.setText("▼  NP Image Templates")
+        self.stnef_page.hide()
+        self.st_page.hide()
+        self.summary_panel.hide()
+        self.np_page.test.setCurrentText(self.test.currentText())
+        self.np_page.show()
+
+    def _leave_np_page(self):
+        if self.np_page and not self.np_page.isHidden():
+            for tool in self.st_only_tools:
+                tool.setEnabled(True)
+            self.np_button.setChecked(False)
+            self.np_page.hide()
+            self.summary_panel.show()
+
     def _show_st_page(self, *_args):
+        self._leave_np_page()
         self._capture_stnef()
         self.st_button.setChecked(True)
         self.stnef_button.setChecked(False)
@@ -9350,6 +9404,8 @@ class SensitivityTunerDialog(QDialog):
         return rule
 
     def _toggle_options(self, *_args):
+        if self.np_button.isChecked():
+            self._show_st_page()
         self._options_panel.setVisible(not self._options_panel.isVisible())
 
     def _popup_menu(self, menu, button=None):
@@ -9358,7 +9414,7 @@ class SensitivityTunerDialog(QDialog):
             origin = button.mapToGlobal(button.rect().bottomLeft())
         else:
             origin = self.mapToGlobal(self.rect().topLeft())
-        menu.exec(origin)
+        QMenu.exec(menu, origin)
 
     # ---------------------------------------------------- Finish menu (10-43)
     def _show_finish_menu(self, button=None):
@@ -9735,6 +9791,10 @@ class SensitivityTunerDialog(QDialog):
         self._sync_threshold_table()
 
     def _navigate(self, direction, uncommitted=False):
+        if self.np_button.isChecked():
+            table = self.np_page.table
+            table.selectRow((table.currentRow() + direction) % table.rowCount())
+            return
         fields = self._parameter_fields()
         if not fields:
             return
@@ -9763,6 +9823,7 @@ class SensitivityTunerDialog(QDialog):
                 return
 
     def _switch_nef(self):
+        self._leave_np_page()
         test = self.test.currentText()
         page = self.stnef_page
         stored = self.nef_states.get(test)
@@ -9881,6 +9942,9 @@ class SensitivityTunerDialog(QDialog):
             restored = "Inspection Recipe"
         if restored:
             self.committed = False
+            if self.np_page:
+                self.np_page.edits = deepcopy(self.session_baseline.get("np_regions", {})) if action.startswith("Restore Session") else {}
+                self.np_page.populate()
             self._load_parameter_value()
             self._update()
         if action == "Save Recipe As..." and not all(
@@ -9934,8 +9998,18 @@ class SensitivityTunerDialog(QDialog):
             "test_evaluation": deepcopy(self.test_evaluation),
             "restored_from": restored,
         }
+        if self.np_page is not None:
+            self.result_state["np_regions"] = deepcopy(self.np_page.edits)
+            if self.np_button.isChecked():
+                self.result_state.update(
+                    algorithm="NanoPoint", parameter="Noise multiplier", test=self.np_page.key[0],
+                    value=self.np_page.value(self.np_page.key), regions=[self.np_page.key[1]],
+                    st_regions=deepcopy(self.selected_regions),
+                    evaluation=self.np_page.evaluation(), test_evaluation=self.np_page.evaluation(True),
+                )
         if export_path:
             payload = deepcopy(self.recipe or {})
+            apply_region_values(payload, self.result_state.get("np_regions", {}))
             payload["sensitivity_tuner_updates"] = [deepcopy(self.result_state)]
             Path(export_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         self.state_persisted = action in self.SAVING_ACTIONS
@@ -14261,7 +14335,7 @@ class ReviewWorkspace(QDialog):
         chart_row.addWidget(QLabel("Chart"))
         self.chart_dimension = QComboBox()
         self.chart_dimension.addItems([
-            "Class Code", "Test", "Roughbin", "Channel", "Polarity",
+            "Class Code", "Test", "Roughbin", "Channel", "Polarity", "NPI Template",
             "Threshold Region", "Venn ID",
             "Cluster ID", "Repeater ID", "CAG Code", "Macro Sig Class", "Macro Sig ID", "Micro Sig Class",
             "Super Class",
@@ -14271,7 +14345,7 @@ class ReviewWorkspace(QDialog):
         chart_row.addWidget(self.chart_dimension)
         chart_row.addWidget(QLabel("Summary"))
         self.summary_mode = QComboBox()
-        self.summary_mode.addItems(["Lot Summary", "Test Summary", "Classification Summary"])
+        self.summary_mode.addItems(["Lot Summary", "Test Summary", "Classification Summary", "NP Templates"])
         self.summary_mode.currentTextChanged.connect(lambda _text: self._refresh_summary())
         chart_row.addWidget(self.summary_mode)
         chart_row.addStretch(1)
@@ -14281,6 +14355,15 @@ class ReviewWorkspace(QDialog):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        self.np_counts = QTableWidget(0, 5)
+        self.np_counts.setHorizontalHeaderLabels(["Test", "NPI Template", "Detected", "Reported", "Visible"])
+        self.np_counts.verticalHeader().hide()
+        self.np_counts.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.np_counts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.np_counts.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.np_counts.setMaximumHeight(150)
+        self.np_counts.hide()
+        layout.addWidget(self.np_counts)
         return frame
 
     def _apply_grid_headers(self):
@@ -14454,6 +14537,11 @@ class ReviewWorkspace(QDialog):
         if not hasattr(self, "chart"):
             return
         mode = self.chart_dimension.currentText()
+        if mode == "NPI Template":
+            counts = Counter(f"{d.get('npi_test', d.get('test', ''))} / {d['npi_template']}"
+                             for d in self.visible_defects if d.get("npi_template"))
+            self.chart.set_counts(counts, "Visible defects by NP Image Template", self.chart_type.currentText())
+            return
         key = {
             "Class Code": "class_code", "Test": "test", "Roughbin": "roughbin",
             "Channel": "channel", "Polarity": "polarity", "Threshold Region": "threshold_region",
@@ -14470,11 +14558,33 @@ class ReviewWorkspace(QDialog):
         counts = Counter(str(item.get(key, "")) for item in self.visible_defects)
         self.chart.set_counts(counts, f"{self.chart_type.currentText()} - Defects by {mode}", self.chart_type.currentText())
 
+    def _refresh_np_counts(self):
+        def counts(rows):
+            return Counter((d.get("npi_test", d.get("test", "")), d["npi_template"])
+                           for d in rows if d.get("npi_template"))
+
+        detected = {(entry["test"], name): count for entry in self.result.get("nanopoint_execution", [])
+                    for name, count in entry["counts"].items()}
+        reported = counts(self.result.get("defects", []))
+        visible = counts(self.visible_defects)
+        keys = sorted(detected.keys() | reported.keys())
+        self.np_counts.setRowCount(len(keys))
+        for row, key in enumerate(keys):
+            for col, value in enumerate((*key, detected.get(key, "–"), reported[key], visible[key])):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.np_counts.setItem(row, col, item)
+
     def _refresh_summary(self):
         if not hasattr(self, "summary"):
             return
         summary = review_summary(self.result, self.visible_defects)
         mode = self.summary_mode.currentText()
+        self.np_counts.setVisible(mode == "NP Templates")
+        self.summary.setVisible(mode != "NP Templates")
+        if mode == "NP Templates":
+            self._refresh_np_counts()
+            return
         if mode == "Test Summary":
             lines = [f"{name}: {count}" for name, count in sorted(summary["by_test"].items())]
             text = "Tests\n" + ("\n".join(lines) if lines else "No visible defects")
@@ -15369,6 +15479,7 @@ class ReviewWorkspace(QDialog):
             }.get(mode, evaluation.get("considered_ids", []))
             self.filters["include_ids"] = list(identifiers)
         if self.current_recipe and state.get("finish_action") == "Save & Exit":
+            apply_region_values(self.current_recipe, state.get("np_regions", {}))
             self.current_recipe.setdefault("sensitivity_tuner_updates", []).append(deepcopy(state))
             if self.store:
                 self.current_recipe = self.store.save_recipe(self.current_recipe)
@@ -15377,6 +15488,7 @@ class ReviewWorkspace(QDialog):
             saved_as = self.store.duplicate_recipe(self.current_recipe, identity.get("inspection", "Tuned Recipe"))
             saved_as["device"] = identity.get("device", self.current_recipe.get("device", ""))
             saved_as["step"] = identity.get("step", self.current_recipe.get("step", ""))
+            apply_region_values(saved_as, state.get("np_regions", {}))
             saved_as.setdefault("sensitivity_tuner_updates", []).append(deepcopy(state))
             self.store.save_recipe(saved_as, event="Sensitivity Tuner Save As")
         self.result.setdefault("review_log", []).append(
@@ -15519,8 +15631,11 @@ class ReviewWorkspace(QDialog):
         lot_ready = bool(getattr(self, "_review_lot_ready", False))
         for button in getattr(self, "lot_gated_rail_buttons", []):
             button.setEnabled(lot_ready)
+        tuner_ready = lot_ready or bool(sensitivity_ready and self.result.get("nanopoint_execution"))
+        if hasattr(self, "sensitivity_tuner_button"):
+            self.sensitivity_tuner_button.setEnabled(tuner_ready)
         if hasattr(self, "sensitivity_menu_action"):
-            self.sensitivity_menu_action.setEnabled(lot_ready)
+            self.sensitivity_menu_action.setEnabled(tuner_ready)
         self._apply_snapshot_data_gates()
 
     def _apply_snapshot_data_gates(self):

@@ -1885,6 +1885,17 @@ class SensitivityDialog(QDialog):
         )
         layout.addWidget(QLabel("Dark Defect Factor"), 7, 2)
         layout.addWidget(self.dark_defect_factor, 7, 3)
+        if self.state.get("nanopoint"):
+            self.np_noise_multiplier = QDoubleSpinBox()
+            self.np_noise_multiplier.setRange(.1, 100)
+            self.np_noise_multiplier.setDecimals(1)
+            self.np_noise_multiplier.setSingleStep(.1)
+            self.np_noise_multiplier.setValue(self.state["nanopoint"]["noise_multiplier"])
+            self.np_noise_multiplier.valueChanged.connect(
+                lambda value: self._set_value("nanopoint", dict(self.state["nanopoint"], noise_multiplier=value))
+            )
+            layout.addWidget(QLabel("NanoPoint Noise Multiplier"), 8, 0, 1, 2)
+            layout.addWidget(self.np_noise_multiplier, 8, 2, 1, 2)
         return panel
 
     def _defect_filter_panel(self):

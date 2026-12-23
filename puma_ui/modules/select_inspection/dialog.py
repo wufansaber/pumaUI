@@ -988,6 +988,9 @@ class OpenInspectionRecipeDialog(QDialog):
                 for recipe in self._source_recipes()
                 if recipe["device"] == device and recipe["step"] == step
             ]
+        if self.save_mode:
+            # Default recipes supply valid device/step folders, but are never save targets.
+            recipes = [recipe for recipe in recipes if not recipe["inspection"].startswith("_")]
         recipe_filter = self.recipe_filter.currentText() if hasattr(self, "recipe_filter") else "All Recipes"
         if recipe_filter == "Valid Recipes":
             recipes = [recipe for recipe in recipes if recipe["status"] == "Valid"]

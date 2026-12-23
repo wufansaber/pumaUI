@@ -581,7 +581,7 @@ class InspectionSetupProcessTests(unittest.TestCase):
         patterned = TestsSetupDialog(maximum_tests=1)
         self.addCleanup(patterned.deleteLater)
         mode = patterned.matrix.cellWidget(0, 1)
-        self.assertEqual([mode.itemText(i) for i in range(mode.count())], ["Random", "No Test"])
+        self.assertEqual([mode.itemText(i) for i in range(mode.count())], ["Random", "Mixed", "No Test"])
         self.assertTrue(patterned.add_test_button.isEnabled())
         patterned.add_test_button.click()
         self.assertEqual(patterned.tests[0]["mode"], "Random")

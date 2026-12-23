@@ -27,7 +27,7 @@ from puma_ui.modules.run_control.models import (
     apply_sample_plans, apply_sensitivity_settings, lot_result_name_limit, minimum_fill_gap_um,
 )
 from puma_ui.modules.select_inspection.dialog import DeleteRecipeConfirmationDialog
-from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QMenu, QMessageBox, Qt, QTimer
+from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QLabel, QMenu, QMessageBox, Qt, QTimer
 from puma_ui.recipe_store import RecipeStore
 
 from manual_ui_helpers import QTest, click, process_events, select_combo, visible_button
@@ -194,6 +194,94 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         self.assertIsNone(self.store.get_recipe(self.recipe_a["id"]))
         self.assertTrue(self.store.get_recipe(self.recipe_b["id"]))
         self.assertNotIn(self.recipe_a["id"], [item["id"] for item in dialog.recipes])
+
+    def test_save_default_requires_new_name_and_keeps_original(self):
+        default = self.store.save_recipe({
+            "inspection": "_Default", "device": "_180", "step": "Deep", "recent": True,
+        })
+        original = Path(default["path"]) / "recipe.json"
+        before = original.read_bytes()
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        window._set_current_recipe(dict(default, dirty=True))
+
+        def save_as(dialog):
+            self.show_dialog(dialog)
+            self.assertEqual(dialog.name_edit.text(), "")
+            self.assertIsNone(dialog._current_recipe())
+            self.assertFalse(dialog.delete_button.isEnabled())
+            self.assertEqual(dialog._current_device(), "_180")
+            self.assertEqual(dialog._current_step(), "Deep")
+            self.assertEqual(dialog.table.rowCount(), 0)
+            dialog._find_text_changed("_Default")
+            self.assertEqual(dialog.visible_recipes, [])
+            dialog._hide_search_panel()
+            dialog.name_edit.setText("_Default")
+            with patch.object(QMessageBox, "warning") as warning:
+                dialog._accept()
+            warning.assert_called_once()
+            self.assertIsNone(dialog.recipe_values)
+            dialog.name_edit.setText("NewRecipe")
+            QTest.keyClick(dialog.name_edit, Qt.Key_Return)
+            return dialog.result()
+
+        with patch.object(SaveInspectionDialog, "exec", save_as), patch.object(
+            OverwriteConfirmationDialog, "exec"
+        ) as confirm:
+            self.assertTrue(window.save_inspection())
+        confirm.assert_not_called()
+        self.assertEqual(original.read_bytes(), before)
+        saved = window.current_recipe
+        self.assertNotEqual(saved["id"], default["id"])
+        self.assertEqual(saved["inspection"], "NewRecipe")
+        self.assertEqual((saved["device"], saved["step"]), ("_180", "Deep"))
+        self.assertTrue((Path(saved["path"]) / "recipe.json").is_file())
+
+    def test_save_typed_destination_and_enter_on_reselected_row(self):
+        dialog = self.show_dialog(SaveInspectionDialog(self.recipe_a, recipe_store=self.store))
+        dialog.name_edit.setText("Other")
+        table = dialog.recipe_table
+        QTest.mouseClick(table.viewport(), Qt.LeftButton, Qt.NoModifier,
+                         table.visualItemRect(table.currentItem()).center())
+        self.assertEqual(dialog.name_edit.text(), "Recipe-A")
+        QTest.keyClick(table, Qt.Key_Return)
+        self.assertEqual(dialog.result(), QDialog.Accepted)
+        self.assertEqual(dialog.recipe_values["inspection"], "Recipe-A")
+
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        window._set_current_recipe(self.recipe_b)
+        original = self.store.get_recipe(self.recipe_a["id"])
+
+        def enter_existing(dialog):
+            self.show_dialog(dialog)
+            dialog.step_edit.setText("Layer-1")
+            dialog.name_edit.setText("Recipe-A")
+            QTest.keyClick(dialog.name_edit, Qt.Key_Enter)
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            return dialog.result()
+
+        def decline(prompt):
+            self.show_dialog(prompt)
+            self.assertTrue(any(label.text() == "Device-A / Layer-1 / Recipe-A"
+                                for label in prompt.findChildren(QLabel)))
+            click(visible_button(prompt, "Cancel"))
+            self.assertFalse(prompt.isVisible())
+            return prompt.result()
+
+        with patch.object(SaveInspectionDialog, "exec", enter_existing), patch.object(
+            OverwriteConfirmationDialog, "exec", decline
+        ):
+            self.assertFalse(window.save_inspection())
+        self.assertEqual(self.store.get_recipe(original["id"]), original)
+        self.assertEqual(window.current_recipe["id"], self.recipe_b["id"])
+
+    def test_save_copy_suggestion_fits_name_limit(self):
+        self.store.update_preferences({"config_xml": {"ENABLE_EXTENDED_NAMES": "1"}})
+        recipe = dict(self.recipe_a, inspection="X" * 32)
+        dialog = SaveInspectionDialog(recipe, save_copy=True, recipe_store=self.store)
+        self.assertEqual(dialog.name_edit.text(), "X" * 27 + "_Copy")
+        self.assertEqual(dialog.source_recipe["inspection"], recipe["inspection"])
 
     def test_4_3_parameter_sections_expand_and_test_info_is_computed(self):
         test = default_test(1)

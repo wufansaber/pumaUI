@@ -20,6 +20,8 @@ from ..die_grid import (
 )
 from ..reticle import reticle_indices
 from ..klarf_output import ORIENTATIONS, orientation_degrees
+from ..nanopoint_tuning import update_reported_counts
+from ..nanopoint_design import nanopoint_care_issue
 
 RESULTS300_ROOT = r"e:\Data\KTINSPTR\Usr\Results300"
 RESULTS300_BACKUP_ROOT = r"e:\Data\KTINSPTR\Usr\Results300Backup"
@@ -814,6 +816,7 @@ def apply_high_defect_abort(result: dict, limit: int, *, swath_limit=None, swath
         return result
     result["defects"] = kept
     result["defect_count"] = len(kept)
+    update_reported_counts(result)
     statistics = lot_wafer_statistics(kept, ordered, None)
     if result.get("area") not in (None, ""):
         try:
@@ -1730,6 +1733,9 @@ def machine_setup_errors(recipe, selected):
     checked = set()
     for test in tests or [{}]:
         profile = recipe_for_test(recipe, test)
+        groups = (test.get("care_areas") or {}).get("groups") or []
+        if issue := nanopoint_care_issue(test.get("mode"), groups):
+            errors.append(f"{test.get('name', 'Test')} - {issue}")
         if test.get("mode") == "Test" and (recipe.get("wafer_properties") or {}).get("type") != "Blank":
             errors.append(f"{test.get('name', 'Test')} - Test mode requires a Blank wafer.")
         key = profile.get("active_setup_orientation")
@@ -2229,12 +2235,12 @@ def _remap_cag_result(result, recipe, selected_tests):
     })
 
 
-def _nanopoint_sites(sites, state, grid, simulated_cells, rng):
+def _nanopoint_sites(sites, reference_die, grid, simulated_cells, rng):
     for site in sites:
         if "observations" in site:
             observations = site["observations"]
-        elif state.get("die_image_path"):
-            observations = [{"die": state.get("reference_die", (0, 0))}]
+        elif simulated_cells is None:
+            observations = [{"die": reference_die}]
         else:
             # Synthetic wafer with no acquired images, one event per measured residual.
             if simulated_cells:
@@ -2247,47 +2253,74 @@ def _nanopoint_sites(sites, state, grid, simulated_cells, rng):
                 yield dict(site, **observation), (col, row)
 
 
-def _nanopoint_detections(test, layout, rng):
+def _nanopoint_detections(test, layout, rng, *, execution=None, hot_scan=False):
     """Project reference-die hot spots onto the simulated wafer, without segmentation."""
     state = test["nano_point_templates"]
+    run = state.get("tbi_run_recipe")
+    if state.get("tbi_poi_search_recipe") and not run:
+        return
+    # Older recipes only have the editor state. Compiled recipes carry their own
+    # template patterns, locations and stable IDs, even when source files are offline.
+    settings = run or state
+    algorithm = settings.get("detection_algorithm") or {}
+    multiplier = state.get("noise_multiplier", algorithm.get("noise_multiplier", 3))
+    sensitivity = (test.get("sensitivity") or {}).get("nanopoint") or {}
+    if sensitivity and multiplier == algorithm.get("noise_multiplier"):
+        multiplier = sensitivity["noise_multiplier"]
     grid = InspectionGrid(test.get("sample_plan") or {}, layout)
-    simulated_cells = [] if state.get("die_image_paths") or state.get("die_image_path") else list(
-        grid.cells(inspected=True)
-    )
-    groups = {g["npi_template"]: g for g in (test.get("care_areas") or {}).get("groups", [])
+    simulated = settings.get("simulated", not (state.get("die_image_paths") or state.get("die_image_path")))
+    simulated_cells = list(grid.cells(inspected=True)) if simulated else None
+    reference_die = settings.get("reference_die", (0, 0))
+    groups = {(g.get("cag_id") if run else g["npi_template"]): g
+              for g in (test.get("care_areas") or {}).get("groups", [])
               if g.get("npi_template")}
-    for index, template in enumerate(state.get("templates") or [], 1):
+    editor = {t.get("target_id"): t for t in state.get("templates") or []}
+    for index, template in enumerate(settings.get("templates") or [], 1):
+        target_id = template.get("target_id", index)
+        current = editor.get(target_id)
         if not template.get("search", True):
             continue
         name = template.get("name") or f"Target {index}"
-        variants = ["Original", *template.get("flips", [])]
-        group = groups.get(name, {})
+        variants = list(template.get("template_ids") or ["Original", *template.get("flips", [])])
+        group = groups.get(template["cag_id"] if run else name, {})
         if not group.get("enabled", True) or group.get("requires_rescan") or excluded_group(group):
             continue
+        if template.get("group_created") and not group:
+            continue
+        region_multiplier = float(template.get("noise_multiplier", multiplier))
+        applied = .1 if hot_scan else region_multiplier
+        group_name = group.get("name") or template.get("linked_care_area") or "NPI"
+        if execution is not None:
+            execution["regions"].append(dict(target_id=target_id, name=name, group=group_name,
+                                             multiplier=region_multiplier, applied=applied))
+            for variant in variants:
+                label = name if variant == "Original" else f"{name} ({variant} Flip)"
+                execution["counts"].setdefault(label, 0)
+        if run and current and current.get("poi_sites") == []:
+            continue
         sites = template.get("poi_sites")
-        if sites is None:
+        if sites is None and not run:
             # Legacy recipes stored a completed search and scores but no site geometry.
             sites = [dict(variant=v, area=[0, 0, 1, 1], score=template.get("confidence", 0),
                           signal=180, noise=0, pixel=None) for v in variants]
-        elif template.get("group_created") and not group:
+        elif not sites:
             continue
-        for site, (col, row) in _nanopoint_sites(sites, state, grid, simulated_cells, rng):
+        for site, (col, row) in _nanopoint_sites(sites, reference_die, grid, simulated_cells, rng):
             variant = site["variant"]
-            limit = float(state.get("noise_multiplier", 3)) * site["noise"]
+            limit = applied * site["noise"]
             if (variant not in variants or site["score"] < template.get("search_threshold", .75)
                     or site["signal"] <= limit):
                 continue
             u, v, w, h = site["area"]
             left, top = grid.corner(col, row)
             dx, dy = grid.indices(col, row)
-            group_name = group.get("name") or template.get("linked_care_area") or "NPI"
             threshold = group.get("threshold") or group_name
             yield {
                 "x": (left + (u + w / 2) * grid.width) / grid.radius,
                 "y": -(top + (v + h / 2) * grid.height) / grid.radius,
                 "die_x": dx, "die_y": dy, "test": test.get("name", "Test 1"),
                 "class_code": int(template.get("class_code", 0)),
-                "size_um": round(float(state.get("mca_size", 5)) / 10, 3),
+                "size_um": round(float(settings.get("mca_size", 5)) / 10, 3),
                 "signal": site["signal"], "roughbin": 0, "cluster_id": 0,
                 "region_id": threshold, "threshold_region": threshold,
                 "care_area_group": group_name, "cag_code": group.get("cag_code", 0),
@@ -2297,14 +2330,17 @@ def _nanopoint_detections(test, layout, rng):
                 "has_sem_image": bool(template.get("has_sem_image")),
                 "has_manual_image": False, "marked": False, "reviewed": False,
                 "detection_source": "NanoPoint Image Template",
-                "npi_target_id": f"{index}:{variants.index(variant)}",
+                "npi_test": test.get("name", "Test 1"), "npi_noise_multiplier": applied,
+                "npi_target_id": target_id, "npi_cag_id": template.get("cag_id", target_id),
+                "npi_template_id": site.get("template_id") or str(target_id),
+                "npi_variant": variant, "npi_poi_pixel": site.get("poi_pixel"),
                 "npi_template": name if variant == "Original" else f"{name} ({variant} Flip)",
                 "npi_confidence": site["score"], "npi_pixel": site["pixel"],
                 "npi_noise": site["noise"], "npi_detection_threshold": limit,
             }
 
 
-def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, status="Complete") -> dict:
+def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, status="Complete", progress=None) -> dict:
     seed_text = "|".join(
         [
             str(recipe.get("id", "")),
@@ -2339,6 +2375,14 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         for name, test in zip(tests, selected_test_states)
     }
     layout = next(iter(test_layouts.values()), inspection_layout(recipe))
+    # Preview the swept part of each test only. Use the same deterministic sites
+    # and IDs as the finished wafer so later snapshots include earlier detections.
+    fractions = {}
+    if progress is not None and status == "Running":
+        scan, local = scan_progress(progress, len(tests))
+        for i, name in enumerate(tests):
+            fractions[name] = (1. if i < scan else 0. if i > scan else
+                               max(0., min(1., (local-16) / 72)))
     geometry = inspection_geometry(layout, selected_test_states)
     if recipe.get("orientation_setups") and geometry:
         geometry["test_layouts"] = {
@@ -2377,6 +2421,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                 {
                     "id": len(defects) + 1,
                     "scan_defect_id": defect_id,
+                    "detection_source": "MDAT",
                     "x": round(x, 5),
                     "y": round(y, 5),
                     "die_x": int(round(x * 20)),
@@ -2408,6 +2453,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
             )
     next_id = max((item["id"] for item in defects), default=0) + 1
     nanopoint_execution = []
+    hot_scan = bool(setup.get("np_hot_scan", (recipe.get("xp_offline") or {}).get("mode") == "Hot Scan"))
     for test in selected_test_states:
         if test.get("name") not in bandwidth_tests:
             state = test.get("nano_point_templates") or {}
@@ -2418,16 +2464,22 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
             ):
                 continue
             test_name = test.get("name", "Test 1")
-            counts = {}
+            execution = dict(test=test_name, counts={}, regions=[], hot_scan=hot_scan)
+            counts = execution["counts"]
             rng = random.Random(f"{seed_text}|nanopoint:{test_name}")
-            for defect in _nanopoint_detections(test, test_layouts.get(test_name, layout), rng):
+            for defect in _nanopoint_detections(test, test_layouts.get(test_name, layout), rng,
+                                                execution=execution, hot_scan=hot_scan):
                 defect["id"] = next_id
                 next_id += 1
+                if test_name in fractions and (1 - defect["y"]) / 2 > fractions[test_name]:
+                    continue
                 defects.append(defect)
                 display_name = defect["npi_template"]
                 counts[display_name] = counts.get(display_name, 0) + 1
             if counts:
-                nanopoint_execution.append({"test": test_name, "counts": counts})
+                nanopoint_execution.append(execution)
+    if fractions:
+        defects = [d for d in defects if d.get("npi_template") or (1 - d["y"]) / 2 <= fractions[d["test"]]]
     defects, classifier_execution, nef_filtered_count, feature_vector_file = _apply_inspection_classifiers(
         defects, selected_test_states
     )
@@ -2593,6 +2645,9 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     for scan in scans:
         scan["reported_count"] = counts_by_test.get(scan["test"], 0)
     started = _now()
+    update_reported_counts(dict(defects=defects, nanopoint_execution=nanopoint_execution))
+    collect = bool(setup.get("collect_sensitivity_data") or _recipe_collects_sensitivity(recipe, tests)
+                   or (hot_scan and nanopoint_execution))
     result = {
         "id": uuid4().hex,
         "created": started,
@@ -2663,15 +2718,13 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         "sizing_enabled": sizing_enabled,
         "sizing_data": sizing_data,
         "sizing_recipe": deepcopy(sizing) if sizing_enabled else {},
-        "sensitivity_data": bool(setup.get("collect_sensitivity_data") or _recipe_collects_sensitivity(recipe, tests)),
+        "sensitivity_data": collect,
         "sensitivity_data_mode": (
             "OSTS" if setup.get("osts_data") else "Sensitivity Tuner Data"
-            if setup.get("collect_sensitivity_data") or _recipe_collects_sensitivity(recipe, tests)
+            if collect
             else "Normal Scan"
         ),
-        "sensitivity_data_tests": (
-            tests if setup.get("collect_sensitivity_data") or _recipe_collects_sensitivity(recipe, tests) else []
-        ),
+        "sensitivity_data_tests": tests if collect else [],
         "jobdump_files": (
             [f"rec_1_strip_{strip}_Row_{row}.txt" for strip in range(2) for row in range(8)]
             if collecting_bandwidth
@@ -2725,6 +2778,9 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                 if nanopoint_execution
                 else []
             ),
+            *({"time": _now(), "level": "Info",
+               "message": f"{entry['test']} / {name} — NP detected {count}, reported {entry['reported_counts'][name]}"}
+              for entry in nanopoint_execution for name, count in entry["counts"].items()),
             *(
                 [{
                     "time": _now(),

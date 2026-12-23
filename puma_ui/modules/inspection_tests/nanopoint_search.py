@@ -1,5 +1,6 @@
 """Integer-pixel POI matching on a single die. All stored geometry is JSON-safe."""
 import base64
+from copy import deepcopy
 from math import sqrt
 
 from ...qt_compat import QBuffer, QColor, QImage, QIODevice, QPainter
@@ -40,11 +41,25 @@ def grab_die_patch(die, template):
         raise ValueError(f"{template['name']} is outside the reference die.")
     # Keep the defect centered even near a die edge.
     patch = die.copy(x - 128, y - 128, 256, 256)
+    return _encode_png(patch)
+
+
+def _encode_png(patch):
     buffer = QBuffer()
     buffer.open(QIODevice.WriteOnly)
     if not patch.save(buffer, "PNG"):
-        raise ValueError("Could not store the reference die patch.")
+        raise ValueError("Could not store the template image.")
     return base64.b64encode(buffer.data()).decode("ascii")
+
+
+def stored_image(template, kind):
+    """Prefer the recipe snapshot to the lot file, which may no longer be mounted."""
+    encoded = template.get("images", {}).get(kind)
+    if encoded:
+        return QImage.fromData(base64.b64decode(encoded))
+    path = (template.get("sem", {}).get("path") if kind == "sem" else
+            template.get("image_path" if kind == "test" else f"{kind}_path"))
+    return QImage(path) if path else QImage()
 
 
 def patch_images(template):
@@ -52,8 +67,9 @@ def patch_images(template):
     if template.get("grabbed_patch"):
         test = QImage.fromData(base64.b64decode(template["grabbed_patch"]))
     else:
-        test = QImage(template["image_path"]) if template.get("image_path") else QImage()
-    ref = QImage(template["reference_path"]) if template.get("reference_path") else QImage()
+        test = stored_image(template, "test")
+    ref = (QImage.fromData(base64.b64decode(template["grabbed_reference"]))
+           if template.get("grabbed_reference") else stored_image(template, "reference"))
     if test.isNull():
         ref = QImage(256, 256, QImage.Format_RGB32)
         ref.fill(QColor("black"))
@@ -194,7 +210,107 @@ def measure_wafer(templates, die_paths, size):
                     site["observations"].append(dict(values, die=[col, row]))
 
 
-def search_template(template, die_image=None):
+def search_variants(template):
+    enabled = template.get("flip_search", {})
+    return (["Original"] if template.get("search", True) else []) + [
+        flip for flip in template.get("flips", []) if enabled.get(flip, True)
+    ]
+
+
+def template_id(template, variant="Original"):
+    suffix = {"Original": "", "Horizontal": "-X", "Vertical": "-Y", "Both": "-XY"}[variant]
+    return f"{template['target_id']}{suffix}"
+
+
+def assign_target_ids(state):
+    """Allocate once per test. Deleting or reordering rows must not renumber a target."""
+    templates = state["templates"]
+    used = set()
+    next_id = max([state.get("next_target_id", 1), 1] +
+                  [t["target_id"] + 1 for t in templates if type(t.get("target_id")) is int])
+    for template in templates:
+        target = template.get("target_id")
+        if type(target) is not int or target < 1 or target in used:
+            target = next_id
+            next_id += 1
+        used.add(target)
+        # NP group IDs use the target's namespace, independent of the editable CAG Code.
+        template.update(target_id=target, cag_id=target)
+        template["template_id"] = template_id(template)
+        template["flip_ids"] = {v: template_id(template, v) for v in template.get("flips", [])}
+    if used:
+        state["next_target_id"] = next_id
+
+
+def build_search_recipe(state):
+    """Compile checked targets in pixel units. Offsets are signed center-to-center."""
+    assign_target_ids(state)
+    mca, noise = state["mca_size"], state["noise_box_size"]
+    if not 5 <= mca <= 21 or not 48 <= noise <= 80:
+        raise ValueError("Use MCA sizes 5–21 and noise box sizes 48–80 pixels.")
+    targets = []
+    for template in state["templates"]:
+        if not search_variants(template):
+            continue
+        image, ref = patch_images(template)
+        if min(image.width(), image.height()) < noise:
+            raise ValueError(f"{template['name']}: the noise box must fit inside the template image.")
+        for key, size in (("care_area", mca), ("noise_box", noise)):
+            x, y, w, h = template[key]
+            if pixel_box(template[key], image)[2:] != (size, size):
+                template[key] = centered_box(size, image.width(), image.height(), (x + w / 2, y + h / 2))
+        cx, cy, cw, ch = pixel_box(template["care_area"], image)
+        px, py, pw, ph = pixel_box(template["poi_box"], image)
+        nx, ny, nw, nh = pixel_box(template["noise_box"], image)
+        mx, my = cx + cw // 2, cy + ch // 2
+        targets.append({
+            "target_id": template["target_id"], "cag_id": template["cag_id"], "name": template["name"],
+            "template_ids": {v: template_id(template, v) for v in search_variants(template)},
+            "search_threshold": template.get("search_threshold", .75),
+            "flips": list(template.get("flips", [])),
+            "poi_png": _encode_png(ref.copy(px, py, pw, ph)),
+            "poi_size": [pw, ph], "poi_offset": [px + pw // 2 - mx, py + ph // 2 - my],
+            "noise_offset": [nx + nw // 2 - mx, ny + nh // 2 - my],
+        })
+    return {"reference_die": list(state["reference_die"]), "mca_size": mca,
+            "noise_box_size": noise, "templates": targets}
+
+
+def build_run_recipe(state, groups=None):
+    """Bind measured locations to the POI patterns and current Care Area groups."""
+    state.pop("tbi_run_recipe", None)
+    search = state.get("tbi_poi_search_recipe")
+    if not (search and state["poi_search_complete"] and state["images_grabbed"] and state["valid"]):
+        return
+    by_id = {t["target_id"]: t for t in state["templates"] if search_variants(t)}
+    linked = {g["cag_id"]: g for g in groups or [] if g.get("npi_template") and g.get("cag_id")}
+    run = dict(search, templates=[],
+               simulated=not (state.get("die_image_paths") or state.get("die_image_path")),
+               detection_algorithm={"name": "NanoPoint", "noise_multiplier": state.get("noise_multiplier", 3.0)})
+    for target in search["templates"]:
+        t = by_id.get(target["target_id"])
+        if not t:
+            continue
+        target["name"] = t["name"]
+        group = linked.get(target["cag_id"])
+        target["template_ids"] = {v: template_id(t, v) for v in search_variants(t)}
+        target["flips"] = [v for v in target["template_ids"] if v != "Original"]
+        if groups is not None and t.get("group_created") and not group:
+            continue
+        if group:
+            t["linked_care_area"] = group["name"]
+        run["templates"].append(dict(
+            target, linked_care_area=t.get("linked_care_area", ""), group_created=bool(group),
+            class_code=t.get("class_code", 0), has_patch_images=t.get("has_patch_images", True),
+            has_sem_image=t.get("has_sem_image", False),
+            poi_sites=deepcopy([s for s in t.get("poi_sites", []) if s["variant"] in target["template_ids"]]),
+        ))
+        if "noise_multiplier" in t:
+            run["templates"][-1]["noise_multiplier"] = t["noise_multiplier"]
+    state["tbi_run_recipe"] = run
+
+
+def search_template(template, die_image=None, target=None):
     test, ref = patch_images(template)
     if die_image is None:
         # A simulated die contains repeated patches, including mirrored structures.
@@ -209,15 +325,17 @@ def search_template(template, die_image=None):
     care = pixel_box(template["care_area"], test)
     cx, cy, cw, ch = care
     noise_box = pixel_box(template["noise_box"], test)
-    patch = ref.copy(px, py, pw, ph)
+    patch = (QImage.fromData(base64.b64decode(target["poi_png"])) if target
+             else ref.copy(px, py, pw, ph))
+    settings = target or template
     reference = _rows(ref)
     width, height = die_image.width(), die_image.height()
     sites = []
-    for variant in ["Original", *template.get("flips", [])]:
+    for variant in settings.get("template_ids", search_variants(template)):
         horizontal = variant in ("Horizontal", "Both")
         vertical = variant in ("Vertical", "Both")
         pattern = _rows(patch.mirrored(horizontal, vertical))
-        for x, y, score in _matches(die, pattern, float(template.get("search_threshold", .75))):
+        for x, y, score in _matches(die, pattern, float(settings.get("search_threshold", .75))):
             def project(i, j):
                 return (x + (px + pw - 1 - i if horizontal else i - px),
                         y + (py + ph - 1 - j if vertical else j - py))
@@ -226,7 +344,8 @@ def search_template(template, die_image=None):
             if left < 0 or top < 0 or left + cw > width or top + ch > height:
                 continue
             pixel = [left + cw // 2, top + ch // 2]
-            sites.append({"pixel": pixel, "variant": variant,
+            sites.append({"pixel": pixel, "poi_pixel": [x + pw // 2, y + ph // 2], "variant": variant,
+                          "template_id": settings.get("template_ids", {}).get(variant),
                           "area": [left / width, top / height, cw / width, ch / height],
                           "score": score, **_measure(die, reference, care, noise_box, pixel, variant)})
     return sites
