@@ -782,6 +782,65 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         click(dialog.redo_button)
         self.assertEqual(dialog.groups.item(0, 6).text(), "2")
 
+    def test_care_area_standalone_dca_marks_fill_and_exclusion(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        layout = {"die_pitch_width": 10000, "die_pitch_height": 5000}
+        dialog = self.show_dialog(CareAreasDialog(wafer_map=layout))
+        click(dialog.group_buttons["Entire Die"])
+        click(dialog.group_buttons["DCA"])
+        canvas = dialog.canvas
+        self.assertTrue(dialog.edit_care_area_panel.isVisible())
+        self.assertTrue(all(0 < value < .05 for value in canvas.stage_position))
+        self.assertFalse(dialog.start_dca.isEnabled())
+        self.assertEqual(dialog.groups.cellWidget(1, 1).currentText(), "Do Not Inspect")
+
+        def mark(x, y):
+            point = type(canvas.rect().center())(*map(round, canvas._to_view(x, y)))
+            QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, point)
+            QTest.keyRelease(canvas, Qt.Key_Shift)
+            click(dialog.start_area_button)
+
+        mark(.1, .1)
+        self.assertEqual(dialog.start_area_button.text(), "Finish Care Area")
+        self.assertFalse(dialog.finish_area_button.isEnabled())
+        mark(.2, .2)
+        self.assertEqual(dialog.start_area_button.text(), "Start Care Area")
+        self.assertFalse(dialog.start_dca.isEnabled())
+        mark(.3, .3)
+        mark(.4, .4)
+        self.assertEqual(dialog.groups.item(1, 6).text(), "2")
+        dialog.fill_configuration = {"mode": "counts", "rows": 2, "columns": 2}
+        canvas.set_stage_position(.7, .7)
+        click(dialog.fill_button)
+        self.assertEqual(dialog.groups.item(1, 6).text(), "5")
+        click(dialog.undo_area_button)
+        self.assertEqual(dialog.groups.item(1, 6).text(), "2")
+        click(dialog.redo_area_button)
+        click(dialog.finish_area_button)
+        group = dialog.state["groups"][1]
+        self.assertEqual(group["kind"], "DCA")
+        self.assertEqual(len(group["areas"]), 5)
+        self.assertEqual(len({tuple(a[2:4]) for a in group["areas"][1:]}), 1)
+        # A full-die CA at higher priority must not hide or intercept the DCA.
+        point = type(canvas.rect().center())(*map(round, canvas._to_view(.15, .15)))
+        image = canvas.grab().toImage()
+        scale = image.devicePixelRatio()
+        patch = image.copy(round(point.x() * scale), round(point.y() * scale), 20, 20)
+        shades = {patch.pixelColor(x, y).lightness() for x in range(20) for y in range(20)}
+        self.assertGreater(max(shades) - min(shades), 100)
+        dialog.groups.selectRow(0)
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, point)
+        self.assertEqual(dialog.active_group, 1)
+        dialog._show_group(1, False)
+        click(dialog.finish_button)
+        grid = InspectionGrid({}, layout)
+        left, top = grid.corner(*grid.origin)
+        points = [(.15, .15), (.35, .35), (.65, .65), (.35, .65), (.65, .35), (.5, .5)]
+        defects = [dict(id=i, x=(left + x * grid.width) / grid.radius,
+                        y=-(top + y * grid.height) / grid.radius) for i, (x, y) in enumerate(points)]
+        kept, _ = apply_sample_plans(defects, [{"care_areas": dialog.result_state}], layout)
+        self.assertEqual([d["id"] for d in kept], [5])
+
     def test_care_area_invalid_marks_are_nonmodal_and_retryable(self):
         self.addCleanup(stage_link.publish, *stage_link.current_stage())
         dialog = self.show_dialog(CareAreasDialog({"die_size_um": [1000, 2000]}))
@@ -1530,9 +1589,11 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         ]
         sorting = self.show_dialog(PageBreakSortingDialog(groups, [0, 1]))
         self.assertEqual(sorting.assignment_table.rowCount(), 2)
-        click(sorting.combine_groups)
-        sorting.assignment_table.cellWidget(1, 1).setValue(1)
+        sorting.assignment_table.item(1, 4).setText("1")
         click(visible_button(sorting, "Update"))
+        self.assertTrue(sorting.isVisible())
+        self.assertEqual(len(sorting.result_groups), 1)
+        click(visible_button(sorting, "OK"))
         self.assertEqual(sorting.result(), QDialog.Accepted)
         self.assertEqual(set(sorting.group_numbers().values()), {1})
         combined = combine_page_break_groups(groups, [0, 1], sorting.group_numbers())

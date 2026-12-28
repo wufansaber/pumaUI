@@ -9,6 +9,8 @@ from math import hypot
 from pathlib import Path
 from uuid import uuid4
 
+from ..care_area_components import check_die_size, die_size_um, recipe_die_size_um
+
 from ...qt_compat import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
@@ -50,7 +52,12 @@ def parse_config_csv(text: str) -> dict:
     rows = list(csv.reader(StringIO(text)))
     values = {row[0].strip(): row[1].strip() for row in rows if len(row) >= 2 and row[0].strip()}
     clips = [value for key, value in values.items() if key.casefold().startswith("registrationclip")]
-    return {"orientation": values.get("Orientation", "0"), "registration_clips": clips, "registration_layer": int(values.get("RegistrationLayer", 0) or 0), "registration_data_type": int(values.get("RegistrationDataType", 0) or 0)}
+    config = {"orientation": values.get("Orientation", "0"), "registration_clips": clips,
+              "registration_layer": int(values.get("RegistrationLayer", 0) or 0),
+              "registration_data_type": int(values.get("RegistrationDataType", 0) or 0)}
+    if "DieWidthUm" in values or "DieHeightUm" in values:
+        config["die_size_um"] = list(die_size_um({"die_size_um": [values.get("DieWidthUm"), values.get("DieHeightUm")]}))
+    return config
 
 
 def generate_care_area_component(cagds_data: bytes, mapping=None, config=None, *, use_default_data=False, source_name="") -> dict:
@@ -101,10 +108,17 @@ def assign_cag_codes(groups, names, start_code: int, *, sequential=False) -> lis
 
 def apply_component_to_recipe(recipe: dict, component: dict, test_indexes=None) -> dict:
     result = deepcopy(recipe); indexes = list(test_indexes or range(len(result.get("tests", []))))
+    size = die_size_um(component) or die_size_um(component.get("config"))
     for index in indexes:
         if 0 <= index < len(result.get("tests", [])):
+            if size:
+                check_die_size(size, recipe_die_size_um(result, result["tests"][index]))
             state = result["tests"][index].setdefault("care_areas", {})
             state["groups"] = deepcopy(component.get("groups", [])); state["gds2ca_component_id"] = component.get("id", "")
+            for group in state["groups"]:
+                group["gds2ca_component_id"] = state["gds2ca_component_id"]
+                if group.get("registered") and component.get("registration"):
+                    group["registration"] = deepcopy(component["registration"])
     result["dirty"] = True
     return result
 

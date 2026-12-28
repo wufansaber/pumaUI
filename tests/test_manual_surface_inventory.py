@@ -15,7 +15,7 @@ import puma_ui
 from puma_ui import theme
 from puma_ui.modules.inspection_tests import default_test
 from puma_ui.modules.inspection_tests.fourier import default_fourier_state
-from puma_ui.modules.inspection_tests.light_training import default_light_training_state
+from puma_ui.modules.inspection_tests.light_training import _LightWorkspace, default_light_training_state
 from puma_ui.modules.inspection_tests.sample_plan import default_sample_plan
 from puma_ui.modules.run_control import default_run_setup
 from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QLabel, QMainWindow, QSplitter, QWidget
@@ -90,13 +90,21 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
                     inspect.isclass(candidate)
                     and candidate.__module__ == module.__name__
                     and issubclass(candidate, (QDialog, QMainWindow))
+                    and candidate is not _LightWorkspace
                 ):
                     classes[f"{module.__name__}.{name}"] = candidate
         return classes
 
     def _special_factory(self, name):
         from puma_ui.main_window import OverviewPreviewDialog, PumaMainWindow
-        from puma_ui.modules.inspection_tests.care_areas import CareAreaCoverageDialog, PageBreakEditDialog
+        from puma_ui.modules.inspection_tests.care_areas import (
+            ApplyOffsetDialog, CareAreaCoverageDialog, CareAreasDialog, IntersectionGroupDialog,
+            PageBreakEditDialog, default_care_area_state,
+        )
+        from puma_ui.modules.inspection_tests.np_image_import import NPImageCareAreaSelectionDialog
+        from puma_ui.modules.inspection_tests.npca import CareAreaGroupsBrowser, DesignFileBrowser, NPCASelectionDialog
+        from puma_ui.modules.inspection_tests.npca_registration import NPCARegistrationPage
+        from puma_ui.modules.inspection_tests.select_die import SelectDieDialog
         from puma_ui.modules.inspection_tests.light_training import AdvancedLightOptionsDialog, LightHistogramDialog
         from puma_ui.modules.inspection_tests.sensitivity import CibParametersDialog, ChannelFusionFlavorDialog
         from puma_ui.modules.results_review.dialogs import ApplyBinnerDialog, WaferMapDisplayOptionsDialog
@@ -111,7 +119,28 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
                 {"id": "set-1", "name": "Set 1", "kind": "Manual", "defects": []}
             ]
         }
+        group = dict(name="Logic", kind="CA", areas=[[.1, .1, .3, .3]])
+        record = dict(path="QA.mcarlf", device="QA", step="Metal", steps={"Metal": {"Logic": group}})
+        if name in {"IntersectionGroupDialog", "NPCARegistrationPage", "NPCASelectionDialog",
+                    "NPImageCareAreaSelectionDialog"}:
+            owner = CareAreasDialog()
+            self.addCleanup(owner.deleteLater)
+            if name == "NPCASelectionDialog":
+                return NPCASelectionDialog(owner)
+            if name == "NPImageCareAreaSelectionDialog":
+                return NPImageCareAreaSelectionDialog(owner)
+            owner.show()
+            if name == "IntersectionGroupDialog":
+                return IntersectionGroupDialog(dict(parents=["Logic", "Array"]), owner)
+            page = NPCARegistrationPage(owner, record)
+            owner.pages.addWidget(page)
+            owner.pages.setCurrentWidget(page)
+            return page
         factories = {
+            "ApplyOffsetDialog": lambda: ApplyOffsetDialog([group], [0], [5100, 16600]),
+            "SelectDieDialog": lambda: SelectDieDialog(default_care_area_state(), {}, 180),
+            "CareAreaGroupsBrowser": lambda: CareAreaGroupsBrowser(record, ["Logic"]),
+            "DesignFileBrowser": lambda: DesignFileBrowser("QA", [5100, 16600], []),
             "WaferMapDisplayOptionsDialog": lambda: WaferMapDisplayOptionsDialog(
                 SimpleNamespace(show_reticle=False, show_marker=True, show_reticle_modulation=False),
                 QCheckBox(), QCheckBox(),
@@ -332,7 +361,7 @@ class ManualSurfaceInventoryTests(unittest.TestCase):
     def test_every_operator_surface_opens_and_fits_a_standard_desktop(self):
         failures = []
         classes = self._surface_classes()
-        self.assertEqual(len(classes), 230)
+        self.assertEqual(len(classes), 237)
         for qualified_name, surface_class in sorted(classes.items()):
             name = surface_class.__name__
             if os.environ.get("PUMA_SURFACE_TRACE"):

@@ -179,8 +179,9 @@ class ReferenceDieMap(QWidget):
 class SelectDieDialog(QDialog):
     def __init__(self, state, wafer_map, orientation, parent=None, *, die_images=None):
         super().__init__(parent)
-        # Use the Care Areas page stack and its window, keeping Qt's OK/Cancel handling.
+        # Both Care Areas and Light Training host this editor in a page stack.
         self.setWindowFlags(Qt.Widget)
+        self.previous_stage = None
         self.setWindowTitle("Select Die")
         width, height = state["die_size_um"]
         self.grid = InspectionGrid({}, dict(wafer_map, die_pitch_width=width, die_pitch_height=height))
@@ -290,8 +291,9 @@ class SelectDieDialog(QDialog):
     def hideEvent(self, event):
         self.joystick_timer.stop()
         stage_link.unsubscribe(self._follow_stage)
-        if self.result() != QDialog.Accepted:
+        if self.previous_stage is not None and self.result() != QDialog.Accepted:
             stage_link.publish(*self.previous_stage)
+        self.previous_stage = None
         super().hideEvent(event)
 
     def _follow_stage(self, x, y):

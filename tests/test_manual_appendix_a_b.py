@@ -63,6 +63,7 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
     def make_window(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
             window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
         window.show()
         process_events(20)
         return window
@@ -530,10 +531,9 @@ class ManualAppendixStartupAndShortcutTests(unittest.TestCase):
         test["fourier_trained"] = True
         setup = TestsSetupDialog([test], parent=window)
         setup.setWindowFlags(Qt.Widget)
-        with patch("puma_ui.modules.inspection_tests.dialog.LightTrainingDialog") as light:
-            light.return_value.exec.return_value = QDialog.Rejected
-            setup._light_training()
-            light.assert_called_once()
+        setup._light_training()
+        self.assertIs(setup.pages.currentWidget(), setup.light_training_page)
+        setup.light_training_page.reject()
         self.assertEqual(camera.machine_optics["pixel_size"], "sL930")
         self.assertEqual(window.optics_applied_settings, before)
 

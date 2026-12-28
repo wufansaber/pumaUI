@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+
+from puma_ui.modules import stage_link
+from puma_ui.modules.die_grid import InspectionGrid, care_rectangles, inside_care_area
+from puma_ui.modules.run_control.models import apply_sample_plans
+from puma_ui.modules.inspection_tests.cag_report import coverage_rows, generate_rtcm
 
 from puma_ui.modules.inspection_tests.care_areas import (
     AutoCareAreaDialog,
@@ -71,6 +76,7 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def show_dialog(self, dialog):
+        self.addCleanup(dialog.deleteLater)
         dialog.show()
         process_events(15)
         self.assertTrue(dialog.isVisible())
@@ -280,27 +286,22 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         edit_page_breaks.assert_called_once()
 
     def test_generated_dram_aca_is_committed_as_parent_and_two_child_groups(self):
-        example = aca_dram_example()
-        generated = generate_page_break_groups(
-            example["search_area"], example["training_area"], example["name"]
-        )
-        editor = MagicMock()
-        editor.exec.return_value = QDialog.Accepted
-        editor.name.text.return_value = example["name"]
-        editor.search_area.return_value = example["search_area"]
-        editor.training_area.return_value = example["training_area"]
-        editor.training_defined = True
-        editor.result_generated = True
-        editor.result_generated_groups = generated
-        editor.cib_parameters = example["cib_parameters"]
-        editor.use_test_optics.isChecked.return_value = True
-        editor.skip_fourier.isChecked.return_value = False
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
         dialog = self.show_dialog(CareAreasDialog())
-        with patch(
-            "puma_ui.modules.inspection_tests.care_areas.AutoCareAreaDialog",
-            return_value=editor,
-        ):
-            dialog._new_auto_group()
+        click(dialog.group_buttons["ACA"])
+        editor = dialog.aca_editor
+        self.assertFalse(editor.isWindow())
+        self.assertEqual(dialog.groups.item(0, 0).text(), "ACA")
+        self.assertEqual(dialog.groups.item(0, 6).text(), "0")
+        self.assertFalse(editor.done_button.isEnabled())
+        self.assertFalse(dialog.finish_button.isEnabled())
+        click(editor.details_button)
+        click(editor.load_example_button)
+        click(editor.generate_button)
+        self.assertEqual([dialog.groups.item(r, 6).text() for r in range(3)], ["1", "4", "5"])
+        click(editor.done_button)
+        self.assertIsNone(dialog.aca_editor)
+        self.assertTrue(dialog.finish_button.isEnabled())
         self.assertEqual([group["kind"] for group in dialog.state["groups"]], [
             "ACA",
             "Horizontal Page Break",
@@ -308,6 +309,126 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         ])
         self.assertTrue(dialog.state["groups"][0]["aca"]["page_breaks_generated"])
         self.assertFalse(dialog.canvas.drawing_enabled)
+
+    def test_aca_inline_save_search_resume_training_and_exclude_breaks(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog())
+        dialog.state["border"] = {"x": 0, "y": 0}
+        click(dialog.group_buttons["ACA"])
+        editor = dialog.aca_editor
+        stage = dialog.canvas.set_stage_position
+        stage(.1, .1)
+        click(editor.start_search_button)
+        self.assertEqual(editor.pending_start, [.1, .1])
+        stage(.09, .9)
+        click(editor.finish_search_button)
+        self.assertFalse(editor.done_button.isEnabled())
+        stage(.9, .9)
+        click(editor.finish_search_button)
+        self.assertTrue(editor.start_training_button.isVisible())
+        self.assertFalse(editor.generate_button.isEnabled())
+        click(editor.done_button)
+        dialog.groups.item(0, 0).setText("DRAM")
+        click(dialog.group_buttons["Edit"])
+        editor = dialog.aca_editor
+        self.assertEqual(editor.search_area(), [.1, .1, .8, .8])
+        click(editor.use_test_optics)
+        click(editor.skip_fourier)
+        stage(.1, .1)
+        click(editor.start_training_button)
+        stage(.3, .91)
+        click(editor.finish_training_button)
+        self.assertFalse(editor.generate_button.isEnabled())
+        stage(.3, .26)
+        click(editor.finish_training_button)
+        click(editor.generate_button)
+        self.assertIn("4 horizontal and 3 vertical", editor.status.text())
+        click(editor.undo_button)
+        self.assertEqual(dialog.groups.rowCount(), 1)
+        click(editor.redo_button)
+        click(editor.done_button)
+        groups = dialog.state["groups"]
+        self.assertEqual([dialog.groups.item(i, 6).text() for i in range(3)], ["1", "4", "3"])
+        self.assertTrue(groups[0]["aca"]["skip_fourier_filter"])
+        self.assertTrue(groups[0]["aca"]["use_test_optics"])
+        for row in (1, 2):
+            self.assertEqual(groups[row]["parent"], "DRAM")
+            self.assertFalse(dialog.groups.cellWidget(row, 1).isEnabled())
+            self.assertEqual(groups[row]["threshold"], "Do Not Inspect")
+        groups[1]["show"] = False
+        mask = care_rectangles({"care_areas": dialog.state})
+        self.assertTrue(inside_care_area(.2, .2, mask))
+        self.assertFalse(inside_care_area(.2, .265, mask))
+        self.assertFalse(inside_care_area(.305, .2, mask))
+        report = list(coverage_rows(generate_rtcm(dialog.state)))
+        self.assertEqual(len(report), 1)
+        self.assertAlmostEqual(report[0]["coverage_percent"], 100 * .76 * .77 / .64)
+        layout = {"die_pitch_width": 10000, "die_pitch_height": 5000}
+        grid = InspectionGrid({}, layout)
+        left, top = grid.corner(*grid.origin)
+        points = [(.2, .2), (.2, .265), (.305, .2), (.305, .265)]
+        defects = [dict(id=i, x=(left + x * grid.width) / grid.radius,
+                        y=-(top + y * grid.height) / grid.radius) for i, (x, y) in enumerate(points)]
+        kept, _ = apply_sample_plans(defects, [{"care_areas": dialog.state}], layout)
+        self.assertEqual([d["id"] for d in kept], [0])
+        groups[1]["enabled"] = False
+        self.assertTrue(inside_care_area(.2, .265, care_rectangles({"care_areas": dialog.state})))
+        click(dialog.group_buttons["Edit"])
+        editor = dialog.aca_editor
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as confirm:
+            click(editor.generate_button)
+            confirm.assert_called_once()
+        click(editor.cancel_button)
+        self.assertEqual(dialog.state["groups"], groups)
+
+    def test_aca_cancel_and_fine_stage_steps(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog())
+        original = dialog.canvas.stage_position
+        click(dialog.group_buttons["ACA"])
+        editor = dialog.aca_editor
+        click(editor.start_search_button)
+        click(dialog.move_stage_buttons["Right"])
+        click(dialog.move_stage_buttons["Down"])
+        click(editor.finish_search_button)
+        self.assertAlmostEqual(editor.search_area()[2] * dialog.state["die_size_um"][0], 2, places=3)
+        click(editor.cancel_button)
+        self.assertEqual(dialog.canvas.stage_position, original)
+        self.assertEqual(dialog.groups.rowCount(), 0)
+        self.assertFalse(dialog.changed)
+
+    def test_aca_training_border_and_regeneration_after_reopening(self):
+        self.addCleanup(stage_link.publish, *stage_link.current_stage())
+        dialog = self.show_dialog(CareAreasDialog({"die_size_um": [1000, 1000], "border": {"x": 2, "y": 3}}))
+        click(dialog.group_buttons["ACA"])
+        editor = dialog.aca_editor
+        click(editor.details_button)
+        click(editor.load_example_button)
+        editor.training_controls[3].setValue(.009)
+        click(editor.generate_button)
+        self.assertFalse(editor.generated)
+        self.assertIn("Border", editor.status.text())
+        click(editor.undo_button)
+        click(editor.generate_button)
+        click(editor.done_button)
+        click(dialog.finish_button)
+        reopened = self.show_dialog(CareAreasDialog(dialog.result_state))
+        reopened.groups.selectRow(0)
+        click(reopened.group_buttons["Edit"])
+        editor = reopened.aca_editor
+        click(editor.skip_fourier)
+        self.assertFalse(editor.generated)
+        click(editor.undo_button)
+        self.assertTrue(editor.generated)
+        self.assertFalse(editor.skip_fourier.isChecked())
+        editor.training_controls[2].setValue(.21)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            click(editor.generate_button)
+        click(editor.done_button)
+        self.assertEqual(reopened.groups.rowCount(), 3)
+        self.assertEqual(reopened.groups.item(2, 6).text(), "3")
+        click(reopened.undo_button)
+        self.assertEqual(reopened.groups.item(2, 6).text(), "5")
 
     def test_page_break_add_undo_redo_sort_coverage_and_options(self):
         groups = [{"name": "PB1", "kind": "Page Break", "areas": []}]
@@ -326,10 +447,16 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         click(visible_button(editor, "Done"))
         self.assertEqual(len(editor.result_groups[0]["areas"]), 1)
 
-        sorting = self.show_dialog(PageBreakSortingDialog())
+        sorting = self.show_dialog(PageBreakSortingDialog(
+            [{"name": "PB1", "kind": "Horizontal Page Break", "areas": editor.result_groups[0]["areas"]}],
+            [0],
+        ))
         sorting.separation.setValue(7.5)
         click(visible_button(sorting, "Update"))
         self.assertEqual(sorting.separation.value(), 7.5)
+        self.assertTrue(sorting.isVisible())
+        click(visible_button(sorting, "Cancel"))
+        self.assertIsNone(sorting.result_groups)
 
         coverage = self.show_dialog(CareAreaCoverageDialog([
             {"name": "CA 1", "defined_percent": 22.5, "inspected_percent": 21.9}
@@ -768,8 +895,10 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         active = self.show_dialog(ActiveRegionsDialog([], False))
         click(active.enable)
         click(visible_button(active, "New"))
+        self.assertEqual(active.table.rowCount(), 0)
+        click(visible_button(active, "Mark"))
         self.assertEqual(active.table.rowCount(), 1)
-        click(visible_button(active, "Finish"))
+        click(visible_button(active, "End"))
         self.assertTrue(active.enable.isChecked())
         self.assertEqual(len(active.result_regions), 1)
 
@@ -811,8 +940,8 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         active.coordinate_controls[3].setValue(30.0)
         process_events()
         self.assertEqual(active.result_regions[0], [0.1, 0.15, 0.25, 0.3])
-        self.assertEqual(active.table.item(0, 1).text(), "10.00")
-        self.assertEqual(active.table.item(0, 4).text(), "30.00")
+        self.assertEqual(active.table.item(0, 1).text(), "X=510.000\nY=2490.000")
+        self.assertEqual(active.table.item(0, 2).text(), "X=1785.000\nY=7470.000")
         self.assertEqual(active.canvas.regions[0], [0.1, 0.15, 0.25, 0.3])
 
     def test_light_training_main_workflow_marks_box_then_unlocks_results(self):
@@ -837,41 +966,37 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         self.assertFalse(dialog.histogram_button.isEnabled())
         self.assertFalse(dialog.finish_button.isEnabled())
 
-        with patch(
-            "puma_ui.modules.inspection_tests.light_training.QMessageBox.warning"
-        ) as warning:
-            click(dialog.light_level_button)
-            first_point = dialog.preview.rect().center()
-            first_point.setX(dialog.preview.width() // 4)
-            first_point.setY(dialog.preview.height() // 4)
-            QTest.mouseClick(
-                dialog.preview,
-                Qt.LeftButton,
-                Qt.NoModifier,
-                first_point,
-            )
-            click(dialog.mark_button)
-            self.assertIsNotNone(dialog.first_corner)
-            QTest.mouseClick(
-                dialog.preview,
-                Qt.LeftButton,
-                Qt.NoModifier,
-                dialog.preview.rect().center(),
-            )
-            click(dialog.mark_button)
-            self.assertIsNone(dialog.first_corner)
-            self.assertAlmostEqual(dialog.state["noise_box"][0], 0.25, places=2)
-            self.assertAlmostEqual(dialog.state["noise_box"][1], 0.25, places=2)
-            self.assertAlmostEqual(dialog.state["noise_box"][2], 0.25, places=2)
-            self.assertAlmostEqual(dialog.state["noise_box"][3], 0.25, places=2)
+        click(dialog.light_level_button)
+        first_point = dialog.preview.rect().center()
+        first_point.setX(dialog.preview.width() // 4)
+        first_point.setY(dialog.preview.height() // 4)
+        QTest.mouseClick(
+            dialog.preview,
+            Qt.LeftButton,
+            Qt.NoModifier,
+            first_point,
+        )
+        click(dialog.mark_button)
+        self.assertIsNotNone(dialog.first_corner)
+        QTest.mouseClick(
+            dialog.preview,
+            Qt.LeftButton,
+            Qt.NoModifier,
+            dialog.preview.rect().center(),
+        )
+        click(dialog.mark_button)
+        self.assertIsNone(dialog.first_corner)
+        self.assertAlmostEqual(dialog.state["noise_box"][0], 0.25, places=2)
+        self.assertAlmostEqual(dialog.state["noise_box"][1], 0.25, places=2)
+        self.assertAlmostEqual(dialog.state["noise_box"][2], 0.25, places=2)
+        self.assertAlmostEqual(dialog.state["noise_box"][3], 0.25, places=2)
 
-            for control, value in zip(
-                dialog.noise_controls,
-                (600.0, 2000.0, 1500.0, 3500.0),
-            ):
-                control.setValue(value)
-            click(dialog.train_button)
-        warning.assert_not_called()
+        for control, value in zip(
+            dialog.noise_controls,
+            (600.0, 2000.0, 1500.0, 3500.0),
+        ):
+            control.setValue(value)
+        click(dialog.train_button)
         self.assertTrue(dialog.state["trained"])
         self.assertEqual(dialog.progress.value(), 100)
         self.assertTrue(dialog.histogram_button.isEnabled())
@@ -905,16 +1030,12 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
                 dialog.auto_light_button.text(),
                 dialog.set_light_box_button.text(),
             ],
-            ["Active Region >", "Focus Wizard", "Auto Light", "Set Light Box"],
+            ["Active Region", "Focus Wizard", "Auto Light", "Set Light Box"],
         )
-        self.assertIs(dialog.light_level_button, dialog.set_light_box_button)
+        self.assertEqual(" ".join(dialog.light_level_button.text().split()), "Light Level Training")
+        self.assertTrue(dialog.light_level_button.isVisible())
 
-        with patch(
-            "puma_ui.modules.inspection_tests.light_training.QMessageBox.warning"
-        ) as warning:
-            click(dialog.auto_light_button)
-
-        warning.assert_not_called()
+        click(dialog.auto_light_button)
         self.assertTrue(dialog.state["trained"])
         self.assertEqual(dialog.state["noise_box_group"], "Array")
         self.assertEqual(dialog.progress.value(), 100)

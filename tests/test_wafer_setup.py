@@ -3354,11 +3354,8 @@ class WaferSetupTests(unittest.TestCase):
 
     def test_light_training_finish_requires_a_completed_training(self):
         dialog = LightTrainingDialog()
-        with patch(
-            "puma_ui.modules.inspection_tests.light_training.QMessageBox.warning"
-        ) as warning:
-            dialog._complete_training_step()
-        warning.assert_called_once()
+        dialog._complete_training_step()
+        self.assertIn("Train Light", dialog.instructions.text())
         self.assertIsNone(dialog.result_state)
         dialog.state["trained"] = True
         dialog._complete_training_step()
@@ -3380,15 +3377,10 @@ class WaferSetupTests(unittest.TestCase):
         test["fourier_trained"] = False
         setup = TestsSetupDialog([test])
 
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.LightTrainingDialog") as training,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            training.return_value.exec.return_value = QDialog.Rejected
-            setup._light_training()
-
-        warning.assert_not_called()
-        training.assert_called_once()
+        setup._light_training()
+        self.assertIs(setup.pages.currentWidget(), setup.light_training_page)
+        setup.light_training_page.reject()
+        self.assertIs(setup.pages.currentWidget(), setup.summary_page)
 
     def test_light_training_requires_fourier_only_for_an_enabled_selected_channel(self):
         test = default_test(1)
@@ -3404,23 +3396,15 @@ class WaferSetupTests(unittest.TestCase):
         test["fourier_trained"] = False
         setup = TestsSetupDialog([test])
 
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.LightTrainingDialog") as training,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            setup._light_training()
-        warning.assert_called_once()
-        training.assert_not_called()
+        setup._light_training()
+        self.assertIn("Complete Fourier Filter Training", setup.workflow_hint.text())
+        self.assertIsNone(setup.light_training_page)
 
         setup.tests[0]["channels"][0]["enabled"] = False
-        with (
-            patch("puma_ui.modules.inspection_tests.dialog.LightTrainingDialog") as training,
-            patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning,
-        ):
-            training.return_value.exec.return_value = QDialog.Rejected
-            setup._light_training()
-        warning.assert_not_called()
-        training.assert_called_once()
+        setup._light_training()
+        self.assertIs(setup.pages.currentWidget(), setup.light_training_page)
+        setup.light_training_page.reject()
+        self.assertIs(setup.pages.currentWidget(), setup.summary_page)
 
     def test_use_fourier_filter_requires_valid_training_for_each_channel(self):
         setup = TestsSetupDialog([default_test(1)])
@@ -3483,8 +3467,8 @@ class WaferSetupTests(unittest.TestCase):
         setup.retrain_fourier.setChecked(True)
         with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning:
             setup._retrain()
-        warning.assert_called_once()
-        self.assertIn("Test 3", warning.call_args.args[-1])
+        warning.assert_not_called()
+        self.assertIn("Test 3", setup.workflow_hint.text())
         self.assertFalse(setup.tests[1]["fourier_trained"])
         setup.tests[2]["fourier"]["boxes"] = first["fourier"]["boxes"]
         with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
@@ -3493,15 +3477,20 @@ class WaferSetupTests(unittest.TestCase):
         self.assertFalse(setup.tests[0]["fourier_trained"])
         self.assertTrue(setup.tests[1]["fourier_trained"])
 
-    def test_light_training_active_region_entry_is_never_visually_locked(self):
-        dialog = LightTrainingDialog(focus_mode="Median Die")
-        self.assertTrue(dialog.active_region_button.isEnabled())
-        with patch(
-            "puma_ui.modules.inspection_tests.light_training.ActiveRegionsDialog"
-        ) as active_regions:
-            active_regions.return_value.exec.return_value = QDialog.Rejected
+    def test_light_training_active_region_entry_requires_active_die(self):
+        for mode in ("Median Die", "Center Die"):
+            dialog = LightTrainingDialog(focus_mode=mode)
+            self.addCleanup(dialog.deleteLater)
+            self.assertFalse(dialog.active_region_button.isEnabled())
             dialog.active_region_button.click()
-        active_regions.assert_called_once()
+            dialog._active_regions()
+            self.assertIsNone(dialog.child_page)
+        dialog = LightTrainingDialog(focus_mode="Active Die")
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.active_region_button.isEnabled())
+        dialog.active_region_button.click()
+        self.assertIs(dialog.pages.currentWidget(), dialog.child_page)
+        self.assertFalse(dialog.child_page.isWindow())
 
     def test_sample_plan_screen_buttons_change_state_and_report_actions(self):
         # Choose a band containing complete dies inside the hardware exclusion.

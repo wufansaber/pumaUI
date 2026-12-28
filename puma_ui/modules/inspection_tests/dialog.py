@@ -44,7 +44,9 @@ from ...qt_compat import (
 )
 from ...widgets import ClassicButton
 from ..wafer_properties.dialogs import ORIENTATION_CHOICES, canonical_orientation
-from ..nanopoint_design import DESIGN_MODES, NP_DESIGN, nanopoint_care_issue
+from ..nanopoint_design import (
+    DESIGN_MODES, NP_DESIGN, legacy_npca_files, nanopoint_care_issue, sync_npca_groups,
+)
 from .care_areas import (
     CareAreasDialog, care_area_status, default_care_area_state, imported_group, normalized_care_area_state,
 )
@@ -76,7 +78,7 @@ from .nef import (
     populate_classifier_tree,
     validate_nef_state,
 )
-from .nanopoint_search import assign_target_ids, build_run_recipe, search_variants
+from .nanopoint_search import assign_target_ids, build_run_recipe, image_care_group, search_variants
 from .nanopoint import (
     NanoPointImageTemplatesDialog,
     default_nanopoint_state,
@@ -530,6 +532,9 @@ class TestsSetupDialog(QDialog):
         rotate_stage=None,
         initial_module: Optional[str] = None,
         initial_test_index: int = 0,
+        npca_files=None,
+        recipe_device="",
+        design_registration=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -559,6 +564,14 @@ class TestsSetupDialog(QDialog):
         # Lot Plan uses names, so retain the source identity even across renames and deletions.
         self.original_names = [test["name"] if test.get("mode") != "No Test" else None for test in self.tests]
         self.result_tests = None
+        self.npca_files = legacy_npca_files(self.tests) if npca_files is None else deepcopy(npca_files)
+        self.has_npca_catalog = npca_files is not None or bool(self.npca_files)
+        self.npca_device = recipe_device
+        dbb = design_registration or {}
+        self.recipe_rdf = dbb.get("rdf_file", "") if (
+            not dbb.get("rdf_device") or not recipe_device or dbb["rdf_device"].casefold() == recipe_device.casefold()
+        ) else ""
+        self.npca_reference = self.recipe_rdf if dbb.get("registered") else ""
         self.changed = False
         self.current_test = max(0, min(int(initial_test_index), len(self.tests) - 1)) if self.tests else 0
         self.test_clipboard = None
@@ -567,6 +580,7 @@ class TestsSetupDialog(QDialog):
         self.fourier_page = None
         self.nanopoint_page = None
         self.care_area_page = None
+        self.light_training_page = None
         self.stage_orientation = (
             self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
         )
@@ -1482,11 +1496,14 @@ class TestsSetupDialog(QDialog):
         if self._orientation_matches(index):
             return True
         test = self.tests[index]
-        QMessageBox.warning(
-            self, title,
+        message = (
             f"{test['name']} requires {test['orientation']}. The wafer is at {self.stage_orientation}. "
-            "Select this test and click Rotate Wafer before continuing.",
+            "Select this test and click Rotate Wafer before continuing."
         )
+        if title == "Light Training" or (title == "Retrain" and self.retrain_light.isChecked()):
+            self.workflow_hint.setText(message)
+        else:
+            QMessageBox.warning(self, title, message)
         return False
 
     def _select_test(self, visible_index: int):
@@ -1783,12 +1800,21 @@ class TestsSetupDialog(QDialog):
     @staticmethod
     def _sync_tbi_settings(test):
         state = test.get("nano_point_templates") or {}
+        groups = (test.get("care_areas") or {}).get("groups", [])
+        manual = {(g["target_id"], g["npi_template"]): g["name"]
+                  for g in groups if g.get("npi_manual") and g.get("npi_template")}
+        for template in state.get("templates", []):
+            link = manual.get((template.get("target_id"), template.get("name")))
+            if link:
+                template.update(npi_manual=True, group_created=True, linked_care_area=link)
+            elif template.pop("npi_manual", False):
+                template.update(group_created=False, linked_care_area="")
         if not state.get("tbi_poi_search_recipe"):
             return
         settings = (test.get("sensitivity") or {}).get("nanopoint")
         if settings:
             state["noise_multiplier"] = settings["noise_multiplier"]
-        build_run_recipe(state, (test.get("care_areas") or {}).get("groups", []))
+        build_run_recipe(state, groups)
 
     @staticmethod
     def _sync_nanopoint_groups(test, *, same_source=True):
@@ -1811,30 +1837,25 @@ class TestsSetupDialog(QDialog):
         if not state.get("poi_search_complete"):
             state.pop("tbi_run_recipe", None)
             return
-        if not state.get("auto_create_ca", True):
-            TestsSetupDialog._sync_tbi_settings(test)
-            return
         used = {g["name"].casefold() for g in care["groups"]}
         for template in state["templates"]:
             if not search_variants(template) or not template.get("poi_sites"):
                 continue
-            base = template.get("linked_care_area") or f"CA_{template['name']}"
+            previous = old.get(template.get("source_defect_id", template["name"]))
+            if not state.get("auto_create_ca", True) and not (previous or {}).get("npi_manual"):
+                continue
+            base = template.get("linked_care_area") or (previous or {}).get("name") or f"CA_{template['name']}"
             name = base
             suffix = 1
             while name.casefold() in used:
                 name = f"{base}_{suffix}"
                 suffix += 1
             used.add(name.casefold())
+            group = image_care_group(template, name, care["thresholds"][0]["name"], previous)
+            if not group["areas"]:
+                continue
             template["linked_care_area"] = name
-            source_id = template.get("source_defect_id", template["name"])
-            group = old.get(source_id, dict(enabled=True, show=True, cag_code=0,
-                                            threshold=care["thresholds"][0]["name"]))
             template["group_created"] = True
-            group.update(name=name, kind="NP Image Care Area", npi_template=template["name"],
-                         target_id=template["target_id"], cag_id=template["cag_id"],
-                         npi_source_id=source_id,
-                         status="OK", requires_rescan=False, registered=True, verified=True,
-                         areas=[list(site["area"]) for site in template["poi_sites"]])
             care["groups"].append(group)
         TestsSetupDialog._sync_tbi_settings(test)
 
@@ -2000,13 +2021,15 @@ class TestsSetupDialog(QDialog):
         self._rebuild_matrix()
 
     def _retrain(self):
+        def notify(popup, message):
+            if self.retrain_light.isChecked():
+                self.workflow_hint.setText(message)
+            else:
+                popup(self, "Retrain", message)
+
         self._refresh_external_wafer_context()
         if not self._wafer_ready():
-            QMessageBox.warning(
-                self,
-                "Retrain",
-                self.retrain_button.toolTip(),
-            )
+            notify(QMessageBox.warning, self.retrain_button.toolTip())
             return
         candidates = (
             range(len(self.tests))
@@ -2023,7 +2046,7 @@ class TestsSetupDialog(QDialog):
             )
         ]
         if not indexes:
-            QMessageBox.information(self, "Retrain", "No defined tests require retraining.")
+            notify(QMessageBox.information, "No defined tests require retraining.")
             return
         # Preflight the entire selection before changing any trained flags.
         if any(not self._require_test_orientation("Retrain", index) for index in indexes):
@@ -2031,7 +2054,7 @@ class TestsSetupDialog(QDialog):
         run_ff = self.retrain_fourier.isChecked()
         run_light = self.retrain_light.isChecked()
         if not (run_ff or run_light):
-            QMessageBox.information(self, "Retrain", "Select Fourier Filter or Light to retrain.")
+            notify(QMessageBox.information, "Select Fourier Filter or Light to retrain.")
             return
         pending = {}
         for index in indexes:
@@ -2046,8 +2069,8 @@ class TestsSetupDialog(QDialog):
             elif run_light:
                 errors = _selected_fourier_errors(test)
             if errors:
-                QMessageBox.warning(
-                    self, "Retrain",
+                notify(
+                    QMessageBox.warning,
                     "Open Fourier Filter Training and correct the setup first.\n"
                     f"{test['name']}: {errors[0]}",
                 )
@@ -2071,7 +2094,7 @@ class TestsSetupDialog(QDialog):
                     self.die_size_um,
                 )
                 if errors:
-                    QMessageBox.warning(self, "Retrain", f"{test['name']}: {errors[0]}")
+                    notify(QMessageBox.warning, f"{test['name']}: {errors[0]}")
                     return
                 light["trained"] = True
                 candidate["light_training"] = light
@@ -2082,9 +2105,8 @@ class TestsSetupDialog(QDialog):
             self._mark_incomplete(index)
         self._populate_channels()
         self._refresh_module_buttons()
-        QMessageBox.information(
-            self,
-            "Retrain",
+        notify(
+            QMessageBox.information,
             f"Training data refreshed for {len(pending)} test(s)."
             + ("\nNaturally filtered arrays skipped." if len(pending) < len(indexes) else ""),
         )
@@ -2240,7 +2262,7 @@ class TestsSetupDialog(QDialog):
         self.tests[index]["care_areas"] = state
 
     def _sample_plan(self):
-        if self.fourier_page is not None or self.care_area_page is not None or self.nanopoint_page is not None:
+        if self.pages.currentWidget() not in (self.summary_page, self.sample_plan_page):
             return
         if self.sample_plan_page is not None:
             self.sample_plan_page.setFocus()
@@ -2317,8 +2339,21 @@ class TestsSetupDialog(QDialog):
         care_area_state["die_size_um"] = list(self.die_size_um)
         care_area_state["coordinate_space"] = "wafer" if self.wafer_type == "Blank" else "die"
         overwrite_targets = self._care_area_overwrite_targets()
+        users = {}
+        for other in self.tests:
+            if other is test or other.get("mode") == "No Test":
+                continue
+            other_groups = (other.get("care_areas") or {}).get("groups", [])
+            for path in {g.get("npca_path") for g in other_groups} - {None}:
+                users.setdefault(path, []).append(other["name"])
         dialog = CareAreasDialog(
             care_area_state,
+            npca_files=self.npca_files,
+            npca_device=self.npca_device,
+            npca_reference=self.npca_reference,
+            test_rdf=test.get("rdf_file") or (self.recipe_rdf if test.get("run_dbb") else ""),
+            np_image_templates=test.get("nano_point_templates"),
+            npca_users=users,
             fill_min_gap_um=self.fill_min_gap_um,
             sensitivity_state=test.get("sensitivity"),
             segmentation_state=test.get("segmentation"),
@@ -2353,6 +2388,13 @@ class TestsSetupDialog(QDialog):
             return
         test = self.tests[self.current_test]
         self._update_care_areas(test, dialog.result_state)
+        if self.npca_files != dialog.npca_files:
+            self.npca_files = deepcopy(dialog.npca_files)
+            self.has_npca_catalog = True
+            for other in self.tests:
+                other_groups = (other.get("care_areas") or {}).get("groups", [])
+                if other is not test and sync_npca_groups(other_groups, self.npca_files):
+                    other["status"] = "Incomplete"
         if "segmentation" in dialog.test_parameters:
             self._set_segmentation(test, dialog.test_parameters["segmentation"])
         test.update(deepcopy(dialog.test_parameters))
@@ -2389,49 +2431,65 @@ class TestsSetupDialog(QDialog):
         test["care_areas"] = deepcopy(state)
 
     def _light_training(self):
+        if self.pages.currentWidget() is not self.summary_page:
+            return
         self._refresh_external_wafer_context()
         if not self._require_test_orientation("Light Training", self.current_test):
             return
         test = self.tests[self.current_test]
         if test.get("mode") == "No Test":
-            QMessageBox.warning(self, "Light Training", "Define the test mode before Light Training.")
+            self.workflow_hint.setText("Define the test mode before Light Training.")
             return
         care_state = training_care_state(test)
         if care_state["groups"] and not self._care_geometry_matches(care_state):
-            QMessageBox.warning(self, "Light Training", "Review Care Areas for the current wafer first.")
+            self.workflow_hint.setText("Review Care Areas for the current wafer first.")
             return
         if not has_inspection_area(test):
-            QMessageBox.warning(
-                self,
-                "Light Training",
-                "Define at least one Care Area before Light Training.",
-            )
+            self.workflow_hint.setText("Define at least one Care Area before Light Training.")
             return
         if _selected_fourier_errors(test):
-            QMessageBox.warning(
-                self,
-                "Light Training",
-                "Fourier Filter is enabled for this test. Complete Fourier Filter Training before Light Training.",
-            )
+            self.workflow_hint.setText("Fourier Filter is enabled for this test. Complete Fourier Filter Training before Light Training.")
             return
         pixel = (test.get("inspection_optics") or {}).get("pixel_size")
         host = self.window()
         if error := scan_error(test.get("inspection_optics")):
-            QMessageBox.warning(self, "Inspection Pixel Size", error)
+            self.workflow_hint.setText(error)
             return
         if pixel and hasattr(host, "set_test_optics_pixel"):
             host.set_test_optics_pixel(pixel)
         dialog = LightTrainingDialog(
             test.get("light_training"),
+            fourier_ready=(self.wafer_type == "Blank" or skip_fourier_training(test["fourier"])
+                           or not _fourier_availability(test)[1]),
             test_name=test.get("name", f"Test {self.current_test + 1}"),
             focus_mode=test.get("focus_mode", "Median Die"),
             care_areas=care_state,
             die_size_um=self.die_size_um,
-            parent=self,
+            wafer_map=self.orientation_maps.get(test["orientation"], self.wafer_map),
+            orientation=test["orientation"],
+            parent=self.pages,
         )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        self.workflow_hint.setText(self.default_workflow_hint)
+        dialog.setWindowFlags(Qt.Widget)
+        self.light_training_page = dialog
+        self.light_training_index = self.current_test
+        dialog.finished.connect(self._leave_light_training)
+        self.pages.addWidget(dialog)
+        self.pages.setCurrentWidget(dialog)
+        dialog.light_level_button.setFocus()
+
+    def _leave_light_training(self, result):
+        dialog = self.light_training_page
+        if dialog is None:
+            return
+        self.light_training_page = None
+        self.pages.setCurrentWidget(self.summary_page)
+        self.pages.removeWidget(dialog)
+        dialog.deleteLater()
+        self.module_buttons["Light Training"].setFocus()
         if result != QDialog.Accepted or dialog.result_state is None:
             return
+        test = self.tests[self.light_training_index]
         test["light_training"] = deepcopy(dialog.result_state)
         test["light_trained"] = bool(dialog.result_state.get("trained"))
         for index, trained_channel in enumerate(dialog.result_state.get("channels", [])):
@@ -2439,7 +2497,7 @@ class TestsSetupDialog(QDialog):
                 test["channels"][index]["light_level"] = trained_channel["light_level"]
                 test["channels"][index]["exposure"] = trained_channel["exposure"]
                 test["channels"][index]["edr"] = trained_channel["edr"]
-        self._mark_incomplete(self.current_test)
+        self._mark_incomplete(self.light_training_index)
         self._populate_channels()
         self._refresh_module_buttons()
 

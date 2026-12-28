@@ -2150,7 +2150,8 @@ class NanoPointImageTemplatesDialog(QDialog):
                 location.setText(text)
                 location.setToolTip(f"Source location {text}" if text else "")
             care = self.table.item(row, 8)
-            name = template.get("linked_care_area", "") if current and self.auto_ca.isChecked() and template.get("poi_sites", True) else ""
+            linked = self.auto_ca.isChecked() or template.get("npi_manual")
+            name = template.get("linked_care_area", "") if current and linked and template.get("poi_sites", True) else ""
             care.setText(name)
             care.setToolTip(name)
             care.setBackground(QBrush() if name else QBrush(QColor("#d2d2cf"), Qt.BDiagPattern))
@@ -2222,7 +2223,8 @@ class NanoPointImageTemplatesDialog(QDialog):
             self.result_state["poi_lot"] = self._poi_lot(self.result_state)
         if not self.auto_ca.isChecked():
             for t in self.result_state["templates"]:
-                t.update(group_created=False, linked_care_area="")
+                if not t.get("npi_manual"):
+                    t.update(group_created=False, linked_care_area="")
         if self.result_state["images_grabbed"] and any(search_variants(t) for t in self.result_state["templates"]):
             search = self.result_state.get("tbi_poi_search_recipe")
             if search is None:

@@ -140,6 +140,15 @@ def normalized_dbb_state(value=None):
     return result
 
 
+def registration_site_count(state):
+    if state["strategy"] == "Design Offsets and Scales":
+        return 0
+    if (state["strategy"] == "SemiAutomatic A2D" and state["design_pitch_width_um"] > 0
+            and state["design_pitch_height_um"] > 0):
+        return 1
+    return 2
+
+
 def validate_design_registration(state):
     state = normalized_dbb_state(state)
     errors = []
@@ -153,7 +162,7 @@ def validate_design_registration(state):
         if float(state["scale_x"]) <= 0 or float(state["scale_y"]) <= 0:
             errors.append("Design scales must be greater than zero")
     else:
-        minimum = 1 if state["strategy"] == "SemiAutomatic A2D" and state["design_pitch_width_um"] > 0 and state["design_pitch_height_um"] > 0 else 2
+        minimum = registration_site_count(state)
         if len(state["rdf_sites"]) < minimum:
             errors.append(f"Mark {minimum} RDF registration site(s)")
         if len(state["low_mag_sites"]) < minimum:
@@ -194,10 +203,25 @@ def validate_dbb_setup(state):
 
 
 class DesignRegistrationDialog(QDialog):
-    def __init__(self, state=None, recipe_device="", parent=None):
+    def __init__(self, state=None, recipe_device="", parent=None, *, advanced_only=False):
         super().__init__(parent)
         self.state = normalized_dbb_state(state)
         self.result_state = None
+        self.advanced_only = advanced_only
+        if advanced_only:
+            self.setWindowTitle("Advanced Design Registration")
+            root = QVBoxLayout(self)
+            root.addLayout(self._advanced_controls())
+            self.strategy.currentTextChanged.connect(self._strategy_changed)
+            self._strategy_changed()
+            row = QHBoxLayout()
+            row.addStretch()
+            for title, slot in (("OK", self.accept), ("Cancel", self.reject)):
+                button = QPushButton(title)
+                button.clicked.connect(slot)
+                row.addWidget(button)
+            root.addLayout(row)
+            return
         self.recipe_device = recipe_device
         self.setWindowTitle("Design Registration")
         self.resize(1000, 680)
@@ -254,9 +278,7 @@ class DesignRegistrationDialog(QDialog):
         form.setRowStretch(len(rows) + 1, 1)
         self.tabs.addTab(page, "Design File")
 
-    def _build_sites_tab(self):
-        page = QWidget()
-        root = QVBoxLayout(page)
+    def _advanced_controls(self):
         advanced = QGridLayout()
         self.strategy = QComboBox()
         self.strategy.addItems(["SemiAutomatic A2D", "Manual", "Design Offsets and Scales"])
@@ -288,7 +310,12 @@ class DesignRegistrationDialog(QDialog):
             advanced.addWidget(control, row, column * 2 + 1)
         advanced.setColumnStretch(1, 1)
         advanced.setColumnStretch(3, 1)
-        root.addLayout(advanced)
+        return advanced
+
+    def _build_sites_tab(self):
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.addLayout(self._advanced_controls())
         mark = QHBoxLayout()
         self.mark_rdf = QPushButton("Mark RDF Site")
         self.mark_low = QPushButton("Mark Low Mag Site")
@@ -323,25 +350,21 @@ class DesignRegistrationDialog(QDialog):
 
     def _strategy_changed(self, *_args):
         offsets = self.strategy.currentText() == "Design Offsets and Scales"
-        for control in (self.mark_rdf, self.mark_low, self.mark_high, self.pitch_width, self.pitch_height):
+        for control in (self.pitch_width, self.pitch_height):
             control.setEnabled(not offsets)
         for control in (self.offset_x, self.offset_y, self.scale_x, self.scale_y):
             control.setEnabled(offsets)
+        if self.advanced_only:
+            return
+        for control in (self.mark_rdf, self.mark_low, self.mark_high):
+            control.setEnabled(not offsets)
         self._refresh_site_status()
 
     def _refresh_file_state(self, *_args):
         self.tabs.setTabEnabled(1, bool(self.rdf_file.text().strip()))
 
     def _required_site_count(self):
-        if self.strategy.currentText() == "Design Offsets and Scales":
-            return 0
-        if (
-            self.strategy.currentText() == "SemiAutomatic A2D"
-            and self.pitch_width.value() > 0
-            and self.pitch_height.value() > 0
-        ):
-            return 1
-        return 2
+        return registration_site_count(self.advanced_values())
 
     def _collect(self):
         state = normalized_dbb_state(self.state)
@@ -351,6 +374,12 @@ class DesignRegistrationDialog(QDialog):
             "rdf_device": self.rdf_device.text().strip(),
             "inspection_layer": self.inspection_layer.currentText().strip(),
             "process_layers": [item.strip() for item in self.process_layers.text().split(",") if item.strip()],
+            **self.advanced_values(),
+        })
+        return state
+
+    def advanced_values(self):
+        return {
             "strategy": self.strategy.currentText(),
             "kernel_size": self.kernel.value(),
             "search_x_um": self.search_x.value(),
@@ -362,8 +391,7 @@ class DesignRegistrationDialog(QDialog):
             "offset_y_um": self.offset_y.value(),
             "scale_x": self.scale_x.value(),
             "scale_y": self.scale_y.value(),
-        })
-        return state
+        }
 
     def _mark(self, key):
         if len(self.state[key]) >= 2:

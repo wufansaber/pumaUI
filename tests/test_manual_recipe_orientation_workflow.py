@@ -441,8 +441,9 @@ class ManualRecipeOrientationWorkflowTests(unittest.TestCase):
         with patch.object(QMessageBox, "warning") as warning:
             page._care_areas()
             page._light_training()
+            self.assertIn("Rotate Wafer", page.workflow_hint.text())
             page._fourier_training()
-            self.assertEqual(warning.call_count, 3)
+            self.assertEqual(warning.call_count, 2)
         page.rotate_test_button.click()
         self.assertEqual(page.stage_orientation, ORIENTATIONS[1])
         self.assertTrue(all(page.module_buttons[key].isEnabled() for key in gated))
@@ -451,7 +452,8 @@ class ManualRecipeOrientationWorkflowTests(unittest.TestCase):
         page.do_not_retrain_valid.setChecked(False)
         with patch.object(QMessageBox, "warning") as warning:
             page._retrain()
-            warning.assert_called_once()
+            warning.assert_not_called()
+            self.assertIn("Rotate Wafer", page.workflow_hint.text())
         self.assertFalse(test["light_trained"])
         self.assertEqual(page.tests[1], other)
         page._select_test(1)

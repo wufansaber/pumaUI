@@ -16,7 +16,7 @@ from uuid import uuid4
 from ...machine_profile import COPY_FILL_MIN_GAP_UM, UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
 from ..die_grid import (
     InspectionGrid, care_rectangles, excluded_group, inside_care_area, inspection_geometry,
-    inspection_layout, inspection_rectangle, wafer_layers_coverage,
+    inspection_group_masks, inspection_layout, wafer_layers_coverage,
 )
 from ..reticle import reticle_indices
 from ..klarf_output import ORIENTATIONS, orientation_degrees
@@ -532,7 +532,7 @@ def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict
         # The disk has no recipe die grid. Count overlapping test areas only once.
         grids, cells = {}, {}
         layers = [
-            care_rectangles(test) if (test.get("care_areas") or {}).get("groups")
+            care_rectangles(test, apply_border=True) if (test.get("care_areas") or {}).get("groups")
             else ([[0.0, 0.0, 1.0, 1.0]], [])
             for test in selected
         ]
@@ -1865,16 +1865,22 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
         positioned = "x" in defect and "y" in defect
         if plan.get("inspection_type") == "Inner Die" and not (grid.inner and grid.defined and positioned):
             mode = "Do Not Inspect"
-        elif grid and (grid.partial or grid.defined) and positioned:
-            bounds = rectangles[test_name]
-            if defect.get("npi_target_id"):
-                bounds = ([], bounds[1])
-            mode = grid.sample_point(defect, bounds)
-        if positioned and (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
+        elif positioned and (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
             x, y = float(defect["x"]), float(defect["y"])
             if (x*x + y*y > 1 or not rectangles[test_name][0]
                     or not inside_care_area((1 + x) / 2, (1 - y) / 2, rectangles[test_name])):
                 mode = "Do Not Inspect"
+        elif grid and positioned:
+            bounds = rectangles[test_name]
+            if defect.get("npi_target_id"):
+                bounds = ([], bounds[1])
+            if grid.partial or grid.defined:
+                mode = grid.sample_point(defect, bounds)
+            elif bounds[1]:
+                # Legacy scans without an Edit Map still use die fractions for CAG assignment.
+                _, _, u, v = grid.recipe_position(float(defect["x"]), float(defect["y"]))
+                if not inside_care_area(u, v, ([], bounds[1])):
+                    mode = "Do Not Inspect"
         coverage = float(plan.get("coverage", test.get("coverage", 100.0)))
         basis = plan.get("coverage_basis", "Die Based")
         die_x = int(defect.get("die_x", 0))
@@ -1921,23 +1927,17 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
     return kept, report
 
 
-def _assign_care_group(defect, care, grid):
+def _assign_care_group(defect, masks, grid, wafer):
     """Match in recipe priority order. Show affects only the editor, never the scan."""
     if defect.get("npi_target_id") or "x" not in defect or "y" not in defect:
         return None
     x, y = float(defect["x"]), float(defect["y"])
-    if care.get("coordinate_space") == "wafer":
+    if wafer:
         u, v = (1 + x) / 2, (1 - y) / 2
     else:
         _, _, u, v = grid.recipe_position(x, y)
-    for group in care["groups"]:
-        if (group.get("npi_template") or not group.get("enabled", True) or excluded_group(group)
-                or "Page Break" in group.get("kind", "")):
-            continue
-        for area in group.get("areas") or []:
-            if len(area) < 4 or "DCA" in area[4:]:
-                continue
-            left, top, width, height = inspection_rectangle(area, care)
+    for group, rectangles in masks:
+        for left, top, width, height in rectangles:
             if left <= u < left + width and top <= v < top + height:
                 defect["care_area_group"] = group.get("name", "")
                 if "cag_code" in group:
@@ -1954,6 +1954,10 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
     test_states = {test.get("name", "Test 1"): test for test in tests}
     grids = {name: InspectionGrid(test.get("sample_plan") or {}, (test_layouts or {}).get(name))
              for name, test in test_states.items() if (test.get("care_areas") or {}).get("groups")}
+    care_masks = {}
+    for name in grids:
+        care = test_states[name]["care_areas"]
+        care_masks[name] = list(inspection_group_masks(care))
     report = {}
     kept = []
     for defect in defects:
@@ -1963,7 +1967,8 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
         regions = sensitivity.get("regions") or {}
         region_names = list(regions)
         requested_region = str(defect.get("region_id", ""))
-        threshold = (_assign_care_group(defect, test["care_areas"], grids[test_name])
+        threshold = (_assign_care_group(defect, care_masks[test_name], grids[test_name],
+                                        test["care_areas"].get("coordinate_space") == "wafer")
                      if test_name in grids else None)
         if defect.get("npi_target_id"):
             region_name = requested_region or "NPI"
@@ -2340,6 +2345,36 @@ def _nanopoint_detections(test, layout, rng, *, execution=None, hot_scan=False):
             }
 
 
+def _apply_active_focus(scans, tests, layouts, defects):
+    """Resolve focus regions on each die without treating them as inspection masks."""
+    active = {}
+    for scan, test in zip(scans, tests):
+        light = test.get("light_training") or {}
+        regions = light.get("active_regions")
+        if test.get("focus_mode") != "Active Die" or not light.get("active_regions_enabled") or not regions:
+            continue
+        name = scan["test"]
+        scan["active_regions"] = deepcopy(regions)
+        scan["active_reference_die"] = list(light.get("active_reference_die") or [0, 0])
+        wafer = (test.get("care_areas") or {}).get("coordinate_space") == "wafer"
+        active[name] = (regions, None if wafer else InspectionGrid(test.get("sample_plan") or {}, layouts[name]))
+    if not active:
+        return
+    for defect in defects:
+        if defect["test"] not in active:
+            continue
+        regions, grid = active[defect["test"]]
+        x, y = defect["x"], defect["y"]
+        if grid is None:
+            u, v = (1 + x) / 2, (1 - y) / 2
+        else:
+            _, _, u, v = grid.recipe_position(x, y)
+        matches = [i for i, (left, top, width, height) in enumerate(regions, 1)
+                   if left <= u < left + width and top <= v < top + height]
+        if matches:
+            defect["active_region_ids"] = matches
+
+
 def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, status="Complete", progress=None) -> dict:
     seed_text = "|".join(
         [
@@ -2480,6 +2515,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
                 nanopoint_execution.append(execution)
     if fractions:
         defects = [d for d in defects if d.get("npi_template") or (1 - d["y"]) / 2 <= fractions[d["test"]]]
+    _apply_active_focus(scans, selected_test_states, test_layouts, defects)
     defects, classifier_execution, nef_filtered_count, feature_vector_file = _apply_inspection_classifiers(
         defects, selected_test_states
     )

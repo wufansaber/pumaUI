@@ -62,16 +62,144 @@ def excluded_group(group):
             or "do not" in str(group.get("name", "")).lower())
 
 
-def inspection_rectangle(area, state):
-    """Inset the inspection mask in die units without changing the editable rectangle."""
+def region_type(threshold):
+    """Read the explicit region type, with a fallback for older recipe thresholds."""
+    kind = str(threshold.get("region_type", "")).strip().casefold()
+    if kind:
+        return "Array" if kind in ("array", "array region") else "Logic"
+    if "use_fourier_filter" in threshold:
+        return "Array" if threshold["use_fourier_filter"] else "Logic"
+    if (threshold.get("algorithm") == "ArrayMode"
+            or threshold["name"].strip().casefold() in ("array", "array region")):
+        return "Array"
+    return "Logic"
+
+
+def threshold_expansion_order(state, *, default=False):
+    """Keep region order within each type unless overridden. Exclusions are never movable."""
+    types = {t["name"]: region_type(t) for t in state.get("thresholds") or []
+             if t["name"] != "Do Not Inspect"}
+    names = list(types)
+    if not default and not state.get("always_use_default_expansion_order", True):
+        saved = state.get("expansion_order") or []
+        names = list(dict.fromkeys([n for n in saved if n in types] + names))
+    return sorted(names, key=lambda name: types[name] == "Array")
+
+
+def inspection_rectangle(area, state, *, exclusion=False):
+    """Inset care and expand exclusion masks without changing the drawn rectangle."""
     border = state.get("border")
     size = state.get("die_size_um")
-    if not border or not size or state.get("coordinate_space") == "wafer":
+    if not border or not size:
         return area[:4]
     dx = max(0.0, float(border.get("x", 0))) / float(size[0])
     dy = max(0.0, float(border.get("y", 0))) / float(size[1])
     x, y, w, h = area[:4]
+    if exclusion:
+        return [x - dx, y - dy, w + 2 * dx, h + 2 * dy]
     return [x + dx, y + dy, max(0, w - 2 * dx), max(0, h - 2 * dy)]
+
+
+def inspection_group_masks(state):
+    """Resolve threshold ownership without enlarging the combined inspection footprint.
+
+    An earlier region can claim its drawn edge where a later region is already
+    inspecting. A gap left by insufficient overlap must remain uninspected.
+    """
+    groups = state.get("groups") or []
+    thresholds = state.get("thresholds") or []
+    fallback = thresholds[0]["name"] if thresholds else None
+    order = threshold_expansion_order(state)
+    ranks = {name: i for i, name in enumerate(order)}
+    by_rank = {}
+    masks = [[] for _ in groups]
+    drawn = [[] for _ in groups]
+    for i, group in enumerate(groups):
+        if (not group.get("enabled", True) or excluded_group(group) or group.get("npi_template")
+                or "Page Break" in group.get("kind", "")):
+            continue
+        for area in group.get("areas") or []:
+            if len(area) < 4 or "DCA" in area[4:] or area[2] <= 0 or area[3] <= 0:
+                continue
+            rect = inspection_rectangle(area, state)
+            masks[i].append(rect)
+            if rect[2] > 0 and rect[3] > 0 and rect != area[:4]:
+                drawn[i].append(area[:4])
+        if drawn[i]:
+            rank = ranks.get(group.get("threshold") or fallback, len(order))
+            by_rank.setdefault(rank, []).append(i)
+
+    # Only transfer the shared border. The group grid still decides which
+    # interior wins when both inset rectangles cover the same point.
+    for rank in sorted(by_rank):
+        current = by_rank.pop(rank)
+        if not by_rank:
+            break
+        later = [j for indexes in by_rank.values() for j in indexes]
+        lower = [rect for j in later for rect in masks[j]]
+        interior = [rect for i in current for rect in masks[i]]
+        claimed = []
+        for i in current:
+            shared = list(_layer_rectangles([(drawn[i], interior), (lower, [])], intersect=True))
+            masks[i].extend(shared)
+            claimed.extend(shared)
+        if claimed:
+            for j in later:
+                masks[j] = list(_layer_rectangles([(masks[j], claimed)]))
+    return zip(groups, masks)
+
+
+def intersection_sources(parents, by_name):
+    """Resolve nested intersections to the original CA or Page Break groups."""
+    pending = list(parents)
+    visited = set()
+    sources = []
+    while pending:
+        group = pending.pop()
+        if group.get("derived_operation") != "intersection":
+            sources.append(group)
+            continue
+        if group.get("name") in visited:
+            continue
+        visited.add(group.get("name"))
+        names = group.get("parents") or []
+        if len(names) != 2 or any(name not in by_name for name in names):
+            return []
+        pending.extend(by_name[name] for name in names)
+    return sources
+
+
+def page_break_exclusions(groups, *, border_state=None):
+    """Exclude active bands except for explicitly inspected crossings of their own groups."""
+    parents = {g.get("name") for g in groups
+               if g.get("kind") == "ACA" and g.get("enabled", True) and g.get("name")}
+    bands = [g for g in groups if g.get("kind") in ("Horizontal Page Break", "Vertical Page Break")
+             and g.get("enabled", True) and g.get("parent") in parents]
+    if not bands:
+        return []
+    names = {g.get("name") for g in bands}
+    by_name = {g.get("name"): g for g in groups}
+    openings = {}
+    for group in groups:
+        if (group.get("derived_operation") != "intersection" or not group.get("enabled", True)
+                or excluded_group(group)):
+            continue
+        sources = {g.get("name") for g in intersection_sources([group], by_name)}
+        if len(sources) < 2 or not names.issuperset(sources):
+            continue
+        for area in group.get("areas", []):
+            rect = inspection_rectangle(area, border_state) if border_state else area[:4]
+            if rect[2] > 0 and rect[3] > 0:
+                for name in sources:
+                    openings.setdefault(name, []).append(rect)
+    excluded = []
+    for group in bands:
+        areas = [a[:4] for a in group.get("areas") or [] if len(a) >= 4 and a[2] > 0 and a[3] > 0]
+        if border_state:
+            areas = [inspection_rectangle(a, border_state, exclusion=True) for a in areas]
+        holes = openings.get(group.get("name"))
+        excluded.extend(_layer_rectangles([(areas, holes)]) if holes else areas)
+    return excluded
 
 
 def care_rectangles(test, *, apply_border=False):
@@ -80,7 +208,9 @@ def care_rectangles(test, *, apply_border=False):
     wafer = state.get("coordinate_space") == "wafer"
     if wafer and not state.get("groups"):
         return [[0.0, 0.0, 1.0, 1.0]], []
-    for group in state.get("groups") or []:
+    groups = state.get("groups") or []
+    excluded.extend(page_break_exclusions(groups, border_state=state if apply_border else None))
+    for group in groups:
         if not group.get("enabled", True) or "Page Break" in group.get("kind", ""):
             continue
         skip = excluded_group(group)
@@ -89,7 +219,7 @@ def care_rectangles(test, *, apply_border=False):
                 if wafer and wafer_care_area(area) <= 0:
                     continue
                 if skip or "DCA" in area[4:]:
-                    excluded.append(area[:4])
+                    excluded.append(inspection_rectangle(area, state, exclusion=True) if apply_border else area[:4])
                 else:
                     care.append(inspection_rectangle(area, state) if apply_border else area[:4])
     return care, excluded
@@ -348,6 +478,12 @@ def die_coverage(care, excluded):
 
 
 def _layers_coverage(layers, rectangle_area):
+    return sum((rectangle_area(rect) for rect in _layer_rectangles(layers)), 0.0)
+
+
+def _layer_rectangles(layers, *, intersect=False):
+    """Sweep the union or intersection of layers after per-layer exclusions."""
+    combine = all if intersect else any
     events = []
     for index, (care, excluded) in enumerate(layers):
         for mask, rectangles in enumerate((care, excluded)):
@@ -355,18 +491,17 @@ def _layers_coverage(layers, rectangle_area):
                 key = index, mask
                 events.extend(((x, 1, y, y+h, key), (x+w, -1, y, y+h, key)))
     if not events:
-        return 0.0
+        return
     events.sort()
     active = {}
     left = events[0][0]
-    total = 0.0
     for right, delta, top, bottom, mask in events:
         if right > left and active:
             counts = [[0, 0] for _ in layers]
             previous = 0
             for (y, (index, excluded_band)), change in sorted(active.items()):
-                if y > previous and any(care and not excluded for care, excluded in counts):
-                    total += rectangle_area((left, previous, right-left, y-previous))
+                if y > previous and combine(care and not excluded for care, excluded in counts):
+                    yield [left, previous, right-left, y-previous]
                 counts[index][excluded_band] += change
                 previous = y
         for key, step in (((top, mask), delta), ((bottom, mask), -delta)):
@@ -374,7 +509,6 @@ def _layers_coverage(layers, rectangle_area):
             if not active[key]:
                 del active[key]
         left = right
-    return total
 
 
 def inspection_geometry(layout, tests):

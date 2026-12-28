@@ -1,5 +1,7 @@
 """Test-local rules for NanoPoint care areas, shared by setup and inspection."""
 
+from copy import deepcopy
+from datetime import datetime
 import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -10,6 +12,7 @@ from .die_grid import excluded_group
 NP_DESIGN = "NP Design Care Area"
 NP_IMAGE = "NP Image Care Area"
 DESIGN_MODES = ("Random", "Mixed")
+NPCA_SUFFIXES = (".rlf", ".mcarlf", ".rdf")
 
 
 def _entire_die(group):
@@ -31,8 +34,9 @@ def nanopoint_care_issue(mode, groups, *, adding=None):
         return ""
     if NP_DESIGN in kinds and mode not in DESIGN_MODES:
         return "NP Design Care Area requires a defined Random or Mixed Mode test."
-    if not any(_entire_die(g) or (adding == NP_IMAGE and g.get("name") == "Entire Die")
-               for g in groups):
+    if adding == NP_IMAGE and (not mode or mode == "No Test"):
+        return "Define the current test before importing NP Image Care Areas."
+    if not any(_entire_die(g) for g in groups):
         return "Define the Entire Die Care Area Group before importing NanoPoint Care Areas."
     if NP_DESIGN in kinds and not any(
         g.get("enabled", True) and not excluded_group(g) and g.get("pda_care_area") and g.get("areas")
@@ -67,10 +71,18 @@ def _xml_design_files(root):
 
 def read_rlf(path):
     """Read simulator JSON/XML RLF exports, indexed by inspection step and CAG."""
+    return read_npca(path)["steps"]
+
+
+def read_npca(path):
+    """Capture a self-contained file record so recipes work without the original export."""
+    path = Path(path).resolve()
     try:
-        text = Path(path).read_text(encoding="utf-8-sig").lstrip()
+        text = path.read_text(encoding="utf-8-sig").lstrip()
         if text.startswith("<"):
-            files = list(_xml_design_files(ET.fromstring(text)))
+            root = ET.fromstring(text)
+            data = root.attrib
+            files = list(_xml_design_files(root))
         else:
             data = json.loads(text)
             if not isinstance(data, dict):
@@ -115,4 +127,60 @@ def read_rlf(path):
                         or not rect[2] or not rect[3] or rect[0] + rect[2] > 1 or rect[1] + rect[3] > 1):
                     raise ValueError(f"Invalid normalized rectangle in {name}.")
                 group["areas"].append(rect)
-    return result
+    return {
+        "path": str(path), "device": str(data.get("device") or "").strip(),
+        "version": str(data.get("version") or ""), "name": str(data.get("name") or path.stem),
+        "modified": datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+        "steps": result, "step": next(iter(result)), "registration_source": "Manual",
+        "registration": None,
+    }
+
+
+def legacy_npca_files(tests):
+    """Recover the imported subset from pre-catalog recipes without accessing external paths."""
+    records = {}
+    for test in tests:
+        for group in (test.get("care_areas") or {}).get("groups", []):
+            path = group.get("source")
+            if group.get("kind") != NP_DESIGN or not path or Path(path).suffix.lower() not in NPCA_SUFFIXES:
+                continue
+            step = group.get("inspection_step") or "Current Step"
+            if path not in records:
+                records[path] = {
+                    "path": path, "device": "", "version": "", "modified": "",
+                    "name": Path(path).stem, "steps": {}, "step": step,
+                    "registration_source": "Manual", "registration": deepcopy(group.get("registration")),
+                }
+            record = records[path]
+            entries = record["steps"].setdefault(step, {})
+            entries.setdefault(group["name"], {key: deepcopy(group[key]) for key in
+                               ("areas", "design_mappings", "cag_code") if key in group})
+            entries[group["name"]].setdefault("areas", [])
+            # Conflicting per-group registrations in old recipes stay independent.
+            if group.get("registration") == record["registration"]:
+                group["npca_path"] = path
+                group["registration_source"] = "Manual"
+    return list(records.values())
+
+
+def sync_npca_groups(groups, files):
+    """Update linked CAGs after registration changes. Keep imported geometry on detach."""
+    records = {item["path"]: item for item in files}
+    changed = False
+    for group in groups:
+        if not group.get("npca_path"):
+            continue
+        record = records.get(group["npca_path"])
+        if record is None:
+            group.pop("npca_path")
+            changed = True
+            continue
+        registration = record["registration"]
+        source = record["registration_source"]
+        if group.get("registration") == registration and group.get("registration_source") == source:
+            continue
+        group.update(registration=deepcopy(registration), registration_source=source,
+                     registered=bool(registration), verified=False,
+                     status="Needs verification" if registration else "Needs registration and verification")
+        changed = True
+    return changed

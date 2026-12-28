@@ -48,6 +48,7 @@ from ...qt_compat import (
 )
 from ...recipe_store import HISTORY_COLUMNS, HISTORY_NOTICE, RecipeStore, history_rows
 from ...widgets import ClassicButton
+from ..care_area_components import check_die_size, die_size_um, recipe_die_size_um
 from ..run_control.models import maximum_tests_in_recipe
 from ..wafer_post_processing import validate_wpp
 from .save_inspection_dialog import SaveInspectionDialog
@@ -1243,6 +1244,16 @@ class InsertComponentDialog(QDialog):
                     if care.get("groups") and care.get("coordinate_space", "die") != ("wafer" if blank else "die"):
                         self.table.item(row, 2).setText("Care Area wafer type mismatch")
                         continue
+                    if care.get("groups") and not blank:
+                        try:
+                            target = recipe_die_size_um(updated, tests[index] if index < len(tests) else None)
+                            if check_die_size(die_size_um(care), target):
+                                care["die_size_um"] = list(target)
+                        except ValueError as error:
+                            status = self.table.item(row, 2)
+                            status.setText(str(error))
+                            status.setToolTip(str(error))
+                            continue
                     care.pop("setup_review_defects", None)
                     care.pop("setup_review_filtered", None)
                     if _reset_imported_care_checks(care, bundle, updated) and key == "test":

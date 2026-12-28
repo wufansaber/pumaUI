@@ -217,6 +217,19 @@ def search_variants(template):
     ]
 
 
+def image_care_group(template, name, threshold, previous=None):
+    """Build the same group for automatic creation and explicit POI import."""
+    variants = search_variants(template)
+    areas = [list(site["area"]) for site in template.get("poi_sites", [])
+             if site.get("variant", "Original") in variants]
+    group = dict(previous or dict(enabled=True, show=True, cag_code=0, threshold=threshold))
+    group.update(name=name, kind="NP Image Care Area", npi_template=template["name"],
+                 target_id=template["target_id"], cag_id=template["cag_id"],
+                 npi_source_id=template.get("source_defect_id", template["name"]),
+                 status="OK", requires_rescan=False, registered=True, verified=True, areas=areas)
+    return group
+
+
 def template_id(template, variant="Original"):
     suffix = {"Original": "", "Horizontal": "-X", "Vertical": "-Y", "Both": "-XY"}[variant]
     return f"{template['target_id']}{suffix}"

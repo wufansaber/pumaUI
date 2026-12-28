@@ -15,6 +15,8 @@ from puma_ui.modules.inspection_tests.nanopoint import (
     NanoPointImageTemplatesDialog, validate_nanopoint_state,
 )
 from puma_ui.modules.inspection_tests.nanopoint_search import patch_images, search_template
+from puma_ui.modules.inspection_tests.np_image_import import NPImageCareAreaSelectionDialog, read_image_groups
+from puma_ui.modules.nanopoint_design import NP_DESIGN, NP_IMAGE
 from puma_ui.modules.run_control import default_run_setup, generate_inspection_result
 
 
@@ -468,6 +470,134 @@ class NanoPointSearchTests(unittest.TestCase):
         self.assertEqual(recipe["defect_data"], source)
         self.assertNotIn("poi_lot", test["nano_point_templates"])
         self.assertTrue(test["care_areas"]["groups"][0]["requires_rescan"])
+
+    def test_explicit_image_cag_import_uses_only_selected_search_sites(self):
+        setup, templates = self.open_page()
+        templates.state.update(defect_source="demo", marked_defects=[dict(id=3, marked=True), dict(id=4, marked=True)])
+        templates._import_marked()
+        templates._grab_images()
+        templates.auto_ca.setChecked(False)
+        templates._search_poi()
+        templates._finish()
+        test = setup.tests[0]
+        before = deepcopy(test)
+        setup._care_areas()
+        page = setup.care_area_page
+        page._entire_die()
+        self.assertFalse(page.state["groups"][0].get("pda_care_area"))
+
+        def choose(dialog):
+            self.assertEqual(dialog.windowTitle(), "NP Image Care Area Selection")
+            self.assertEqual(dialog.groups.rowCount(), 2)
+            dialog.toggle_button.click()
+            self.assertEqual(len(dialog.selected_groups()), 2)
+            dialog.groups.item(0, 2).setCheckState(Qt.Unchecked)
+            dialog.ok_button.click()
+            return dialog.result()
+
+        action = next(a for a in page.group_buttons["Import"].menu().actions() if a.text() == NP_IMAGE)
+        with patch.object(NPImageCareAreaSelectionDialog, "exec", choose):
+            action.trigger()
+        self.assertEqual(test, before)
+        group = page.state["groups"][1]
+        selected = test["nano_point_templates"]["templates"][1]
+        self.assertEqual(group["areas"], [s["area"] for s in selected["poi_sites"]])
+        self.assertEqual(group["cag_id"], selected["cag_id"])
+        self.assertEqual(group["kind"], NP_IMAGE)
+        self.assertEqual(int(page.groups.item(1, 6).text()), len(group["areas"]))
+        self.assertFalse(page.group_buttons["Register"].isEnabled())
+        self.assertFalse(page.more_actions["Verify Group"].isEnabled())
+        self.assertFalse(page.more_actions["Apply Offset"].isEnabled())
+        self.assertIn("coexist", page._import_issue(NP_DESIGN))
+        again = NPImageCareAreaSelectionDialog(page)
+        self.assertFalse(again.groups.item(1, 2).flags() & Qt.ItemIsUserCheckable)
+        again.reject()
+        page.groups.item(1, 0).setText("Bridge sites")
+        page.finish_button.click()
+        state = test["nano_point_templates"]
+        self.assertFalse(state["auto_create_ca"])
+        self.assertEqual(selected["linked_care_area"], "Bridge sites")
+        self.assertEqual(state["tbi_run_recipe"]["templates"][1]["linked_care_area"], "Bridge sites")
+        self.assertFalse(state["tbi_run_recipe"]["templates"][0]["group_created"])
+        test["light_trained"] = True
+        setup._nanopoint_templates()
+        self.assertEqual(setup.nanopoint_page.table.item(1, 8).text(), "Bridge sites")
+        setup.nanopoint_page._finish()
+        self.assertEqual([g["name"] for g in test["care_areas"]["groups"]], ["Entire Die", "Bridge sites"])
+        self.warning.assert_not_called()
+
+    def test_image_cag_import_gates_and_cancel(self):
+        setup, templates = self.open_page()
+        templates.reject()
+        setup._care_areas()
+        page = setup.care_area_page
+        page._import_group(NP_IMAGE)
+        self.assertIn("Entire Die", self.warning.call_args.args[-1])
+        page._entire_die()
+        page.state["groups"][0]["areas"] = [[0, 0, .2, .2]]
+        self.assertIn("Entire Die", page._import_issue(NP_IMAGE))
+        page.state["groups"][0]["areas"] = [[0, 0, 1, 1]]
+        page.test_mode = "No Test"
+        self.assertIn("Define", page._import_issue(NP_IMAGE))
+        page.test_mode = "Array"
+        self.assertFalse(page._import_issue(NP_IMAGE))
+        page.update_access("Load the wafer.", False)
+        self.assertIn("align", page._import_issue(NP_IMAGE))
+        page.update_access("", True)
+        before = deepcopy(page.state)
+        with patch.object(NPImageCareAreaSelectionDialog, "exec", return_value=QDialog.Rejected):
+            page._import_group(NP_IMAGE)
+        self.assertEqual(page.state, before)
+        page._append_group(NP_DESIGN)
+        page.state["groups"][-1].update(enabled=False, show=False)
+        self.assertIn("coexist", page._import_issue(NP_IMAGE))
+
+    def test_image_components_require_real_geometry_and_matching_device(self):
+        path = self.root / "image.xml"
+        path.write_text('<Groups device="X"><CAG name="A" step="Metal" code="12">'
+                        '<Area x="0.1" y="0.2" width="0.3" height="0.1"/></CAG></Groups>')
+        entry, = read_image_groups(path, "X", "R1")["Metal"]
+        self.assertEqual(entry["areas"], [[.1, .2, .3, .1]])
+        self.assertEqual(entry["cag_code"], 12)
+        with self.assertRaisesRegex(ValueError, "device"):
+            read_image_groups(path, "Y", "R1")
+        path = self.root / "image.json"
+        for entry in (dict(name="Site"), dict(name="Site", areas=[[.9, 0, .3, .1]]),
+                      dict(name="Site", kind=NP_DESIGN, areas=[[0, 0, .2, .2]])):
+            path.write_text(json.dumps({"groups": [entry]}))
+            with self.assertRaises(ValueError):
+                read_image_groups(path, "X", "R1")
+
+    def test_image_component_step_selection_and_draft_rollback(self):
+        setup, templates = self.open_page()
+        templates.reject()
+        setup._care_areas()
+        page = setup.care_area_page
+        page._entire_die()
+        original = deepcopy(setup.tests[0])
+        path = self.root / "image.json"
+        areas = [[.1, .2, .02, .03], [.4, .5, .02, .03]]
+        path.write_text(json.dumps({"inspection_steps": {
+            "Step A": [{"name": "A", "areas": areas[:1]}],
+            "Step B": {"groups": [{"name": "B", "areas": areas, "cag_code": 7}]},
+        }}))
+
+        def select(dialog):
+            self.assertFalse(dialog.ok_button.isEnabled())
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_button.click()
+            dialog.step.setCurrentText("Step B")
+            dialog.ok_button.click()
+            return dialog.result()
+
+        with patch.object(NPImageCareAreaSelectionDialog, "exec", select):
+            page._import_group(NP_IMAGE)
+        group = page.state["groups"][-1]
+        self.assertEqual((group["name"], group["cag_code"], group["inspection_step"]), ("B", 7, "Step B"))
+        self.assertEqual(group["areas"], areas)
+        page.reject()
+        self.assertEqual(setup.tests[0], original)
+        self.warning.assert_not_called()
 
     def search(self, multiple=False):
         setup, page = self.open_page()

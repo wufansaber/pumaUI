@@ -91,6 +91,21 @@ class SubmenuArrow(QWidget):
         painter.end()
 
 
+class NavigationPanel(QFrame):
+    """Left command column shared by Setup and its embedded workflows."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("navigationPanel")
+        self.setFixedWidth(148)
+        self.setStyleSheet(
+            "QFrame#navigationPanel { background: #cfcbc2; border-right: 2px solid #77746c; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 14, 6, 12)
+        layout.setSpacing(8)
+
+
 class SubmenuButtonRow(QWidget):
     """Keeps every navigation button the same size, with the arrow at the lower right."""
 

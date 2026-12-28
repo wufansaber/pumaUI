@@ -8,6 +8,7 @@ MIN_DIE_UM = 1500
 MAX_DIE_UM = 41000
 MIN_EDGE_UM = 2000
 COPY_FILL_MIN_GAP_UM = 1.0  # Simulator fallback when the machine has no configured spacing.
+CARE_AREA_DIE_TOLERANCE_UM = 1.0  # Simulator choice per axis. The manual gives no numeric limit.
 
 
 @dataclass(frozen=True)

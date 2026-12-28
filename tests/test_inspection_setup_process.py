@@ -25,7 +25,7 @@ from puma_ui.modules.run_control.models import (
 )
 from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMenu, QMessageBox, QTreeWidget, Qt
 from puma_ui.recipe_store import RecipeStore
-from manual_ui_helpers import QTest
+from manual_ui_helpers import QTest, click, process_events, visible_button
 
 
 class InspectionSetupProcessTests(unittest.TestCase):
@@ -59,8 +59,10 @@ class InspectionSetupProcessTests(unittest.TestCase):
         page._care_areas()
         self.assertIsInstance(page.care_area_page, CareAreasDialog)
         entire(page.care_area_page)
-        with patch.object(LightTrainingDialog, "exec", train):
-            page._light_training()
+        page._light_training()
+        self.assertIs(page.pages.currentWidget(), page.light_training_page)
+        train(page.light_training_page)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
         page._sample_plan()
         self.assertIs(page.pages.currentWidget(), page.sample_plan_page)
         page.sample_plan_page._finish()
@@ -70,6 +72,140 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.assertEqual(test["validation_errors"], [])
         self.assertEqual(test["status"], "Valid")
         return test
+
+    def test_light_training_overview_route_and_back_use_existing_tests_workspace(self):
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.hide)
+        window._set_current_recipe(dict(self.store.new_recipe(), wafer_properties={"type": "Blank"}))
+        window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=False)
+        window.show()
+        page = window._navigate_to("tests")
+        page._add_test()
+        before = deepcopy(page.tests)
+        self.assertIs(window._navigate_to("test_light_level"), page)
+        light = page.light_training_page
+        self.assertIs(light.window(), window)
+        self.assertFalse(window.copy_test_action.isEnabled())
+        click(light.auto_light_button)
+        click(light.histogram_button)
+        histogram = light.child_page
+        self.assertIs(histogram.window(), window)
+        click(visible_button(histogram, "Sample Plan"))
+        self.assertIs(histogram.child_page.window(), window)
+        for parent in (histogram, light, page):
+            click(window.back_button)
+            self.assertTrue(parent.isVisible())
+            self.assertIs(parent.pages.currentWidget(), page.summary_page if parent is page else parent.main_page)
+        self.assertEqual(before, page.tests)
+        self.assertTrue(window.copy_test_action.isEnabled())
+
+    def test_light_training_subpages_commit_only_on_end(self):
+        test = default_test(1)
+        test["care_areas"]["groups"] = [dict(name="Die", kind="CA", areas=[[0, 0, 1, 1]])]
+        page = TestsSetupDialog([test])
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.close)
+        page.show()
+        process_events()
+        before = deepcopy(page.tests)
+        click(page.module_buttons["Light Training"])
+        light = page.light_training_page
+
+        def open_step(button):
+            click(button)
+            child = light.child_page
+            self.assertIs(child.window(), page)
+            self.assertIs(light.pages.currentWidget(), child)
+            self.assertIsNone(QApplication.activeModalWidget())
+            return child
+
+        click(visible_button(light, "Legend"))
+        self.assertIn("Noise Box", light.instructions.text())
+        options = open_step(light.advanced_button)
+        options.high_endpoint.setValue(1200)
+        click(visible_button(options, "Cancel"))
+        self.assertNotEqual(light.state["high_endpoint"], 1200)
+        wizard = open_step(light.focus_wizard_button)
+        click(wizard.apply_button)
+        self.assertTrue(light.state["focus_trained"])
+        plan = open_step(light.sample_plan_button)
+        plan.canvas.selected.clear()
+        click(visible_button(plan, "Finish"))
+        self.assertIn("at least one", plan.instructions.text())
+        click(visible_button(plan, "Cancel"))
+        click(light.auto_light_button)
+        histogram = open_step(light.histogram_button)
+        histogram.levels[0].setValue(19.5)
+        click(visible_button(histogram, "Finish"))
+        click(light.finish_button)
+        self.assertEqual(before, page.tests)
+        click(light.end_button)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        self.assertEqual(page.tests[0]["channels"][0]["light_level"], 19.5)
+
+    def test_manual_light_level_training_rejects_page_break_and_requires_end(self):
+        care = dict(groups=[
+            dict(name="Array", kind="ACA", areas=[[.1, .1, .8, .8]]),
+            dict(name="Band", kind="Vertical Page Break", parent="Array", areas=[[.4, .1, .05, .8]]),
+        ])
+        light = LightTrainingDialog(care_areas=care, die_size_um=(1000, 2000))
+        self.addCleanup(light.deleteLater)
+        light.show()
+        process_events()
+        click(visible_button(light, "Light Level Training"))
+        self.assertFalse(light.auto_light_button.isVisible())
+        self.assertFalse(visible_button(light, "Histogram").isEnabled())
+        self.assertFalse(light.train_button.isEnabled())
+        light._stage_moved((.35, .3))
+        click(light.mark_button)
+        self.assertIn("lower-right", light.stage_prompt.text())
+        light.move_pad.step.setCurrentText("100 μm")
+        click(light.move_pad.arrow_buttons[(1, 1)])
+        click(light.mark_button)
+        click(light.train_button)
+        self.assertIn("Page Break", light.instructions.text())
+        self.assertFalse(light.finish_button.isEnabled())
+        light._stage_moved((.2, .3))
+        click(light.mark_button)
+        light.joystick_timer.nudge(1, 1)
+        click(light.mark_button)
+        self.assertEqual([item.value() for item in light.noise_controls], [200, 600, 300, 700])
+        click(light.train_button)
+        self.assertTrue(light.finish_button.isEnabled())
+        click(visible_button(light, "Histogram"))
+        self.assertIs(light.child_page.window(), light)
+        light.reject()
+        click(light.finish_button)
+        self.assertIsNone(light.result_state)
+        click(light.end_button)
+        self.assertTrue(light.result_state["trained"])
+        self.assertFalse(light.joystick_timer.isActive())
+
+    def test_manual_pilo_fourier_guidance_and_cancel_preserve_original(self):
+        test = default_test(1)
+        test["care_areas"]["groups"] = [dict(name="Array", kind="CA", areas=[[0, 0, 1, 1]])]
+        page = TestsSetupDialog([test])
+        self.addCleanup(page.deleteLater)
+        page.show()
+        process_events()
+        before = deepcopy(page.tests)
+        page._light_training()
+        light = page.light_training_page
+        click(light.light_level_button)
+        light._box_drawn([.2, .2, .1, .05])
+        click(light.train_button)
+        self.assertIn("Fourier Filter Training", light.instructions.text())
+        self.assertFalse(light.finish_button.isEnabled())
+        click(light.advanced_button)
+        light.child_page.algorithm.setCurrentText("Legacy Light Training")
+        click(visible_button(light, "OK"))
+        click(light.train_button)
+        click(light.finish_button)
+        click(visible_button(light, "Cancel"))
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        self.assertEqual(before, page.tests)
 
     def test_blank_setup_uses_wafer_diameter_without_fake_alignment(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
@@ -120,8 +256,10 @@ class InspectionSetupProcessTests(unittest.TestCase):
             dialog._end()
             return dialog.result()
 
-        with patch.object(LightTrainingDialog, "exec", train):
-            page._light_training()
+        page._light_training()
+        self.assertIs(page.pages.currentWidget(), page.light_training_page)
+        train(page.light_training_page)
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
         page._finish()
         test = page.result_tests[0]
         self.assertEqual(test["validation_errors"], [])

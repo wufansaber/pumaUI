@@ -193,6 +193,7 @@ from .widgets import (
     DieCornerMap,
     EmptyScrollTrack,
     FullscreenWindowAdapter,
+    NavigationPanel,
     OverviewWaferMap,
     SectionBox,
     StatusDot,
@@ -1873,7 +1874,7 @@ class PumaMainWindow(QMainWindow):
                 lambda: self.open_tests_setup(initial_module="fourier_filter"),
             ),
             "test_light_level": (
-                "Light Level", "tests",
+                "Light Training", "tests",
                 lambda: self.open_tests_setup(initial_module="light_level"),
             ),
             "test_sensitivity": (
@@ -1903,7 +1904,7 @@ class PumaMainWindow(QMainWindow):
         }
 
     def _navigate_to(self, route_key: str, *, record: bool = True):
-        if route_key in ("test_sample_plan", "test_fourier_filter", "test_care_areas"):
+        if route_key in ("test_sample_plan", "test_fourier_filter", "test_care_areas", "test_light_level"):
             return self.open_tests_setup(initial_module=route_key.removeprefix("test_"))
         if route_key == "select_inspection":
             return self.open_inspection_recipe()
@@ -2059,8 +2060,10 @@ class PumaMainWindow(QMainWindow):
                 route_key = "test_fourier_filter"
             elif route_key == "tests" and getattr(page, "care_area_page", None) is not None:
                 route_key = "test_care_areas"
+            elif route_key == "tests" and getattr(page, "light_training_page", None) is not None:
+                route_key = "test_light_level"
             if hasattr(self, "left_navigation"):
-                self.left_navigation.setVisible(route_key not in {"home", "run_commands", "test_care_areas"})
+                self.left_navigation.setVisible(route_key not in {"home", "run_commands", "test_care_areas", "test_light_level"})
             self._sync_test_edit_actions(route_key)
         self.home_button.setChecked(route_key == "home")
         self._rebuild_breadcrumb(route_key)
@@ -2164,7 +2167,7 @@ class PumaMainWindow(QMainWindow):
     def _close_active_test_editor(self):
         page = self.workspace_stack.currentWidget()
         if isinstance(page, TestsSetupDialog):
-            editor = page.fourier_page or page.sample_plan_page or page.care_area_page
+            editor = page.light_training_page or page.fourier_page or page.sample_plan_page or page.care_area_page
             if editor is not None:
                 editor.reject()
                 return True
@@ -2635,19 +2638,8 @@ class PumaMainWindow(QMainWindow):
         self.configure_recipe_overview()
 
     def _left_navigation(self) -> QWidget:
-        panel = QFrame()
-        panel.setFixedWidth(148)
-        panel.setStyleSheet(
-            """
-            QFrame {
-                background: #cfcbc2;
-                border-right: 2px solid #77746c;
-            }
-            """
-        )
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 14, 6, 12)
-        layout.setSpacing(8)
+        panel = NavigationPanel()
+        layout = panel.layout()
 
         items = [
             ("Select\nInspection", False, True, "select_inspection", "Select an inspection recipe file."),
@@ -4468,7 +4460,11 @@ class PumaMainWindow(QMainWindow):
         updated = deepcopy(self.current_recipe)
         updated.setdefault("gds2ca_components", []).append(deepcopy(dialog.result_component))
         if updated.get("tests"):
-            updated = apply_component_to_recipe(updated, dialog.result_component)
+            try:
+                updated = apply_component_to_recipe(updated, dialog.result_component)
+            except ValueError as error:
+                QMessageBox.warning(self, "Import GDS2CA Component", str(error))
+                return
         updated["dirty"] = True
         self._set_current_recipe(updated, message="GDS2CA Care Area component generated and imported; save required")
 
@@ -5058,7 +5054,7 @@ class PumaMainWindow(QMainWindow):
             if issue:
                 self.statusBar().showMessage(issue)
                 return False
-        if initial_module in ("sample_plan", "fourier_filter", "care_areas"):
+        if initial_module in ("sample_plan", "fourier_filter", "care_areas", "light_level"):
             # The overview and the Tests menu share one set of pending test edits.
             page = self._navigate_to("tests")
             if isinstance(page, TestsSetupDialog):
@@ -5071,6 +5067,8 @@ class PumaMainWindow(QMainWindow):
                     page._fourier_training()
                 elif initial_module == "care_areas":
                     page._care_areas()
+                elif initial_module == "light_level":
+                    page._light_training()
                 else:
                     page._sample_plan()
             return page
@@ -5091,6 +5089,9 @@ class PumaMainWindow(QMainWindow):
         development_wafer_ready = development_context["wafer_aligned"]
         dialog = TestsSetupDialog(
             self.current_recipe.get("tests", []),
+            npca_files=self.current_recipe.get("npca_files"),
+            recipe_device=self.current_recipe.get("device", ""),
+            design_registration=self.current_recipe.get("dbb"),
             maximum_tests=maximum_tests_in_recipe(self.recipe_store),
             maximum_classifiers=maximum_nef_classifiers(self.recipe_store),
             fill_min_gap_um=minimum_fill_gap_um(self.recipe_store),
@@ -5120,7 +5121,6 @@ class PumaMainWindow(QMainWindow):
         if initial_module is None:
             dialog.on_edit_state_changed = self._sync_test_edit_actions
         route_key = {
-            "light_level": "test_light_level",
             "sensitivity": "test_sensitivity",
             "defect_filters": "test_defect_filters",
         }.get(initial_module, "tests")
@@ -5161,6 +5161,8 @@ class PumaMainWindow(QMainWindow):
         if dialog.result_tests is not None:
             previous_tests = self.current_recipe.get("tests", [])
             self.current_recipe["tests"] = dialog.result_tests
+            if getattr(dialog, "has_npca_catalog", False):
+                self.current_recipe["npca_files"] = deepcopy(dialog.npca_files)
             self._sync_poi_attachment(self.current_recipe, previous_tests, dialog.current_test)
             plan = self.current_recipe.get("lot_plan")
             if plan and hasattr(dialog, "original_names") and (dialog.changed or previous_tests != dialog.result_tests):
