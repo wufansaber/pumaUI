@@ -75,6 +75,66 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.assertEqual(test["status"], "Valid")
         return test
 
+    def test_run_single_die_in_test_summary_survives_recipe_reload(self):
+        recipe = self.store.new_recipe()
+        tests = [default_test(i) for i in range(1, 4)]
+        tests[1]["mode"] = "No Test"
+        tests[2]["care_areas"]["groups"] = [
+            dict(name="Array", kind="CA", threshold="R1", enabled=True, areas=[[.1, .1, .5, .5]])
+        ]
+        page = TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True, wafer_geometry_defined=True)
+        self.addCleanup(page.deleteLater)
+        page.show()
+        page.test_filter.setCurrentIndex(1)
+        page.result_test.setCurrentIndex(1)
+        self.assertEqual(page.current_test, 2)
+        scrollbar = page.matrix.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+        click(page.module_buttons["Sensitivity\nSetup"])
+        click(page.sensitivity_buttons["sdi"])
+        editor = page.sensitivity_editor
+        click(editor.table.cellWidget(editor.rows["Array"], 1))
+        click(editor.measure_button)
+        click(visible_button(editor, "Finish"))
+        row = page.matrix.currentRow()
+        self.assertEqual(page.matrix.item(row, 0).text(), "Run Single Die Inspection")
+        self.assertEqual(page.matrix.currentColumn(), 2)
+        box = page.matrix.cellWidget(row, 2).findChild(QCheckBox)
+        self.assertTrue(page.matrix.viewport().rect().contains(page.matrix.cellWidget(row, 2).geometry().center()))
+        self.assertFalse(box.isChecked())
+        self.assertIn("Run Single Die Inspection", page.workflow_hint.text())
+        measured = deepcopy(page.tests[2]["segmentation"]["sdi"])
+        settings = deepcopy(page.tests[2]["sensitivity"])
+        self.assertTrue(measured["measured"])
+        QTest.mouseClick(box, Qt.LeftButton)
+        self.assertIn("SDI is on", page.workflow_hint.text())
+        self.assertEqual([test["run_single_die"] for test in page.tests], [False, False, True])
+        page.close_sensitivity_menu()
+        page._finish()
+        recipe["tests"] = page.result_tests
+        saved = self.store.save_recipe(recipe)
+        restored = RecipeStore(self.path).get_recipe(saved["id"])
+        again = TestsSetupDialog(restored["tests"])
+        self.addCleanup(again.deleteLater)
+        box = again.matrix.cellWidget(row, 3).findChild(QCheckBox)
+        self.assertTrue(box.isChecked())
+        box.click()
+        self.assertFalse(again.tests[2]["run_single_die"])
+        self.assertEqual(again.tests[2]["segmentation"]["sdi"], measured)
+        self.assertEqual(again.tests[2]["sensitivity"], settings)
+
+    def test_summary_warns_if_sdi_is_enabled_before_measurement(self):
+        page = TestsSetupDialog([default_test(1)])
+        self.addCleanup(page.deleteLater)
+        box = next(b for b in page.matrix.findChildren(QCheckBox)
+                   if b.accessibleName() == "Test 1 Run Single Die Inspection")
+        box.click()
+        self.assertIn("Measure Cell Size", page.workflow_hint.text())
+        issue = "Single Die Inspection cell size is not measured"
+        self.assertIn(issue, validate_test(page.tests[0]))
+        box.click()
+        self.assertNotIn(issue, validate_test(page.tests[0]))
+
     def test_retrain_requires_live_wafer_even_when_offline_setup_is_complete(self):
         context = dict(wafer_loaded=True, wafer_aligned=True, stage_ready=False)
         page = TestsSetupDialog([default_test(1)], wafer_context_provider=lambda: context)

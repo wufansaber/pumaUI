@@ -232,7 +232,8 @@ def _segment(test):
             for settings in segments.values():
                 settings["Threshold"] = region["threshold"]
     if test["run_single_die"]:
-        primary = test["sensitivity"]["single_die_inspection"]["primary"]
+        # The demo's measured ACA belongs to the array region R2.
+        primary = test["sensitivity"]["regions"]["R2"]["single_die_inspection"]["primary"]
         primary["run_sdi"] = True
         for channel in primary["channels"]:
             for segment in channel["segments"]:

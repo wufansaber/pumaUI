@@ -7,6 +7,7 @@ from io import StringIO
 from math import isfinite
 from pathlib import Path
 
+from .sdi_parameters import CHANNELS, MASKS, SDIParameterPanel, SDI_FUSION_NAMES, SegmentHeader
 from .segment_map import (
     OWN, TYPES, SegmentMap, configure_sources, effective_channel, source_error, source_index,
     validate_segmentation_regions,
@@ -17,6 +18,7 @@ from ...qt_compat import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QEvent,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -27,8 +29,10 @@ from ...qt_compat import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTabWidget,
+    QToolButton,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
@@ -93,7 +97,6 @@ FUSION_FLAVOR_NAMES = [
     "Channel 2 + Channel 3",
     "Channel 1 + Channel 2 + Channel 3",
 ]
-SDI_FUSION_NAMES = ["CF12", "CF13", "CF23", "CF123"]
 
 
 def _fusion_base_algorithm(name: str) -> str:
@@ -116,8 +119,8 @@ def _default_sdi_mode() -> dict:
         "fusion": {
             name: {
                 "segments": [
-                    {"threshold": 20.0, "enabled": False, "mask": "Ch1"},
-                    {"threshold": 20.0, "enabled": False, "mask": "Ch1"},
+                    {"threshold": 200.0, "enabled": False, "mask": "Ch" + name[2]}
+                    for _ in range(2)
                 ]
             }
             for name in SDI_FUSION_NAMES
@@ -161,6 +164,7 @@ def _algorithm_defaults(name: str) -> dict:
 
 def default_sensitivity_state(region_names=None) -> dict:
     names = list(region_names or ["Default"])
+    sdi = {name: {key: _default_sdi_mode() for key in ("primary", "secondary")} for name in names}
     return {
         "regions": {
             name: {
@@ -169,6 +173,7 @@ def default_sensitivity_state(region_names=None) -> dict:
                     for algorithm in ALGORITHM_PARAMETERS
                 },
                 "enable_remap": False,
+                "single_die_inspection": sdi[name],
             }
             for name in names
         },
@@ -224,10 +229,8 @@ def default_sensitivity_state(region_names=None) -> dict:
             "side_ratio": 1.0,
             "top_ratio": 1.0,
         },
-        "single_die_inspection": {
-            "primary": _default_sdi_mode(),
-            "secondary": _default_sdi_mode(),
-        },
+        # Compatibility for callers that edit the first region through the old API.
+        "single_die_inspection": sdi[names[0]],
     }
 
 
@@ -248,6 +251,8 @@ def remap_sensitivity_region(parameters, old_name, new_name):
                 for name, values in settings.items()
                 if name != new_name and (name != old_name or new_name is not None)
             }
+    if sensitivity.get("regions"):
+        _sync_first_sdi(sensitivity)
     if old_name in vnc.get("regions", []):
         vnc["regions"] = [
             new_name if name == old_name else name for name in vnc["regions"]
@@ -372,7 +377,25 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
     runtime_alignment.setdefault("collect_vo_sensitive_data", 0)
     result.setdefault("post_filter", "None")
     result.setdefault("dark_defect_factor", 1.0)
-    stored_sdi = result.setdefault("single_die_inspection", {})
+    # Older recipes have one test-wide SDI configuration. Clone it for each
+    # existing region so that editing a region never mutates its neighbors.
+    legacy = result.get("single_die_inspection") or {}
+    supplied = state.get("regions") if isinstance(state, dict) else None
+    old_format = not any("single_die_inspection" in region for region in (supplied or {}).values())
+    for region in result["regions"].values():
+        region["single_die_inspection"] = _normalize_sdi(
+            legacy if old_format else region.get("single_die_inspection") or {})
+    _sync_first_sdi(result)
+    return result
+
+
+def _sync_first_sdi(state):
+    first = next(iter(state["regions"].values()))
+    if "single_die_inspection" in first:
+        state["single_die_inspection"] = first["single_die_inspection"]
+
+
+def _normalize_sdi(stored_sdi):
     normalized_sdi = {}
     for mode_name in ("primary", "secondary"):
         default_mode = _default_sdi_mode()
@@ -398,8 +421,7 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
                             deepcopy(supplied_segment)
                         )
         normalized_sdi[mode_name] = mode
-    result["single_die_inspection"] = normalized_sdi
-    return result
+    return normalized_sdi
 
 
 def serialize_sensitivity_state(state):
@@ -558,8 +580,21 @@ def validate_sensitivity(state: dict) -> list[str]:
         errors.append("RTA+ MaxYInitShift must be 0 or 1")
     if state.get("post_filter") not in POSTFILTERS:
         errors.append("Invalid global Post Filter")
-    valid_masks = {"Ch1", "Ch2", "Ch3", "Ch1+Ch2", "Ch1+Ch3", "Ch2+Ch3"}
-    for mode_name, mode in state.get("single_die_inspection", {}).items():
+    for name, region in state["regions"].items():
+        prefix = f"{name}: " if len(state["regions"]) > 1 else ""
+        errors.extend(prefix + message for message in _sdi_errors(region["single_die_inspection"]))
+    try:
+        dark_factor = float(state.get("dark_defect_factor", 1.0))
+    except (TypeError, ValueError):
+        dark_factor = -1.0
+    if not isfinite(dark_factor) or dark_factor <= 0:
+        errors.append("Dark Defect Factor must be finite and greater than 0")
+    return errors
+
+
+def _sdi_errors(modes):
+    errors = []
+    for mode_name, mode in modes.items():
         label = "Primary SDI" if mode_name == "primary" else "Secondary SDI"
         direct_segments = [
             segment
@@ -583,14 +618,8 @@ def validate_sensitivity(state: dict) -> list[str]:
             if not isfinite(threshold) or threshold < 0:
                 errors.append(f"{label} Threshold must be finite and nonnegative")
                 break
-        if any(segment.get("mask") not in valid_masks for segment in fusion_segments):
+        if any(segment.get("mask") not in MASKS for segment in fusion_segments):
             errors.append(f"{label} contains an invalid Segment Mask")
-    try:
-        dark_factor = float(state.get("dark_defect_factor", 1.0))
-    except (TypeError, ValueError):
-        dark_factor = -1.0
-    if not isfinite(dark_factor) or dark_factor <= 0:
-        errors.append("Dark Defect Factor must be finite and greater than 0")
     return errors
 
 
@@ -1210,13 +1239,27 @@ class SensitivityDialog(QDialog):
         algorithm_scroll.setWidgetResizable(True)
         algorithm_content = QWidget()
         algorithm_layout = QVBoxLayout(algorithm_content)
-        algorithm_layout.setContentsMargins(6, 6, 6, 6)
+        algorithm_layout.setContentsMargins(5, 3, 5, 4)
+        algorithm_layout.setSpacing(3)
         algorithm_layout.addLayout(self.algorithm_selectors)
-        algorithm_layout.addLayout(self.algorithm_tools)
-        algorithm_layout.addLayout(self.parameter_tools)
+        self.matrix_toggle = QToolButton()
+        self.matrix_toggle.setText("Channel / Segment Algorithm Parameters")
+        self.matrix_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.matrix_toggle.setCheckable(True)
+        self.matrix_toggle.setAutoRaise(True)
+        self.region_options.insertWidget(0, self.matrix_toggle)
         algorithm_layout.addLayout(self.region_options)
-        algorithm_layout.addWidget(self._algorithm_check_panel())
-        algorithm_layout.addWidget(self._algorithm_matrix_panel())
+        checks = self._algorithm_check_panel()
+        matrix = self._algorithm_matrix_panel()
+        algorithm_layout.addWidget(checks)
+        algorithm_layout.addWidget(matrix)
+        self.matrix_toggle.toggled.connect(checks.setVisible)
+        self.matrix_toggle.toggled.connect(matrix.setVisible)
+        self.matrix_toggle.toggled.connect(
+            lambda expanded: self.matrix_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow))
+        self.matrix_toggle.setChecked(True)
+        self.algorithm_scroll = algorithm_scroll
+        algorithm_scroll.installEventFilter(self)
         self.parameter_summary = QLabel()
         self.parameter_summary.setWordWrap(True)
         self.parameter_summary.setVisible(False)
@@ -1229,11 +1272,14 @@ class SensitivityDialog(QDialog):
         algorithm_layout.addWidget(self.table, 1)
         self.sdi_panels = {}
         self.sdi_tables = {}
+        self.sdi_fusion_tables = {}
         self.sdi_run_checks = {}
         algorithm_layout.addWidget(self._single_die_panel("primary", "Single Die Inspection"))
         algorithm_layout.addWidget(
             self._single_die_panel("secondary", "Secondary Single Die Inspection")
         )
+        algorithm_layout.addLayout(self.algorithm_tools)
+        algorithm_layout.addLayout(self.parameter_tools)
         lower = QHBoxLayout()
         self.global_parameters_panel = self._advanced_panel()
         lower.addWidget(self.global_parameters_panel)
@@ -1246,6 +1292,7 @@ class SensitivityDialog(QDialog):
         root.addWidget(self.tabs, 1)
         footer = QHBoxLayout()
         self.validation = QLabel()
+        self.validation.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         footer.addWidget(self.validation, 1)
         finish = QPushButton("OK")
         finish.clicked.connect(self._finish)
@@ -1259,10 +1306,19 @@ class SensitivityDialog(QDialog):
         self._refresh_fx_version()
         self._sync_region_buttons()
 
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "algorithm_scroll", None) and event.type() == QEvent.Show:
+            # Only choose the initial expansion. Keep the user's choice on tab switches.
+            watched.removeEventFilter(self)
+            self.matrix_toggle.setChecked(watched.height() >= 630)
+        return super().eventFilter(watched, event)
+
     def _algorithm_check_panel(self):
         panel = QFrame()
         panel.setFrameStyle(QFrame.Panel | QFrame.Sunken)
         layout = QGridLayout(panel)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(2)
         self.algorithm_checks = {}
         row = 0
         for group_name, algorithms in ALGORITHM_GROUPS.items():
@@ -1276,7 +1332,6 @@ class SensitivityDialog(QDialog):
                 )
                 self.algorithm_checks[algorithm] = check
                 layout.addWidget(check, row, column)
-            layout.setColumnStretch(len(algorithms) + 1, 1)
             row += 1
         return panel
 
@@ -1284,56 +1339,24 @@ class SensitivityDialog(QDialog):
         panel = QFrame()
         panel.setFrameStyle(QFrame.Panel | QFrame.Sunken)
         layout = QVBoxLayout(panel)
-        heading = QHBoxLayout()
-        title = QLabel("Channel / Segment Algorithm Parameters")
-        title.setStyleSheet("font-weight: bold;")
-        heading.addWidget(title)
-        heading.addStretch(1)
-        heading.addWidget(QLabel("Selection supports direct cell editing and Copy/Paste."))
-        layout.addLayout(heading)
+        layout.setContentsMargins(1, 1, 1, 1)
         self.algorithm_matrix = QTableWidget()
+        self.algorithm_matrix.setHorizontalHeader(SegmentHeader(CHANNELS, self.algorithm_matrix, sensitivity=True))
         self.algorithm_matrix.verticalHeader().setVisible(False)
-        self.algorithm_matrix.setMinimumHeight(205)
+        self.algorithm_matrix.verticalHeader().setMinimumSectionSize(20)
+        self.algorithm_matrix.verticalHeader().setDefaultSectionSize(21)
+        self.algorithm_matrix.setFixedHeight(168)
+        self.algorithm_matrix.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
         self.algorithm_matrix.itemChanged.connect(self._algorithm_matrix_changed)
         layout.addWidget(self.algorithm_matrix)
         return panel
 
     def _single_die_panel(self, mode_name, title):
-        panel = QFrame()
-        panel.setFrameStyle(QFrame.Panel | QFrame.Sunken)
-        layout = QVBoxLayout(panel)
-        header = QHBoxLayout()
-        label = QLabel(title)
-        label.setStyleSheet("font-weight: bold;")
-        header.addWidget(label)
-        run_sdi = QCheckBox("Run SDI")
-        run_cf_sdi = QCheckBox("Run CF SDI")
-        run_sdi.toggled.connect(
-            lambda checked, mode=mode_name: self._set_sdi_run(mode, "run_sdi", checked)
-        )
-        run_cf_sdi.toggled.connect(
-            lambda checked, mode=mode_name: self._set_sdi_run(mode, "run_cf_sdi", checked)
-        )
-        header.addWidget(run_sdi)
-        header.addWidget(run_cf_sdi)
-        header.addStretch(1)
-        layout.addLayout(header)
-        table = QTableWidget(3, 15)
-        table.setHorizontalHeaderLabels(
-            ["Parameter"]
-            + [f"Ch{channel} Seg{segment}" for channel in range(1, 4) for segment in range(2)]
-            + [f"{flavor} Seg{segment}" for flavor in SDI_FUSION_NAMES for segment in range(2)]
-        )
-        table.setVerticalHeaderLabels(["Threshold", "Run / Enable", "Segment Mask"])
-        table.setMinimumHeight(142)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        table.itemChanged.connect(
-            lambda item, mode=mode_name: self._sdi_table_changed(mode, item)
-        )
-        layout.addWidget(table)
+        panel = SDIParameterPanel(title, lambda change: self._edit_sdi(mode_name, change))
         self.sdi_panels[mode_name] = panel
-        self.sdi_tables[mode_name] = table
-        self.sdi_run_checks[mode_name] = (run_sdi, run_cf_sdi)
+        self.sdi_tables[mode_name] = panel.direct
+        self.sdi_fusion_tables[mode_name] = panel.fusion
+        self.sdi_run_checks[mode_name] = (panel.run_sdi, panel.run_cf_sdi)
         return panel
 
     def _populate_algorithm_matrix(self):
@@ -1348,7 +1371,7 @@ class SensitivityDialog(QDialog):
         headers = (
             ["Algorithm Parameter"]
             + [f"Channel {channel} {object_name}" for channel in range(1, 4) for object_name in PARAMETER_OBJECTS]
-            + ["Channel Fusion Sens"]
+            + ["Fusion\nSens"]
         )
         self.algorithm_matrix.blockSignals(True)
         self.algorithm_matrix.clear()
@@ -1398,7 +1421,12 @@ class SensitivityDialog(QDialog):
             fusion_run.setText("--")
             fusion_run.setFlags(Qt.ItemIsEnabled)
         self.algorithm_matrix.setItem(run_row, 10, fusion_run)
-        self.algorithm_matrix.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        header = self.algorithm_matrix.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.Fixed)
+        header.setFixedHeight(39)
+        self.algorithm_matrix.setColumnWidth(0, 148)
+        self.algorithm_matrix.setStyleSheet("QHeaderView::section { padding: 0px; }")
         self.algorithm_matrix.blockSignals(False)
 
     def _algorithm_matrix_changed(self, item):
@@ -1471,86 +1499,20 @@ class SensitivityDialog(QDialog):
         self._populate()
 
     def _populate_sdi_panels(self):
-        if not hasattr(self, "sdi_tables"):
+        if not self.state["regions"]:
             return
-        self._loading = True
-        for mode_name, table in self.sdi_tables.items():
-            mode = self.state["single_die_inspection"][mode_name]
-            run_sdi, run_cf_sdi = self.sdi_run_checks[mode_name]
-            for control, checked in ((run_sdi, mode["run_sdi"]), (run_cf_sdi, mode["run_cf_sdi"])):
-                control.blockSignals(True)
-                control.setChecked(bool(checked))
-                control.blockSignals(False)
-            table.blockSignals(True)
-            table.setItem(0, 0, QTableWidgetItem("Threshold"))
-            table.setItem(1, 0, QTableWidgetItem("Run / Enable"))
-            table.setItem(2, 0, QTableWidgetItem("Segment Mask"))
-            for column in range(1, 7):
-                channel_index = (column - 1) // 2
-                segment_index = (column - 1) % 2
-                segment = mode["channels"][channel_index]["segments"][segment_index]
-                table.setItem(0, column, QTableWidgetItem(f"{float(segment['threshold']):g}"))
-                run_item = QTableWidgetItem("")
-                run_item.setCheckState(Qt.Checked if segment.get("run") else Qt.Unchecked)
-                table.setItem(1, column, run_item)
-                unavailable = QTableWidgetItem("--")
-                unavailable.setFlags(Qt.ItemIsEnabled)
-                table.setItem(2, column, unavailable)
-            for column in range(7, 15):
-                flavor_index = (column - 7) // 2
-                segment_index = (column - 7) % 2
-                flavor = mode["fusion"][SDI_FUSION_NAMES[flavor_index]]["segments"][segment_index]
-                table.setItem(0, column, QTableWidgetItem(f"{float(flavor['threshold']):g}"))
-                enabled_item = QTableWidgetItem("")
-                enabled_item.setCheckState(Qt.Checked if flavor.get("enabled") else Qt.Unchecked)
-                table.setItem(1, column, enabled_item)
-                mask = QComboBox()
-                mask.addItems(["Ch1", "Ch2", "Ch3", "Ch1+Ch2", "Ch1+Ch3", "Ch2+Ch3"])
-                mask.setCurrentText(flavor.get("mask", "Ch1"))
-                mask.currentTextChanged.connect(
-                    lambda value, mode_key=mode_name, f_index=flavor_index, s_index=segment_index:
-                    self._set_sdi_mask(mode_key, f_index, s_index, value)
-                )
-                table.setCellWidget(2, column, mask)
-            table.blockSignals(False)
-        self._loading = False
+        modes = self.state["regions"][self._selected_region()]["single_die_inspection"]
+        for key, panel in self.sdi_panels.items():
+            all_modes = [r["single_die_inspection"][key] for r in self.state["regions"].values()]
+            panel.display(modes[key], all_modes if self._all_regions_selected else [])
 
-    def _set_sdi_run(self, mode_name, key, checked):
+    def _edit_sdi(self, mode, change):
         if self._loading:
             return
-        self.state["single_die_inspection"][mode_name][key] = bool(checked)
-        self.changed = True
-        self._refresh_validation()
-
-    def _set_sdi_mask(self, mode_name, flavor_index, segment_index, value):
-        if self._loading:
-            return
-        flavor_name = SDI_FUSION_NAMES[flavor_index]
-        self.state["single_die_inspection"][mode_name]["fusion"][flavor_name]["segments"][segment_index]["mask"] = value
-        self.changed = True
-
-    def _sdi_table_changed(self, mode_name, item):
-        if self._loading or item.column() == 0 or item.row() > 1:
-            return
-        mode = self.state["single_die_inspection"][mode_name]
-        if item.column() <= 6:
-            channel_index = (item.column() - 1) // 2
-            segment_index = (item.column() - 1) % 2
-            target = mode["channels"][channel_index]["segments"][segment_index]
-            key = "threshold" if item.row() == 0 else "run"
-        else:
-            flavor_index = (item.column() - 7) // 2
-            segment_index = (item.column() - 7) % 2
-            target = mode["fusion"][SDI_FUSION_NAMES[flavor_index]]["segments"][segment_index]
-            key = "threshold" if item.row() == 0 else "enabled"
-        if item.row() == 0:
-            try:
-                target[key] = float(item.text())
-            except ValueError:
-                self._populate_sdi_panels()
-                return
-        else:
-            target[key] = item.checkState() == Qt.Checked
+        regions = self.state["regions"]
+        names = regions if self._all_regions_selected else [self._selected_region()]
+        for name in names:
+            change(regions[name]["single_die_inspection"][mode])
         self.changed = True
         self._refresh_validation()
 
@@ -2008,16 +1970,19 @@ class SensitivityDialog(QDialog):
             self._populate_segmentation_table()
             self._sync_algorithm_checks()
             self._populate_algorithm_matrix()
+            self._populate_sdi_panels()
             self._sync_region_buttons()
 
     def _select_all_regions(self):
         self._all_regions_selected = True
         self._sync_region_buttons()
+        self._populate_sdi_panels()
 
     def _select_region(self, name):
         self._all_regions_selected = False
         self.region_selector.setCurrentText(name)
         self._sync_region_buttons()
+        self._populate_sdi_panels()
 
     def _sync_region_buttons(self):
         if not hasattr(self, "region_buttons"):
@@ -2061,6 +2026,7 @@ class SensitivityDialog(QDialog):
             )
         else:
             self.state["regions"][name] = deepcopy(self.region_clipboard)
+        _sync_first_sdi(self.state)
         self.changed = True
         self._populate()
         self._populate_segmentation_table()
@@ -2468,6 +2434,7 @@ class SensitivityDialog(QDialog):
 
     def _refresh_validation(self):
         errors = validate_sensitivity(self.state)
+        self.validation.setToolTip("\n".join(errors))
         if errors:
             self.validation.setText(" | ".join(errors))
             self.validation.setStyleSheet("color: #a82929;")

@@ -378,6 +378,10 @@ def _selected_fourier_errors(test):
     return errors or [f"Fourier Filter training does not cover channel {i}" for i in sorted(selected - available)]
 
 
+def _sdi_measured(test: dict) -> bool:
+    return bool(((test.get("segmentation") or {}).get("sdi") or {}).get("measured"))
+
+
 def validate_test(test: dict, *, maximum_classifiers=5) -> list[str]:
     if test.get("mode") == "No Test":
         return ["test is not defined"]
@@ -424,7 +428,7 @@ def validate_test(test: dict, *, maximum_classifiers=5) -> list[str]:
         )
     errors.extend(validate_segmentation_regions((test.get("segmentation") or {}).get("regions")))
     errors.extend(validate_sensitivity(test.get("sensitivity") or default_sensitivity_state()))
-    if test.get("run_single_die") and not test.get("segmentation", {}).get("sdi", {}).get("measured"):
+    if test.get("run_single_die") and not _sdi_measured(test):
         errors.append("Single Die Inspection cell size is not measured")
     if test.get("run_nef"):
         nef_state = normalize_nef_state(test.get("nef"))
@@ -1213,6 +1217,9 @@ class TestsSetupDialog(QDialog):
             row.setContentsMargins(0, 0, 0, 0)
             box = QCheckBox()
             box.setChecked(bool(value))
+            if key == "run_single_die":
+                box.setAccessibleName(f"Test {test_index + 1} Run Single Die Inspection")
+                wrapper.setToolTip("Run SDI for this test. Clearing the box keeps the measurements and settings.")
             if key == "run_nef" and not any(c["enabled"] for c in test["nef"]["classifiers"]) and not value:
                 box.setEnabled(False)
                 wrapper.setToolTip("Attach and enable a classifier first.")
@@ -1468,6 +1475,8 @@ class TestsSetupDialog(QDialog):
             state["trained"] = False
             self.tests[index]["light_training"] = state
         self._mark_incomplete(index)
+        if key == "run_single_die" and index == self.current_test:
+            self._show_sdi_hint()
         if key in {"pixel_size", "incidence_angle"}:
             if index == self.current_test:
                 self._populate_channels()
@@ -2619,6 +2628,16 @@ class TestsSetupDialog(QDialog):
             return "Click Rotate Wafer to match the test orientation."
         return ""
 
+    def _show_sdi_hint(self):
+        test = self.tests[self.current_test]
+        if not test["run_single_die"]:
+            hint = "SDI is off. Check Run Single Die Inspection in Test Summary to enable it."
+        elif not _sdi_measured(test):
+            hint = "SDI is on. Select Care Areas and click Measure Cell Size in Sensitivity Setup > Single Die Inspection."
+        else:
+            hint = "SDI is on. End Tests and save the inspection recipe to keep this setting."
+        self.workflow_hint.setText(f"Test {self.current_test + 1}: {hint}")
+
     def _sdi_issue(self, test):
         if test.get("mode") == "No Test":
             return "Select a defined test."
@@ -2713,7 +2732,16 @@ class TestsSetupDialog(QDialog):
                     self._set_segmentation(test, state)
                     self._mark_incomplete(self.current_test)
             self._refresh_sensitivity_buttons()
-            self.sensitivity_buttons[action].setFocus()
+            if action == "sdi" and result == QDialog.Accepted and self.current_test in self.visible_indexes:
+                # Measurement and recipe enablement are separate operator decisions.
+                row = next(i for i, (_, key, _) in enumerate(self.PARAMETER_ROWS) if key == "run_single_die")
+                column = self.visible_indexes.index(self.current_test) + 1
+                self.matrix.setCurrentCell(row, column)
+                self.matrix.scrollToItem(self.matrix.item(row, column), QAbstractItemView.PositionAtCenter)
+                self.matrix.cellWidget(row, column).findChild(QCheckBox).setFocus()
+                self._show_sdi_hint()
+            else:
+                self.sensitivity_buttons[action].setFocus()
 
         self.sensitivity_editor = editor
         self._sensitivity_action = action
