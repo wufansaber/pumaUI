@@ -8,16 +8,16 @@ from ...qt_compat import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QEvent,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QListWidget,
+    QIcon, QTimer, QPixmap, QSize, QSizePolicy, QSplitter,
     QMessageBox,
     QPainter,
     QPen,
-    QProgressBar,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -27,7 +27,18 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...simulation_imaging import paint_simulated_die
+from .sdi import SingleDieInspectionDialog, SDISensitivityDialog, SDIPreview, SDIImageBoxDialog
+from .segmentation_grab import SegmentationImageGrabDialog, load_site_images, _toolbar, _tool
+from .care_areas import GROUP_COLORS as CARE_COLORS, care_area_command_icon, care_area_hand_icon
+from .segment_map import (
+    OWN, SegmentMap, SegmentProfile, configure_sources, effective_channel, source_error,
+    source_index, valid_groups, validate_segmentation_regions,
+)
+from .segment_plot import SegmentationPlot, position_label
+from .segmentation_view import (
+    ContributingImages, LABELS, TYPES, SiteImageView, TypeSelector, region_masks,
+    channel_tabs, site_mask, toolbar_action, zoom_controls,
+)
 
 
 def default_segmentation_state() -> dict:
@@ -49,68 +60,10 @@ def normalized_segmentation_state(state: dict | None) -> dict:
     return result
 
 
-def validate_segmentation_regions(regions) -> list[str]:
-    errors = []
-    for region_name, region in (regions or {}).items():
-        channels = list(region.get("channels") or [])
-        active_types = {
-            channel.get("type", "Off")
-            for channel in channels
-            if channel.get("type", "Off") != "Off"
-        }
-        if len(active_types) > 1:
-            errors.append(f"{region_name}: all enabled channels must use one Segmentation Type")
-        for channel_index, channel in enumerate(channels, start=1):
-            segmentation_type = channel.get("type", "Off")
-            breaks = list(channel.get("breaks") or [])
-            if segmentation_type == "Off" and breaks:
-                errors.append(f"{region_name} Channel {channel_index}: Off channels cannot contain breaks")
-                continue
-            if segmentation_type == "Median Based Segmentation":
-                invalid_axes = [item for item in breaks if item.get("axis") != "Histogram"]
-            elif segmentation_type in {
-                "Projection Based Segmentation",
-                "Median-Edge Based Segmentation",
-            }:
-                invalid_axes = [item for item in breaks if item.get("axis") not in {"X", "Y"}]
-            else:
-                invalid_axes = []
-            if invalid_axes:
-                errors.append(
-                    f"{region_name} Channel {channel_index}: break type does not match Segmentation Type"
-                )
-            group_ids = sorted({int(item.get("group", 0)) for item in breaks})
-            if group_ids and group_ids != list(range(group_ids[-1] + 1)):
-                errors.append(
-                    f"{region_name} Channel {channel_index}: Segment Group IDs must be consecutive from 0"
-                )
-            source = channel.get("source", "Own Channel")
-            if source == "Own Channel":
-                continue
-            if segmentation_type not in {
-                "Projection Based Segmentation",
-                "Median-Edge Based Segmentation",
-            }:
-                errors.append(
-                    f"{region_name} Channel {channel_index}: cross-channel segmentation requires PBS or MEBS"
-                )
-                continue
-            try:
-                source_index = int(str(source).rsplit(" ", 1)[-1]) - 1
-                source_channel = channels[source_index]
-            except (IndexError, TypeError, ValueError):
-                errors.append(f"{region_name} Channel {channel_index}: invalid source channel")
-                continue
-            if source_channel.get("type", "Off") == "Off" or not source_channel.get("breaks"):
-                errors.append(
-                    f"{region_name} Channel {channel_index}: source channel has no segmentation grid"
-                )
-    return errors
-
-
 class SegmentationDialog(QDialog):
-    def __init__(self, state=None, care_groups=None, wafer_ready=True, parent=None):
+    def __init__(self, state=None, care_groups=None, wafer_ready=True, parent=None, *, images_root=None):
         super().__init__(parent)
+        self.images_root = images_root
         self.state = normalized_segmentation_state(state)
         self.care_groups = deepcopy(care_groups or [])
         self.wafer_ready = bool(wafer_ready)
@@ -179,19 +132,23 @@ class SegmentationDialog(QDialog):
                 "Load and align the patterned wafer before grabbing segmentation images.",
             )
             return
-        dialog = SegmentationImageGrabDialog(self.state["sites"], self)
+        dialog = SegmentationImageGrabDialog(
+            self.state["sites"], self, care_state={"groups": self.care_groups}, images_root=self.images_root
+        )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
+        if result == QDialog.Accepted and (dialog.captured or dialog.result_sites != self.state["sites"]):
             self.state["sites"] = dialog.result_sites
             self.state["valid"] = False
             self.changed = True
             self._refresh()
 
     def _setup(self):
-        if not any(site.get("grabbed") for site in self.state["sites"]):
+        if not any(load_site_images(site, self.images_root) for site in self.state["sites"]):
             QMessageBox.warning(self, "Segmentation Setup", "Grab at least one segmentation image first.")
             return
-        dialog = SegmentationSetupDialog(self.state["regions"], self.care_groups, self)
+        dialog = SegmentationSetupDialog(
+            self.state["regions"], self.care_groups, self, sites=self.state["sites"], images_root=self.images_root
+        )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
             self.state["regions"] = dialog.result_regions
@@ -211,7 +168,7 @@ class SegmentationDialog(QDialog):
                 "Load and align the patterned wafer in the test orientation before SDI setup.",
             )
             return
-        dialog = SingleDieInspectionDialog(self.state["sdi"], self.care_groups, self)
+        dialog = SingleDieInspectionDialog(self.state["sdi"], self.care_groups, self, regions=self.state["regions"])
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
             self.state["sdi"] = dialog.result_state
@@ -219,7 +176,7 @@ class SegmentationDialog(QDialog):
             self._refresh()
 
     def _refresh(self):
-        grabbed = sum(bool(site.get("grabbed")) for site in self.state["sites"])
+        grabbed = sum(bool(load_site_images(site, self.images_root)) for site in self.state["sites"])
         configured = sum(
             any(channel.get("type", "Off") != "Off" for channel in region.get("channels", []))
             for region in self.state["regions"].values()
@@ -264,232 +221,8 @@ class SegmentationSummary(QWidget):
             painter.end()
 
 
-class SegmentationImageGrabDialog(QDialog):
-    def __init__(self, sites, parent=None):
-        super().__init__(parent)
-        self.result_sites = deepcopy(sites or [])
-        self.current_position = [0.50, 0.50]
-        self.setWindowTitle("Segmentation Image Grab")
-        self.resize(1040, 650)
-        root = QVBoxLayout(self)
-        panes = QHBoxLayout()
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Mark Sites"))
-        self.canvas = SiteCanvas(self.result_sites, self._position_changed)
-        left.addWidget(self.canvas, 1)
-        instructions = QHBoxLayout()
-        mark = QPushButton("Mark New Site")
-        mark.clicked.connect(self._mark)
-        modify = QPushButton("Modify Site")
-        modify.clicked.connect(self._modify)
-        delete = QPushButton("Delete")
-        delete.clicked.connect(self._delete)
-        instructions.addWidget(mark)
-        instructions.addWidget(modify)
-        instructions.addWidget(delete)
-        left.addLayout(instructions)
-        panes.addLayout(left, 3)
-        right = QVBoxLayout()
-        right.addWidget(QLabel("Selected Sites"))
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Site", "X", "Y", "Images"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.itemSelectionChanged.connect(self._refresh_image_summary)
-        right.addWidget(self.table, 1)
-        right.addWidget(QLabel("Images"))
-        image_tools = QHBoxLayout()
-        self.image_channel = QComboBox()
-        self.image_channel.addItems(["Channel 1", "Channel 2", "Channel 3", "All Channels"])
-        self.image_channel.currentTextChanged.connect(self._refresh_image_summary)
-        self.image_mode = QComboBox()
-        self.image_mode.addItems(["Raw", "Segmented", "Overlay", "Blink"])
-        self.image_mode.currentTextChanged.connect(self._refresh_image_summary)
-        previous = QPushButton("Previous")
-        previous.clicked.connect(lambda: self._navigate_site(-1))
-        next_site = QPushButton("Next")
-        next_site.clicked.connect(lambda: self._navigate_site(1))
-        self.measure = QPushButton("Measure")
-        self.measure.setCheckable(True)
-        self.measure.toggled.connect(self._refresh_image_summary)
-        self.show_overlay = QCheckBox("Show Overlay")
-        self.show_overlay.setChecked(True)
-        self.show_overlay.toggled.connect(self._refresh_image_summary)
-        for widget in (
-            self.image_channel, self.image_mode, previous, next_site,
-            self.measure, self.show_overlay,
-        ):
-            image_tools.addWidget(widget)
-        right.addLayout(image_tools)
-        self.images = QLabel("Unavailable")
-        self.images.setFrameStyle(QFrame.Panel | QFrame.Sunken)
-        self.images.setMinimumHeight(180)
-        self.images.setAlignment(Qt.AlignCenter)
-        right.addWidget(self.images)
-        zoom_row = QHBoxLayout()
-        zoom_row.addWidget(QLabel("Zoom"))
-        self.image_zoom = QSlider(Qt.Horizontal)
-        self.image_zoom.setRange(50, 400)
-        self.image_zoom.setValue(100)
-        self.image_zoom.valueChanged.connect(self._refresh_image_summary)
-        zoom_row.addWidget(self.image_zoom, 1)
-        fit = QPushButton("Fit")
-        fit.clicked.connect(lambda: self.image_zoom.setValue(100))
-        zoom_row.addWidget(fit)
-        right.addLayout(zoom_row)
-        panes.addLayout(right, 2)
-        root.addLayout(panes, 1)
-        footer = QHBoxLayout()
-        self.grab_mode = QComboBox()
-        self.grab_mode.addItems(["Grab Missing Images", "Re-Grab all Images"])
-        footer.addWidget(self.grab_mode)
-        grab = QPushButton("Grab Images")
-        grab.clicked.connect(self._grab)
-        footer.addWidget(grab)
-        self.progress = QProgressBar()
-        footer.addWidget(self.progress, 1)
-        abort = QPushButton("Abort")
-        abort.clicked.connect(lambda: self.progress.setValue(0))
-        footer.addWidget(abort)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        footer.addWidget(finish)
-        footer.addWidget(cancel)
-        root.addLayout(footer)
-        self._refresh()
-
-    def _navigate_site(self, offset):
-        if not self.result_sites:
-            return
-        row = self.table.currentRow()
-        row = 0 if row < 0 else (row + int(offset)) % len(self.result_sites)
-        self.table.selectRow(row)
-        self._refresh_image_summary()
-
-    def _refresh_image_summary(self, *_args):
-        grabbed = sum(bool(site.get("grabbed")) for site in self.result_sites)
-        row = self.table.currentRow()
-        site = row + 1 if row >= 0 else "-"
-        measurement = " | Distance 0.00 um" if self.measure.isChecked() else ""
-        overlay = "On" if self.show_overlay.isChecked() else "Off"
-        self.images.setText(
-            f"{grabbed} site image set(s) available | Site {site}\n"
-            f"{self.image_channel.currentText()} | {self.image_mode.currentText()} | "
-            f"Zoom {self.image_zoom.value()}% | Overlay {overlay}{measurement}"
-        )
-
-    def _position_changed(self, position):
-        self.current_position = list(position)
-
-    def _mark(self):
-        self.result_sites.append(
-            {"x": self.current_position[0], "y": self.current_position[1], "grabbed": False}
-        )
-        self._refresh()
-
-    def _modify(self):
-        row = self.table.currentRow()
-        if row >= 0:
-            self.result_sites[row].update(
-                {"x": self.current_position[0], "y": self.current_position[1], "grabbed": False}
-            )
-            self._refresh()
-
-    def _delete(self):
-        row = self.table.currentRow()
-        if row >= 0:
-            self.result_sites.pop(row)
-            self._refresh()
-
-    def _grab(self):
-        if not self.result_sites:
-            QMessageBox.warning(self, "Segmentation Image Grab", "Mark at least one site first.")
-            return
-        regrab = self.grab_mode.currentIndex() == 1
-        targets = [site for site in self.result_sites if regrab or not site.get("grabbed")]
-        for index, site in enumerate(targets):
-            site["grabbed"] = True
-            site["image_id"] = f"SEG-{self.result_sites.index(site) + 1:03d}"
-            self.progress.setValue(int((index + 1) / max(1, len(targets)) * 100))
-        self._refresh()
-
-    def _finish(self):
-        if not self.result_sites:
-            QMessageBox.warning(
-                self,
-                "Segmentation Image Grab",
-                "Mark at least one site before clicking Finish.",
-            )
-            return
-        missing = [site for site in self.result_sites if not site.get("grabbed")]
-        if missing:
-            QMessageBox.warning(
-                self,
-                "Segmentation Image Grab",
-                "Grab images for every selected site before clicking Finish.",
-            )
-            return
-        self.accept()
-
-    def _refresh(self):
-        self.table.setRowCount(len(self.result_sites))
-        for row, site in enumerate(self.result_sites):
-            self.table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
-            self.table.setItem(row, 1, QTableWidgetItem(f"{site['x']:.4f}"))
-            self.table.setItem(row, 2, QTableWidgetItem(f"{site['y']:.4f}"))
-            self.table.setItem(row, 3, QTableWidgetItem("Available" if site.get("grabbed") else "Unavailable"))
-        if self.result_sites and self.table.currentRow() < 0:
-            self.table.selectRow(0)
-        self._refresh_image_summary()
-        self.canvas.sites = self.result_sites
-        self.canvas.update()
-
-
-class SiteCanvas(QWidget):
-    def __init__(self, sites, on_position, parent=None):
-        super().__init__(parent)
-        self.sites = sites
-        self.on_position = on_position
-        self.position = (0.50, 0.50)
-        self.setMinimumSize(480, 460)
-
-    def mousePressEvent(self, event):
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        self.position = (
-            max(0.0, min(1.0, pos.x() / max(1, self.width()))),
-            max(0.0, min(1.0, pos.y() / max(1, self.height()))),
-        )
-        self.on_position(self.position)
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        try:
-            painter.fillRect(self.rect(), QColor("#6b8088"))
-            painter.setPen(QPen(QColor("#8ea0a6"), 1))
-            for offset in range(0, self.width(), 24):
-                painter.drawLine(offset, 0, offset, self.height())
-            for offset in range(0, self.height(), 24):
-                painter.drawLine(0, offset, self.width(), offset)
-            for index, site in enumerate(self.sites):
-                x = int(site["x"] * self.width())
-                y = int(site["y"] * self.height())
-                painter.setPen(QPen(QColor("#ffdf00"), 2))
-                painter.drawLine(x - 8, y, x + 8, y)
-                painter.drawLine(x, y - 8, x, y + 8)
-                painter.drawText(x + 10, y + 4, str(index + 1))
-            x = int(self.position[0] * self.width())
-            y = int(self.position[1] * self.height())
-            painter.setPen(QPen(QColor("#ff3030"), 2))
-            painter.drawLine(x - 12, y, x + 12, y)
-            painter.drawLine(x, y - 12, x, y + 12)
-        finally:
-            painter.end()
-
-
 class SegmentationSetupDialog(QDialog):
-    def __init__(self, regions, care_groups, parent=None):
+    def __init__(self, regions, care_groups, parent=None, *, sites=None, images_root=None, care_state=None):
         super().__init__(parent)
         self.result_regions = deepcopy(regions or {})
         self.care_groups = care_groups or []
@@ -498,120 +231,391 @@ class SegmentationSetupDialog(QDialog):
         self.break_clipboard = None
         self._loading = False
         self.setWindowTitle("Segmentation Setup")
-        self.resize(1120, 690)
-        root = QHBoxLayout(self)
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Select Region"))
-        self.region_list = QListWidget()
-        names = [group.get("name", f"Region {index + 1}") for index, group in enumerate(self.care_groups)]
-        if not names:
-            names = ["Default"]
-        self.region_list.addItems(names)
-        self.region_list.currentTextChanged.connect(self._region_changed)
-        left.addWidget(self.region_list, 1)
-        root.addLayout(left, 1)
-        center = QVBoxLayout()
-        center.addWidget(QLabel("Image View / Segmentation Map"))
-        self.plot = SegmentationPlot()
-        center.addWidget(self.plot, 1)
-        root.addLayout(center, 4)
+        self.resize(1150, 720)
+        self.names = [g.get("name", f"Region {i+1}") for i, g in enumerate(self.care_groups)] or ["Default"]
+        self.masks = region_masks(care_state, self.names)
+        self.captures = []
+        for number, site in enumerate(sites or [], 1):
+            images = load_site_images(site, images_root)
+            if images:
+                self.captures.append((number, site, images))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(3, 3, 3, 3)
+        root.setSpacing(3)
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        root.addWidget(split, 1)
+        split.addWidget(self._region_panel())
+        right = QWidget()
+        work = QVBoxLayout(right)
+        work.setContentsMargins(0, 0, 0, 0)
+        work.setSpacing(1)
+        self.channel = channel_tabs()
+        self.channel.currentChanged.connect(self._channel_changed)
+        work.addWidget(self.channel, 0, Qt.AlignHCenter)
+        work.addWidget(self._image_panel(), 4)
+        work.addWidget(self._map_panel(), 4)
+        split.addWidget(right)
+        split.setSizes([315, 835])
+        footer = QHBoxLayout()
+        footer.addStretch()
+        for text, action in (("Finish", self._finish), ("Cancel", self.reject)):
+            button = QPushButton(care_area_command_icon(text), text)
+            button.setMinimumSize(130, 30)
+            button.setIconSize(QSize(20, 20))
+            button.clicked.connect(action)
+            footer.addWidget(button)
+        footer.addStretch()
+        root.addLayout(footer)
+        self.region_list.selectRow(0)
+
+    def _region_panel(self):
+        left = QSplitter(Qt.Vertical)
+        left.setMinimumWidth(225)
+        left.setChildrenCollapsible(False)
+        panel, layout = self._panel()
+        bar, tools = _toolbar("Select Region")
+        tools.addStretch()
+        layout.addWidget(bar)
+        table = self.region_list = QTableWidget(len(self.names), 2)
+        table.setHorizontalHeaderLabels(["Name", "Status"])
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setSelectionMode(QTableWidget.SingleSelection)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(23)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for i, name in enumerate(self.names):
+            icon = QPixmap(12, 14)
+            icon.fill(QColor(CARE_COLORS[i % len(CARE_COLORS)]))
+            table.setItem(i, 0, QTableWidgetItem(QIcon(icon), name))
+            table.setItem(i, 1, QTableWidgetItem())
+            self._status(i)
+        table.currentCellChanged.connect(lambda row, *_: self._region_changed(self.names[row]) if row >= 0 else None)
+        layout.addWidget(table)
+        left.addWidget(panel)
+        panel, layout = self._panel()
+        bar, tools = _toolbar("Contributing Images")
+        self.thumbnail_zoom = zoom_controls(tools, "Contributing Images", 50, 250, 25)
+        layout.addWidget(bar)
+        self.site_selector = ContributingImages(self._load_channel)
+        self.thumbnail_zoom.valueChanged.connect(self.site_selector.resize_tiles)
+        layout.addWidget(self.site_selector, 1)
+        left.addWidget(panel)
+        left.setSizes([200, 410])
+        return left
+
+    @staticmethod
+    def _panel():
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(1)
+        layout.setContentsMargins(0, 0, 0, 0)
+        return widget, layout
+
+    def _status(self, row):
+        channels = self.result_regions.get(self.names[row], {}).get("channels", [])
+        active = [c for c in channels if c.get("type", "Off") != "Off" and c.get("breaks")]
+        kind = active[0]["type"] if active else "Off"
+        text = LABELS[TYPES.index(kind)] if kind in TYPES else kind
+        item = self.region_list.item(row, 1)
+        item.setText(text if active else "No Segmentation")
+        item.setToolTip(kind if active else "No Segmentation")
+
+    def _image_panel(self):
+        panel, layout = self._panel()
+        bar, tools = _toolbar("Image View")
+        self.zoom = zoom_controls(tools, "Image", 25, 1600, 25)
+        self.image_view = SiteImageView(self.zoom)
+        self.fit_button = toolbar_action(tools, "Fit", self.image_view.fit)
+        self.magnifier = toolbar_action(tools, "Magnifier", self._lens_changed, toggle=True)
+        self.magnifier_grid = toolbar_action(tools, "Magnifier Grid", self._lens_changed, toggle=True)
+        tools.addStretch()
+        layout.addWidget(bar)
+        body = QHBoxLayout()
+        body.setSpacing(3)
+        layout.addLayout(body, 1)
+        modes = QVBoxLayout()
+        body.addLayout(modes)
+        self.zoom_area = _tool(modes, "Zoom In", "Zoom In")
+        self.scroll_image = _tool(modes, "Zoom In", "Scroll Image")
+        self.scroll_image.setIcon(care_area_hand_icon())
+        for button in (self.zoom_area, self.scroll_image):
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+        self.zoom_area.setChecked(True)
+        self.scroll_image.toggled.connect(self.image_view.set_mode)
+        self.image_view.set_mode(False)
+        modes.addStretch()
+        body.addWidget(self.image_view, 1)
         controls = QVBoxLayout()
-        controls.setSpacing(4)
-        controls.addWidget(QLabel("Channel"))
-        self.channel = QComboBox()
-        self.channel.addItems(["Channel 1", "Channel 2", "Channel 3"])
-        self.channel.currentIndexChanged.connect(self._channel_changed)
-        controls.addWidget(self.channel)
-        controls.addWidget(QLabel("Segmentation Type"))
-        self.segmentation_type = QComboBox()
-        self.segmentation_type.addItems([
-            "Off",
-            "Median Based Segmentation",
-            "Projection Based Segmentation",
-            "Median-Edge Based Segmentation",
-        ])
-        self.segmentation_type.currentTextChanged.connect(self._type_changed)
-        controls.addWidget(self.segmentation_type)
-        controls.addWidget(QLabel("Use Segments From"))
-        self.source = QComboBox()
-        self.source.addItems(["Own Channel", "Channel 1", "Channel 2", "Channel 3"])
-        self.source.currentTextChanged.connect(self._source_changed)
-        controls.addWidget(self.source)
-        controls.addWidget(QLabel("Projection Dilation"))
-        self.dilation = QSpinBox()
-        self.dilation.setRange(-64, 64)
-        self.dilation.valueChanged.connect(self._dilation_changed)
-        controls.addWidget(self.dilation)
-        controls.addWidget(QLabel("Segment Breaks"))
-        self.break_table = QTableWidget(0, 3)
-        self.break_table.setHorizontalHeaderLabels(["Axis", "Position", "Group"])
-        self.break_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.break_table.setMinimumHeight(112)
-        self.break_table.setMaximumHeight(190)
-        self.break_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.break_table.itemSelectionChanged.connect(self._break_selected)
-        controls.addWidget(self.break_table)
+        controls.setSpacing(1)
+        controls.addWidget(QLabel("Show"))
+        self.show_care_areas = QCheckBox("Care Areas")
+        self.show_segmentation = QCheckBox("Segmentation")
+        for button in (self.show_care_areas, self.show_segmentation):
+            button.setChecked(True)
+            button.toggled.connect(self._render)
+            controls.addWidget(button)
+        controls.addStretch()
+        self.false_colors = QCheckBox("False Colors")
+        self.auto_scale = QCheckBox("Auto Scale")
+        self.auto_scale.setChecked(True)
+        controls.addWidget(self.false_colors)
+        controls.addWidget(self.auto_scale)
+        scale = QGridLayout()
+        scale.setSpacing(2)
+        self.scale_sliders, self.scale_values = [], []
+        for index, value in enumerate((0, 4095)):
+            slider, spin = QSlider(Qt.Horizontal), QSpinBox()
+            for control in (slider, spin):
+                control.setRange(0, 4095)
+                control.setValue(value)
+                control.setAccessibleName(("Minimum" if not index else "Maximum") + " display intensity")
+                control.setEnabled(False)
+            slider.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            spin.valueChanged.connect(self._scale_changed)
+            self.scale_sliders.append(slider)
+            self.scale_values.append(spin)
+            scale.addWidget(slider, 0, index)
+            scale.addWidget(spin, 1, index)
+        controls.addLayout(scale)
+        self.auto_scale.toggled.connect(self._scale_changed)
+        self.false_colors.toggled.connect(self._render)
+        side = QWidget()
+        controls.setContentsMargins(3, 1, 3, 1)
+        side.setLayout(controls)
+        side.setFixedWidth(165)
+        body.addWidget(side)
+        return panel
+
+    def _lens_changed(self):
+        if self.sender() == self.magnifier_grid and self.magnifier_grid.isChecked():
+            self.magnifier.setChecked(True)
+        if not self.magnifier.isChecked():
+            self.magnifier_grid.setChecked(False)
+        self.image_view.magnifier = self.magnifier.isChecked()
+        self.image_view.grid = self.magnifier_grid.isChecked()
+        self.image_view.update()
+
+    def _scale_changed(self):
+        for control in self.scale_sliders + self.scale_values:
+            control.setEnabled(not self.auto_scale.isChecked())
+        low, high = self.scale_values
+        low.setMaximum(high.value()-1)
+        high.setMinimum(low.value()+1)
+        for slider, spin in zip(self.scale_sliders, self.scale_values):
+            slider.setRange(spin.minimum(), spin.maximum())
+        self._render()
+
+    def _render(self):
+        settings = dict(auto_scale=self.auto_scale.isChecked(), false_colors=self.false_colors.isChecked(),
+                        color_scale_min=self.scale_values[0].value(), color_scale_max=self.scale_values[1].value(),
+                        show_care=self.show_care_areas.isChecked(), show_segments=self.show_segmentation.isChecked())
+        view = self.image_view
+        index = self.site_selector.currentIndex()
+        if index < 0:
+            view.render_site(None, None, settings)
+            return
+        _, _, images, mask = self.site_selector.entries[index]
+        groups = None
+        if settings["show_segments"] and self.plot.breaks:
+            groups = self.plot.grid.classify(self.plot)
+        view.render_site(images[self.current_channel], mask, settings, groups)
+
+    def _map_panel(self):
+        panel, layout = self._panel()
+        bar, tools = _toolbar("Segmentation Map")
+        self.break_buttons = {}
+        for name, action in (("Copy", self._copy), ("Paste", self._paste),
+                             ("Auto Breaks", self._auto_breaks), ("Delete All", self._delete_all)):
+            self.break_buttons[name] = toolbar_action(tools, name, action)
+        for name, axis in (("Cut Histogram", "Histogram"), ("Cut X Projection", "X"),
+                           ("Cut Y Projection", "Y")):
+            self.break_buttons[name] = toolbar_action(tools, name, lambda _, a=axis: self._add_break(a))
+        self.map_toolbar = bar
+        for name, button in self.break_buttons.items():
+            button.setMinimumWidth(28)
+            button.setToolTip(name)
+        bar.installEventFilter(self)
+        tools.addStretch()
+        layout.addWidget(bar)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Segmentation Type"))
+        self.segmentation_type = TypeSelector(self._type_changed)
+        row.addWidget(self.segmentation_type)
+        row.addStretch()
+        layout.addLayout(row)
+        body = QHBoxLayout()
+        body.setSpacing(3)
+        layout.addLayout(body, 1)
+        graph, column = self._panel()
+        body.addWidget(graph, 1)
+        edit = QHBoxLayout()
+        edit.setSpacing(3)
+        edit.addStretch()
+        self.position_label = QLabel("Break Position")
         self.break_position = QDoubleSpinBox()
-        self.break_position.setRange(0.01, 0.99)
-        self.break_position.setDecimals(3)
-        self.break_position.setSingleStep(0.01)
+        self.break_position.setAccessibleName("Break Position")
         self.break_position.valueChanged.connect(self._break_position_changed)
-        fields = QGridLayout()
-        fields.addWidget(QLabel("Break Position"), 0, 0)
-        fields.addWidget(self.break_position, 1, 0)
+        edit.addWidget(self.position_label)
+        edit.addWidget(self.break_position)
+        self.break_buttons["Delete Break"] = toolbar_action(edit, "Delete", self._delete_break)
+        self.group_label = QLabel("Segment grouping")
+        edit.addWidget(self.group_label)
+        self.group_buttons = []
+        for number in range(8):
+            button = QPushButton(str(number))
+            button.setAutoDefault(False)
+            button.setFixedSize(26, 23)
+            button.setCheckable(True)
+            button.setAccessibleName(f"Segment Group {number}")
+            button.clicked.connect(lambda _, n=number: self._group_changed(n))
+            self.group_buttons.append(button)
+            edit.addWidget(button)
+        self.group_alert = QLabel("!")
+        self.group_alert.setAlignment(Qt.AlignCenter)
+        self.group_alert.setFixedSize(24, 22)
+        self.group_alert.setToolTip("Segment Group IDs must be consecutive from 0 to 7. Do not skip a number.")
+        self.alert_timer = QTimer(self)
+        self.alert_timer.setInterval(450)
+        self.alert_timer.timeout.connect(self._flash_alert)
+        edit.addWidget(self.group_alert)
+        edit.addStretch()
+        column.addLayout(edit)
+        self.plot = SegmentationPlot()
+        column.addWidget(self.plot, 1)
+        controls = QVBoxLayout()
+        controls.setContentsMargins(2, 0, 2, 0)
+        controls.setSpacing(1)
+        self.show_x_plot = QCheckBox("Show X Plot")
+        self.show_y_plot = QCheckBox("Show Y Plot")
+        self.color_segments = QCheckBox("Color Segments")
+        for button, field in ((self.show_x_plot, "show_x"), (self.show_y_plot, "show_y"),
+                              (self.color_segments, "color_segments")):
+            button.setChecked(getattr(self.plot, field))
+            button.toggled.connect(lambda value, key=field: self.plot.set_option(key, value))
+            controls.addWidget(button)
+        self.break_table = QTableWidget(0, 2)
+        self.break_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.break_table.setHorizontalHeaderLabels(["Axis", "Position"])
+        self.break_table.verticalHeader().hide()
+        self.break_table.verticalHeader().setDefaultSectionSize(21)
+        header = self.break_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        self.break_table.setMinimumHeight(55)
+        self.break_table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.break_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.break_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.break_table.itemSelectionChanged.connect(self._break_selected)
+        controls.addWidget(self.break_table, 1)
+        self.plot.on_select = self._select_line
+        self.plot.on_move = self._drag_break
+        self.plot.on_cell = self._select_cell
+        self.plot.on_group = self._group_changed
         self.group_id = QSpinBox()
         self.group_id.setRange(0, 7)
+        self.group_id.setAccessibleName("Segment Group ID")
         self.group_id.valueChanged.connect(self._group_changed)
-        fields.addWidget(QLabel("Segment Group ID"), 0, 1)
-        fields.addWidget(self.group_id, 1, 1)
-        controls.addLayout(fields)
-        self.break_buttons = {}
-        actions = QGridLayout()
-        actions.setColumnStretch(0, 1)
-        actions.setColumnStretch(1, 1)
-        for label, handler in [
-            ("Cut Histogram", lambda: self._add_break("Histogram")),
-            ("Cut X Projection", lambda: self._add_break("X")),
-            ("Cut Y Projection", lambda: self._add_break("Y")),
-            ("Auto Breaks", self._auto_breaks),
-            ("Delete Break", self._delete_break),
-            ("Delete All", self._delete_all),
-            ("Copy", self._copy),
-            ("Paste", self._paste),
-        ]:
-            button = QPushButton(label)
-            button.clicked.connect(handler)
-            actions.addWidget(button, *divmod(len(self.break_buttons), 2))
-            self.break_buttons[label] = button
-        controls.addLayout(actions)
-        controls.addSpacing(4)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self.accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        footer = QHBoxLayout()
-        footer.addWidget(finish)
-        footer.addWidget(cancel)
-        controls.addLayout(footer)
-        root.addLayout(controls, 2)
-        self.region_list.setCurrentRow(0)
+        group_row = QHBoxLayout()
+        self.id_label = QLabel("Segment Group ID")
+        group_row.addWidget(self.id_label)
+        group_row.addWidget(self.group_id)
+        controls.addLayout(group_row)
+        self.projection_controls, projection = self._panel()
+        controls.addWidget(self.projection_controls)
+        self.source = QComboBox()
+        self.source.currentTextChanged.connect(self._source_changed)
+        self.source.setAccessibleName("Use Segments From")
+        projection.addWidget(QLabel("Use Segments From"))
+        projection.addWidget(self.source)
+        projection.addWidget(QLabel("Projection Dilation"))
+        self.dilation_x, self.dilation_y = QSpinBox(), QSpinBox()
+        for axis, spin in (("X", self.dilation_x), ("Y", self.dilation_y)):
+            spin.setRange(-64, 64)
+            spin.setAccessibleName("Projection Dilation " + axis)
+            spin.setToolTip("Positive expands bright segments. Negative expands dark segments.")
+            spin.valueChanged.connect(self._dilation_changed)
+            axis_row = QHBoxLayout()
+            axis_label = QLabel(axis)
+            axis_label.setFixedWidth(19)
+            axis_label.setBuddy(spin)
+            axis_row.addWidget(axis_label)
+            axis_row.addWidget(spin, 1)
+            projection.addLayout(axis_row)
+        projection.addStretch()
+        side = QWidget()
+        side.setLayout(controls)
+        side.setFixedWidth(165)
+        body.addWidget(side)
+        self.hint = QLabel()
+        self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        row.addWidget(self.hint, 1)
+        return panel
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "map_toolbar", None) and event.type() == QEvent.Resize:
+            self._fit_map_toolbar()
+        return super().eventFilter(watched, event)
+
+    def _fit_map_toolbar(self):
+        # Preserve the cut labels first, since both projection actions use scissors.
+        layout = self.map_toolbar.layout()
+        space = self.map_toolbar.width() - layout.itemAt(0).widget().sizeHint().width() - 12
+        buttons = [button for name, button in self.break_buttons.items()
+                   if name != "Delete Break" and not button.isHidden()]
+        space -= len(buttons) * (28 + layout.spacing())
+        for button in reversed(buttons):
+            extra = button.fontMetrics().horizontalAdvance(button.text()) + 12
+            if extra <= space:
+                button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+                space -= extra
+            else:
+                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
 
     def _ensure_region(self, name):
-        if name not in self.result_regions:
-            self.result_regions[name] = {
-                "channels": [
-                    {"type": "Off", "breaks": [], "dilation": 0, "source": "Own Channel"}
-                    for _ in range(3)
-                ]
-            }
-        return self.result_regions[name]
+        region = self.result_regions.setdefault(name, {})
+        channels = region.setdefault("channels", [])
+        while len(channels) < 3:
+            channels.append({"type": "Off", "breaks": [], "dilation": 0, "source": "Own Channel"})
+        for channel in channels:
+            channel.setdefault("breaks", [])
+            channel.setdefault("type", "Off")
+        return region
+
+    def select_projection_channel(self):
+        """Prefer a configured shared grid, then a PBS/MEBS grid with captured images."""
+        candidates = []
+        for row, name in enumerate(self.names):
+            if not any(not site_mask(self.masks[name], site).isEmpty() for _, site, _ in self.captures):
+                continue
+            channels = self.result_regions.get(name, {}).get("channels", [])
+            candidates.append((3, row, 0))
+            for i, channel in enumerate(channels[:3]):
+                if channel.get("type") in TYPES[2:]:
+                    linked = source_index(channels, i) not in (None, i)
+                    priority = 0 if linked else 1 if channel.get("breaks") else 2
+                    candidates.append((priority, row, i))
+        if candidates:
+            _, row, channel = min(candidates)
+            self.region_list.selectRow(row)
+            self.channel.setCurrentIndex(channel)
 
     def _region_changed(self, name):
         if not name:
             return
         self.current_region = name
         self._ensure_region(name)
-        self._load_channel()
+        entries = []
+        for number, site, images in self.captures:
+            mask = site_mask(self.masks[name], site)
+            if not mask.isEmpty():
+                entries.append((number, site, images, mask))
+        self.site_selector.populate(entries, self.thumbnail_zoom.value())
+        if not entries:
+            self._load_channel()
 
     def _channel_changed(self, index):
         self.current_channel = max(0, index)
@@ -625,26 +629,54 @@ class SegmentationSetupDialog(QDialog):
         if not self.current_region:
             return
         self._loading = True
-        channel = self._current()
+        channels = self.result_regions[self.current_region]["channels"]
+        target = self.current_channel
+        configure_sources(self.source, channels, target)
+        origin = source_index(channels, target)
+        if origin is None:
+            origin = target
+        channel = effective_channel(channels, target)
+        linked = self.plot.read_only = origin != target
+        self.plot.drag = None
+        if linked:
+            self.plot.setToolTip(f"Edit the shared segmentation grid on Channel {origin+1}.")
+        else:
+            self.plot.setToolTip("Drag a break to move it. Select a segment number and press 0 to 7 to set its group.")
         self.segmentation_type.setCurrentText(channel["type"])
-        self.source.setCurrentText(channel.get("source", "Own Channel"))
-        self.dilation.setValue(int(channel.get("dilation", 0)))
-        cross_channel = channel["type"] in {
-            "Projection Based Segmentation",
-            "Median-Edge Based Segmentation",
-        }
-        self.source.setEnabled(cross_channel)
+        self.segmentation_type.setEnabled(not linked)
+        self.dilation_x.setValue(int(channel.get("dilation_x", channel.get("dilation", 0))))
+        self.dilation_y.setValue(int(channel.get("dilation_y", 0)))
+        self.hint.setText(source_error(channels, target, channel.get("source", OWN)))
+        self.hint.setToolTip(self.hint.text())
+        projection = channel["type"] in TYPES[2:]
+        self.projection_controls.setVisible(projection or linked)
+        for widget in (self.break_table, self.id_label, self.group_id):
+            widget.setVisible(not projection and not linked)
+        self.break_table.setEnabled(not linked)
         selected_row = self.break_table.currentRow()
+        self.break_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.break_table.setRowCount(len(channel["breaks"]))
         for row, item in enumerate(channel["breaks"]):
-            self.break_table.setItem(row, 0, QTableWidgetItem(str(item.get("axis", ""))))
-            self.break_table.setItem(row, 1, QTableWidgetItem(f"{float(item.get('position', 0.5)):.3f}"))
-            self.break_table.setItem(row, 2, QTableWidgetItem(str(int(item.get("group", 0)))))
-        if channel["breaks"]:
+            axis = item.get("axis", "")
+            label = QTableWidgetItem("Hist" if axis == "Histogram" else axis)
+            label.setToolTip(axis)
+            self.break_table.setItem(row, 0, label)
+            self.break_table.setItem(row, 1, QTableWidgetItem(position_label(item)))
+        if channel["breaks"] and not linked:
             self.break_table.selectRow(min(max(0, selected_row), len(channel["breaks"]) - 1))
         self._loading = False
-        self.plot.segmentation_type = channel["type"]
-        self.plot.breaks = channel["breaks"]
+        index = self.site_selector.currentIndex()
+        if index >= 0:
+            _, site, images, mask = self.site_selector.entries[index]
+            self.plot.set_site(site, origin+1, images[origin], mask)
+        else:
+            self.plot.image = self.plot.site_key = None
+            self.plot.histogram = [0] * 256
+            self.plot.projections = self.plot.edges = {}
+        self.plot.set_channel(channel)
+        self._check_groups()
+        self._status(self.names.index(self.current_region))
+        self._render()
         self.plot.update()
         self._update_break_actions(channel["type"])
         self._break_selected()
@@ -658,40 +690,119 @@ class SegmentationSetupDialog(QDialog):
         self.break_buttons["Cut Histogram"].setEnabled(median)
         self.break_buttons["Cut X Projection"].setEnabled(projection)
         self.break_buttons["Cut Y Projection"].setEnabled(projection)
-        self.break_buttons["Auto Breaks"].setEnabled(projection)
+        self.break_buttons["Auto Breaks"].setEnabled(segmentation_type == TYPES[2] and self.plot.image is not None)
+        self.break_buttons["Cut Histogram"].setVisible(not projection)
+        for axis in ("X", "Y"):
+            self.break_buttons[f"Cut {axis} Projection"].setVisible(projection)
+        self._fit_map_toolbar()
+        self.show_x_plot.setEnabled(median or projection)
+        self.show_y_plot.setEnabled(projection)
+        self.dilation_x.setEnabled(projection)
+        self.dilation_y.setEnabled(projection)
+        self.break_buttons["Delete All"].setEnabled(bool(self.plot.breaks))
+        self.break_buttons["Copy"].setEnabled(bool(self.plot.breaks))
+        self.break_buttons["Paste"].setEnabled(bool(self.break_clipboard)
+                                                and self.break_clipboard["type"] == segmentation_type)
+
+        if self.plot.read_only:
+            for button in self.break_buttons.values():
+                button.setEnabled(False)
+
+    def _flash_alert(self):
+        color = "#ba1616" if "#ba1616" not in self.group_alert.styleSheet() else "#ee8420"
+        self.group_alert.setStyleSheet(f"background: {color}; color: white; font-weight: bold;")
+
+    def _check_groups(self):
+        invalid = not valid_groups(self.plot.grid.groups)
+        self.group_alert.setVisible(invalid)
+        if invalid:
+            self._flash_alert()
+            self.alert_timer.start()
+        else:
+            self.alert_timer.stop()
+
+    def _select_line(self, index):
+        self.break_table.selectRow(index)
+        self._break_selected()
+
+    def _select_cell(self, index):
+        self.break_table.clearSelection()
+        self.plot.cell = index
+        self._edit_controls()
+        self.plot.setFocus()
+
+    def _edit_controls(self):
+        selected = self.plot.selected
+        cell = self.plot.cell
+        for widget in (self.position_label, self.break_position, self.break_buttons["Delete Break"]):
+            widget.setVisible(selected >= 0)
+            widget.setEnabled(selected >= 0)
+        self.group_label.setVisible(cell >= 0)
+        self.group_id.setEnabled(selected >= 0 or cell >= 0)
+        if cell < 0 and selected >= 0:
+            cell_index = self.plot.grid.high_side(selected)
+        else:
+            cell_index = cell
+        group = self.plot.grid.groups[cell_index] if cell_index >= 0 else 0
+        self.group_id.blockSignals(True)
+        self.group_id.setValue(group)
+        self.group_id.blockSignals(False)
+        for n, button in enumerate(self.group_buttons):
+            button.setVisible(cell >= 0)
+            button.setChecked(n == group)
+        self.plot.update()
 
     def _break_selected(self):
         if self._loading:
             return
         row = self.break_table.currentRow()
-        breaks = self._current()["breaks"]
-        enabled = 0 <= row < len(breaks)
-        self.break_position.setEnabled(enabled)
-        self.group_id.setEnabled(enabled)
+        grid = self.plot.grid
+        enabled = not self.plot.read_only and 0 <= row < len(grid.breaks) and bool(self.break_table.selectedItems())
+        self.plot.selected = row if enabled else -1
+        self.plot.cell = -1
+        self._edit_controls()
         if not enabled:
             return
-        self._loading = True
-        self.break_position.setValue(float(breaks[row].get("position", 0.5)))
-        self.group_id.setValue(int(breaks[row].get("group", 0)))
-        self._loading = False
+        item = grid.breaks[row]
+        hist = item["axis"] == "Histogram"
+        self._position_scale = 4095 if hist else 1
+        low, high = grid.limits(row)
+        step = 1 if hist else .001
+        spin = self.break_position
+        spin.blockSignals(True)
+        spin.setDecimals(0 if hist else 3)
+        spin.setRange(round(low*self._position_scale, spin.decimals())+step,
+                      round(high*self._position_scale, spin.decimals())-step)
+        spin.setSingleStep(step)
+        spin.setValue(item["position"]*self._position_scale)
+        spin.blockSignals(False)
+
+    def _drag_break(self, position):
+        self.break_position.setValue(position*self._position_scale)
 
     def _break_position_changed(self, value):
-        if self._loading:
+        row = self.plot.selected
+        if row < 0 or self._loading:
             return
-        row = self.break_table.currentRow()
-        breaks = self._current()["breaks"]
-        if 0 <= row < len(breaks):
-            breaks[row]["position"] = float(value)
-            self._load_channel()
+        item = self.plot.breaks[row]
+        item["position"] = value/self._position_scale
+        self.break_table.item(row, 1).setText(position_label(item))
+        self.plot.set_channel(self._current())
+        self._render()
 
     def _group_changed(self, value):
-        if self._loading:
+        if self._loading or self.plot.read_only:
             return
-        row = self.break_table.currentRow()
-        breaks = self._current()["breaks"]
-        if 0 <= row < len(breaks):
-            breaks[row]["group"] = int(value)
-            self._load_channel()
+        grid = self.plot.grid
+        index = self.plot.cell
+        if index < 0 and self.plot.selected >= 0:
+            index = grid.high_side(self.plot.selected)
+        if index >= 0:
+            grid.groups[index] = int(value)
+            grid.store()
+            self._edit_controls()
+            self._check_groups()
+            self._render()
 
     def _type_changed(self, value):
         if self._loading:
@@ -708,50 +819,34 @@ class SegmentationSetupDialog(QDialog):
                 "All enabled channels in a region must use the same Segmentation Type.",
             )
             self._loading = True
-            self.segmentation_type.setCurrentText(next(iter(active_types)))
+            self.segmentation_type.setCurrentText(self._current()["type"])
             self._loading = False
-            value = next(iter(active_types))
+            return
         current = self._current()
-        if current.get("type", "Off") != value:
-            current["breaks"] = []
-        current["type"] = value
-        cross_channel = value in {
-            "Projection Based Segmentation",
-            "Median-Edge Based Segmentation",
-        }
-        self.source.setEnabled(cross_channel)
-        if not cross_channel:
-            current["source"] = "Own Channel"
-            self._loading = True
-            self.source.setCurrentText("Own Channel")
-            self._loading = False
-        self.plot.segmentation_type = value
-        self.plot.breaks = current["breaks"]
-        self._update_break_actions(value)
-        self.plot.update()
+        if current["type"] != value:
+            current.update(type=value, breaks=[], segment_groups=[0], source="Own Channel",
+                           dilation=0, dilation_x=0, dilation_y=0)
+            self._load_channel()
 
     def _source_changed(self, value):
         if self._loading:
             return
-        current = self._current()
-        if value != "Own Channel" and current.get("type") not in {
-            "Projection Based Segmentation",
-            "Median-Edge Based Segmentation",
-        }:
-            QMessageBox.warning(
-                self,
-                "Use Segments From",
-                "Cross-channel segmentation is available only for PBS or MEBS.",
-            )
-            self._loading = True
-            self.source.setCurrentText("Own Channel")
-            self._loading = False
-            value = "Own Channel"
-        current["source"] = value
+        channels = self.result_regions[self.current_region]["channels"]
+        error = source_error(channels, self.current_channel, value)
+        if not error:
+            self._current()["source"] = value
+        self._load_channel()
+        if error:
+            self.hint.setText(error)
+            self.hint.setToolTip(error)
 
     def _dilation_changed(self, value):
         if not self._loading:
-            self._current()["dilation"] = int(value)
+            values = dict(dilation=self.dilation_x.value(), dilation_x=self.dilation_x.value(),
+                          dilation_y=self.dilation_y.value())
+            self._current().update(values)
+            self.plot.grid.channel.update(values)
+            self._render()
 
     def _add_break(self, axis):
         channel = self._current()
@@ -764,533 +859,48 @@ class SegmentationSetupDialog(QDialog):
         if channel["type"] != "Median Based Segmentation" and axis == "Histogram":
             QMessageBox.warning(self, "Segmentation Map", "Projection-based segmentation uses Cut X or Cut Y Projection.")
             return
-        channel["breaks"].append(
-            {
-                "axis": axis,
-                "position": min(0.90, 0.25 + len(channel["breaks"]) * 0.18),
-                "group": self.group_id.value(),
-            }
-        )
+        if not SegmentMap(channel).insert(axis, cell=self.plot.cell):
+            self.hint.setText("No space for another break.")
+            return
         self._load_channel()
         self.break_table.selectRow(len(channel["breaks"]) - 1)
 
     def _auto_breaks(self):
-        if "Projection" not in self._current()["type"] and "Median-Edge" not in self._current()["type"]:
-            QMessageBox.information(self, "Auto Breaks", "Auto Breaks applies to Projection-based segmentation.")
+        if self._current()["type"] != TYPES[2] or self.plot.image is None:
             return
-        self._current()["breaks"] = [
-            {"axis": "X", "position": 0.36, "group": 0},
-            {"axis": "Y", "position": 0.63, "group": 1},
-        ]
+        channel = self._current()
+        channel.update(breaks=[], segment_groups=[0])
+        for axis in ("X", "Y"):
+            position, dilation = self.plot.estimate(axis)
+            SegmentMap(channel).insert(axis, position)
+            channel["dilation_" + axis.lower()] = dilation
+        channel["dilation"] = channel["dilation_x"]
         self._load_channel()
+        self.hint.setText("Single-site estimate. Review both axes.")
+        self.hint.setToolTip("Review breaks and dilations on other sites before accepting these estimates.")
 
     def _delete_break(self):
-        breaks = self._current()["breaks"]
-        if breaks:
-            row = self.break_table.currentRow()
-            breaks.pop(row if 0 <= row < len(breaks) else -1)
+        if self.plot.selected >= 0:
+            self.plot.grid.remove(self.plot.selected)
             self._load_channel()
 
     def _delete_all(self):
-        self._current()["breaks"] = []
+        self._current().update(breaks=[], segment_groups=[0])
         self._load_channel()
 
     def _copy(self):
-        self.break_clipboard = deepcopy(self._current()["breaks"])
+        self.break_clipboard = deepcopy(dict(type=self.plot.segmentation_type, breaks=self.plot.breaks,
+                                             segment_groups=self.plot.grid.groups))
+        self._update_break_actions(self._current()["type"])
 
     def _paste(self):
-        if self.break_clipboard is None:
-            QMessageBox.information(self, "Paste Segments", "Copy Segment breaks first.")
-            return
-        if self._current()["type"] == "Off":
-            QMessageBox.warning(self, "Paste Segments", "Select a Segmentation Type for the target channel first.")
-            return
-        self._current()["breaks"] = deepcopy(self.break_clipboard)
-        self._load_channel()
+        if self.break_clipboard and self.break_clipboard["type"] == self._current()["type"]:
+            self._current().update(deepcopy(self.break_clipboard))
+            self._load_channel()
 
     def _finish(self):
         errors = validate_segmentation_regions(self.result_regions)
         if errors:
             QMessageBox.warning(self, "Segmentation Setup", "\n".join(errors))
             return
-        self.accept()
-
-
-class SegmentationPlot(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.segmentation_type = "Off"
-        self.breaks = []
-        self.setMinimumSize(500, 430)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        try:
-            painter.fillRect(self.rect(), QColor("#20272a"))
-            margin = 38
-            painter.setPen(QPen(QColor("#aeb9bd"), 1))
-            painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
-            painter.drawLine(margin, 20, margin, self.height() - margin)
-            width = self.width() - margin - 24
-            height = self.height() - 70
-            painter.setPen(QPen(QColor("#72cee8"), 2))
-            previous = None
-            for index in range(max(1, width)):
-                x = index / max(1, width - 1)
-                if "Projection" in self.segmentation_type:
-                    value = 0.30 + 0.18 * (1 if int(x * 10) % 2 else 0)
-                else:
-                    value = 0.18 + 0.72 * (1.0 - abs(2 * x - 1.0))
-                point = (margin + index, self.height() - margin - int(value * height))
-                if previous:
-                    painter.drawLine(previous[0], previous[1], point[0], point[1])
-                previous = point
-            colors = ["#ffdf00", "#ff5252", "#65df65", "#c987ff", "#48d7dc", "#ff9c45"]
-            for index, item in enumerate(self.breaks):
-                painter.setPen(QPen(QColor(colors[item.get("group", index) % len(colors)]), 3))
-                position = float(item.get("position", 0.5))
-                if item.get("axis") == "Y":
-                    y = int(20 + position * height)
-                    painter.drawLine(margin, y, self.width() - 20, y)
-                else:
-                    x = int(margin + position * width)
-                    painter.drawLine(x, 20, x, self.height() - margin)
-        finally:
-            painter.end()
-
-
-class SingleDieInspectionDialog(QDialog):
-    def __init__(self, state, care_groups, parent=None):
-        super().__init__(parent)
-        self.result_state = deepcopy(state or default_segmentation_state()["sdi"])
-        self.care_groups = care_groups or []
-        self.setWindowTitle("Single Die Inspection")
-        self.resize(1200, 700)
-        self.setMinimumSize(1080, 620)
-        root = QVBoxLayout(self)
-        panes = QHBoxLayout()
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Select Care Areas for SDI"))
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            [
-                "Care Area\nGroup", "SDI", "Pattern\nType", "Detected\nPattern",
-                "Feature\nScore", "Minimum\nConsistency",
-            ]
-        )
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Fixed)
-        for column, width in enumerate((120, 44, 160, 100, 78, 106)):
-            self.table.setColumnWidth(column, width)
-        header.setSectionResizeMode(0, QHeaderView.Stretch)
-        header.setMinimumSectionSize(40)
-        self.table.verticalHeader().setDefaultSectionSize(34)
-        self.table.setMinimumWidth(560)
-        left.addWidget(self.table, 1)
-        panes.addLayout(left, 4)
-        right = QVBoxLayout()
-        right.addWidget(QLabel("Images"))
-        self.preview = SDIPreview(self.result_state)
-        image_toolbar = QHBoxLayout()
-        self.image_channel = QComboBox()
-        self.image_channel.addItems(["Channel 1", "Channel 2", "Channel 3"])
-        self.image_channel.currentIndexChanged.connect(self._update_image_preview)
-        image_toolbar.addWidget(self.image_channel)
-        self.magnifier = QPushButton("Magnifier")
-        self.magnifier.setCheckable(True)
-        self.magnifier.toggled.connect(self._update_image_preview)
-        image_toolbar.addWidget(self.magnifier)
-        self.magnifier_grid = QPushButton("Magnifier Grid")
-        self.magnifier_grid.setCheckable(True)
-        self.magnifier_grid.toggled.connect(self._update_image_preview)
-        image_toolbar.addWidget(self.magnifier_grid)
-        right.addLayout(image_toolbar)
-        self.image_mode = QComboBox()
-        self.image_mode.addItems(["Original", "Processed Image", "Graph with Peaks"])
-        self.image_mode.currentTextChanged.connect(self._update_image_preview)
-        right.addWidget(self.image_mode)
-        image_controls = QHBoxLayout()
-        self.show_care_areas = QCheckBox("Show Care Areas")
-        self.show_care_areas.setChecked(True)
-        self.show_care_areas.toggled.connect(self._update_image_preview)
-        image_controls.addWidget(self.show_care_areas)
-        self.show_segmentation = QCheckBox("Show Segmentation")
-        self.show_segmentation.setChecked(True)
-        self.show_segmentation.toggled.connect(self._update_image_preview)
-        image_controls.addWidget(self.show_segmentation)
-        self.false_color = QCheckBox("False Color")
-        self.false_color.toggled.connect(self._update_image_preview)
-        image_controls.addWidget(self.false_color)
-        self.auto_scale = QCheckBox("Auto Scale")
-        self.auto_scale.setChecked(True)
-        self.auto_scale.toggled.connect(self._update_image_preview)
-        image_controls.addWidget(self.auto_scale)
-        right.addLayout(image_controls)
-        right.addWidget(self.preview, 1)
-        self.zoom = QSlider(Qt.Horizontal)
-        self.zoom.setRange(25, 300)
-        self.zoom.setValue(100)
-        self.zoom.setToolTip("Zoom SDI image")
-        self.zoom.valueChanged.connect(self._update_image_preview)
-        right.addWidget(self.zoom)
-        panes.addLayout(right, 2)
-        root.addLayout(panes, 1)
-        buttons = QHBoxLayout()
-        edit_box = QPushButton("Edit Box")
-        edit_box.clicked.connect(self._edit_box)
-        measure = QPushButton("Measure Cell Size")
-        measure.clicked.connect(self._measure)
-        self.measure_mode = QComboBox()
-        self.measure_mode.addItems(["Measure Changed / Unmeasured", "Re-Grab Images"])
-        sensitivity = QPushButton("Sensitivity...")
-        sensitivity.clicked.connect(self._sensitivity)
-        self.progress = QProgressBar()
-        measure.setMinimumWidth(175)
-        self.measure_mode.setMinimumWidth(220)
-        buttons.addWidget(edit_box)
-        buttons.addWidget(measure)
-        buttons.addWidget(self.measure_mode)
-        buttons.addWidget(sensitivity)
-        buttons.addWidget(self.progress, 1)
-        root.addLayout(buttons)
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        footer.addWidget(finish)
-        footer.addWidget(cancel)
-        root.addLayout(footer)
-        self._populate()
-        self._update_image_preview()
-
-    def _update_image_preview(self, *_args):
-        if not hasattr(self, "preview"):
-            return
-        self.preview.channel = self.image_channel.currentIndex() + 1
-        self.preview.image_mode = self.image_mode.currentText()
-        self.preview.magnifier = self.magnifier.isChecked()
-        self.preview.magnifier_grid = self.magnifier_grid.isChecked()
-        self.preview.show_care_areas = self.show_care_areas.isChecked()
-        self.preview.show_segmentation = self.show_segmentation.isChecked()
-        self.preview.false_color = self.false_color.isChecked()
-        self.preview.auto_scale = self.auto_scale.isChecked()
-        self.preview.zoom = self.zoom.value() / 100.0
-        self.preview.update()
-
-    def _populate(self):
-        names = [group.get("name", f"CAG {index + 1}") for index, group in enumerate(self.care_groups)]
-        self.table.clearContents()
-        self.table.setRowCount(len(names))
-        stored = self.result_state.setdefault("groups", {})
-        for row, name in enumerate(names):
-            record = stored.setdefault(
-                name,
-                {
-                    "enabled": False,
-                    "pattern_type": "Auto",
-                    "feature_score": None,
-                    "minimum_consistency": None,
-                    "detected_pattern_type": "-",
-                    "needs_regrab": True,
-                },
-            )
-            self.table.setItem(row, 0, QTableWidgetItem(name))
-            enabled = QCheckBox()
-            enabled.setChecked(bool(record.get("enabled")))
-            enabled.toggled.connect(lambda checked, key=name: self._set_group(key, "enabled", checked))
-            self.table.setCellWidget(row, 1, enabled)
-            pattern = QComboBox()
-            pattern.addItems(["Auto", "Force Horizontal", "Force Vertical"])
-            pattern.setCurrentText(
-                record.get("pattern_type", "Auto")
-                if record.get("pattern_type", "Auto") in {"Auto", "Force Horizontal", "Force Vertical"}
-                else "Auto"
-            )
-            pattern.currentTextChanged.connect(
-                lambda value, key=name: self._set_group(key, "pattern_type", value)
-            )
-            self.table.setCellWidget(row, 2, pattern)
-            self.table.setItem(
-                row, 3, QTableWidgetItem(record.get("detected_pattern_type", "-"))
-            )
-            score = record.get("feature_score")
-            score_item = QTableWidgetItem("-" if score is None else f"{score:.1f}")
-            if score is not None:
-                score_item.setForeground(
-                    QColor("#138a32" if score >= 75 else "#bb8200" if score >= 50 else "#c43131")
-                )
-            self.table.setItem(row, 4, score_item)
-            consistency = record.get("minimum_consistency")
-            self.table.setItem(
-                row,
-                5,
-                QTableWidgetItem("-" if consistency is None else f"{consistency:.3f}"),
-            )
-
-    def _set_group(self, name, key, value):
-        record = self.result_state["groups"][name]
-        if record.get(key) != value:
-            record[key] = value
-            record["needs_regrab"] = True
-            self.result_state["measured"] = False
-
-    def _measure(self):
-        selected = [
-            (name, record)
-            for name, record in self.result_state.get("groups", {}).items()
-            if record.get("enabled")
-        ]
-        if not selected:
-            QMessageBox.warning(self, "Single Die Inspection", "Select at least one Care Area Group for SDI.")
-            return
-        regrab_all = self.measure_mode.currentIndex() == 1
-        targets = [
-            item for item in selected
-            if regrab_all or item[1].get("needs_regrab", item[1].get("feature_score") is None)
-        ]
-        if not targets:
-            QMessageBox.information(
-                self,
-                "Single Die Inspection",
-                "All selected Care Area Groups already have current images.",
-            )
-            return
-        detected = ["Horizontal", "Vertical", "Array"]
-        for index, (name, record) in enumerate(targets):
-            record["feature_score"] = round(82.0 - index * 6.4, 1)
-            record["minimum_consistency"] = (
-                round(max(0.0, 0.94 - index * 0.07), 3)
-                if int(record.get("box_count", 1)) > 1
-                else None
-            )
-            record["cell_pitch_x"] = round(0.65 + index * 0.08, 3)
-            record["cell_pitch_y"] = round(0.72 + index * 0.06, 3)
-            pattern = record.get("pattern_type", "Auto")
-            record["detected_pattern_type"] = (
-                pattern[len("Force "):]
-                if pattern.startswith("Force ")
-                else detected[index % len(detected)]
-            )
-            record["needs_regrab"] = False
-            self.progress.setValue(int((index + 1) / len(targets) * 100))
-        self.result_state["measured"] = all(
-            record.get("feature_score") is not None and not record.get("needs_regrab")
-            for _, record in selected
-        )
-        self._populate()
-        self.preview.update()
-
-    def _edit_box(self):
-        dialog = SDIImageBoxDialog(self.result_state.get("image_box"), self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.result_state["image_box"] = dialog.result_box
-            self.result_state["measured"] = False
-            for record in self.result_state.get("groups", {}).values():
-                if record.get("enabled"):
-                    record["needs_regrab"] = True
-            self.preview.update()
-
-    def _sensitivity(self):
-        dialog = SDISensitivityDialog(
-            self.result_state.get("sensitivity"),
-            list(self.result_state.get("groups", {})),
-            self,
-        )
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted:
-            self.result_state["sensitivity"] = dialog.result_state
-
-    def _finish(self):
-        enabled = [
-            record for record in self.result_state.get("groups", {}).values()
-            if record.get("enabled")
-        ]
-        if enabled and not self.result_state.get("measured"):
-            QMessageBox.warning(
-                self,
-                "Single Die Inspection",
-                "Measure Cell Size for every selected Care Area Group before Finish.",
-            )
-            return
-        self.accept()
-
-
-class SDISensitivityDialog(QDialog):
-    def __init__(self, state, region_names, parent=None):
-        super().__init__(parent)
-        self.result_state = deepcopy(state or {})
-        self.setWindowTitle("SDI Sensitivity Parameters")
-        self.resize(760, 380)
-        root = QVBoxLayout(self)
-        root.addWidget(QLabel("Algorithm Parameters"))
-        self.table = QTableWidget(len(region_names), 5)
-        self.table.setHorizontalHeaderLabels(
-            ["Select Region", "Run SDI", "Run CF SDI", "Secondary SDI", "Threshold"]
-        )
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        for row, name in enumerate(region_names):
-            record = self.result_state.setdefault(
-                name,
-                {
-                    "run_sdi": False,
-                    "run_cf_sdi": False,
-                    "run_secondary_sdi": False,
-                    "threshold": 45.0,
-                },
-            )
-            self.table.setItem(row, 0, QTableWidgetItem(name))
-            for column, key in enumerate(
-                ("run_sdi", "run_cf_sdi", "run_secondary_sdi"), start=1
-            ):
-                control = QCheckBox()
-                control.setChecked(bool(record.get(key)))
-                self.table.setCellWidget(row, column, control)
-            self.table.setItem(
-                row, 4, QTableWidgetItem(f"{float(record.get('threshold', 45.0)):g}")
-            )
-        root.addWidget(self.table)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(ok)
-        buttons.addWidget(cancel)
-        root.addLayout(buttons)
-
-    def _finish(self):
-        for row in range(self.table.rowCount()):
-            name = self.table.item(row, 0).text()
-            try:
-                threshold = float(self.table.item(row, 4).text())
-            except (AttributeError, TypeError, ValueError):
-                QMessageBox.warning(self, "SDI Sensitivity", f"{name}: Threshold must be numeric.")
-                return
-            if threshold < 0:
-                QMessageBox.warning(self, "SDI Sensitivity", f"{name}: Threshold cannot be negative.")
-                return
-            self.result_state[name].update(
-                {
-                    "run_sdi": self.table.cellWidget(row, 1).isChecked(),
-                    "run_cf_sdi": self.table.cellWidget(row, 2).isChecked(),
-                    "run_secondary_sdi": self.table.cellWidget(row, 3).isChecked(),
-                    "threshold": threshold,
-                }
-            )
-        self.accept()
-
-
-class SDIPreview(QWidget):
-    def __init__(self, state, parent=None):
-        super().__init__(parent)
-        self.state = state
-        self.channel = 1
-        self.image_mode = "Original"
-        self.magnifier = False
-        self.magnifier_grid = False
-        self.show_care_areas = True
-        self.show_segmentation = True
-        self.false_color = False
-        self.auto_scale = True
-        self.zoom = 1.0
-        self.setMinimumSize(360, 420)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        try:
-            painter.fillRect(self.rect(), QColor("#26383e"))
-            painter.save()
-            painter.translate(self.width() / 2, self.height() / 2)
-            painter.scale(self.zoom, self.zoom)
-            painter.translate(-self.width() / 2, -self.height() / 2)
-            paint_simulated_die(
-                painter,
-                self.rect(),
-                channel=self.channel,
-                filtered=self.image_mode == "Processed Image",
-                brightfield=self.false_color,
-            )
-            x, y, width, height = self.state.get("image_box", [0.2, 0.2, 0.35, 0.35])
-            if self.show_segmentation:
-                painter.fillRect(
-                    int(0.52 * self.width()), 0, int(0.18 * self.width()), self.height(),
-                    QColor(88, 180, 102, 80),
-                )
-            if self.show_care_areas:
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#ffdf00"), 3))
-                painter.drawRect(
-                    int(x * self.width()),
-                    int(y * self.height()),
-                    int(width * self.width()),
-                    int(height * self.height()),
-                )
-            if self.image_mode == "Graph with Peaks":
-                painter.setPen(QPen(QColor("#63e3ff"), 2))
-                points = [(0.08, 0.75), (0.22, 0.62), (0.34, 0.28), (0.48, 0.70), (0.64, 0.36), (0.84, 0.68)]
-                for first, second in zip(points, points[1:]):
-                    painter.drawLine(
-                        int(first[0] * self.width()), int(first[1] * self.height()),
-                        int(second[0] * self.width()), int(second[1] * self.height()),
-                    )
-            painter.setPen(QPen(QColor("#ffffff"), 1))
-            painter.drawText(14, 24, f"Channel {self.channel} | {self.image_mode}")
-            painter.restore()
-            if self.magnifier:
-                size = min(150, max(90, self.width() // 3))
-                box_x = self.width() - size - 12
-                box_y = 12
-                magnifier_rect = self.rect()
-                magnifier_rect.setRect(box_x, box_y, size, size)
-                paint_simulated_die(
-                    painter,
-                    magnifier_rect,
-                    channel=self.channel,
-                    filtered=self.image_mode == "Processed Image",
-                    brightfield=self.false_color,
-                )
-                painter.setPen(QPen(QColor("#f3f3f1"), 2))
-                painter.drawRect(box_x, box_y, size, size)
-                if self.magnifier_grid:
-                    painter.setPen(QPen(QColor("#b8c5c9"), 1))
-                    for offset in range(12, size, 12):
-                        painter.drawLine(box_x + offset, box_y, box_x + offset, box_y + size)
-                        painter.drawLine(box_x, box_y + offset, box_x + size, box_y + offset)
-        finally:
-            painter.end()
-
-
-class SDIImageBoxDialog(QDialog):
-    def __init__(self, box, parent=None):
-        super().__init__(parent)
-        self.result_box = list(box or [0.20, 0.20, 0.35, 0.35])
-        self.setWindowTitle("Modify SDI Image Box")
-        self.setFixedSize(430, 300)
-        layout = QGridLayout(self)
-        self.controls = []
-        for row, (label, value) in enumerate(zip(["X:", "Y:", "Width:", "Height:"], self.result_box)):
-            control = QDoubleSpinBox()
-            control.setRange(0.01, 0.98)
-            control.setDecimals(3)
-            control.setValue(float(value))
-            self.controls.append(control)
-            layout.addWidget(QLabel(label), row, 0)
-            layout.addWidget(control, row, 1)
-        mark = QPushButton("Mark and Advance")
-        mark.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(mark, 5, 0)
-        layout.addWidget(cancel, 5, 1)
-
-    def _finish(self):
-        x, y, width, height = [control.value() for control in self.controls]
-        if x + width > 1.0 or y + height > 1.0:
-            QMessageBox.warning(self, "SDI Image Box", "The image box must remain inside the die.")
-            return
-        self.result_box = [x, y, width, height]
         self.accept()

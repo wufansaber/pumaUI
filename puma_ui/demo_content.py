@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from copy import deepcopy
 from pathlib import Path
 
@@ -19,7 +20,7 @@ VIRTUAL_RECIPE_ID = "vert-seg0123"
 VIRTUAL_RECIPE_VERSION = 2
 DEMO_RECIPE_NAME = "PUMA_9980_VALIDATION"
 DEMO_COMPONENT_FILENAME = "PUMA_9980_FULL_SETUP"
-DEMO_CONTENT_VERSION = 2
+DEMO_CONTENT_VERSION = 3
 DEMO_RESULT_IDS = ("puma-demo-result-w01", "puma-demo-result-w02")
 
 
@@ -178,6 +179,11 @@ def prepare_loaded_recipe(recipe: dict) -> dict:
 
 
 def demo_recipe() -> dict:
+    return deepcopy(_photo_demo())
+
+
+@lru_cache(maxsize=1)
+def _photo_demo() -> dict:
     recipe = prepare_loaded_recipe(
         {
             "id": DEMO_RECIPE_ID,
@@ -205,33 +211,6 @@ def demo_recipe() -> dict:
     primary_test["name"] = "Test 1 - Fourier"
     primary_test["optics_name"] = f"DF-{DEFAULT_SCAN_LINE} Validation"
     primary_test["channels"][0]["use_fourier_filter"] = True
-    primary_test["fourier_trained"] = True
-    primary_test["fourier"].update(
-        {
-            "training_die": [0, 0],
-            "boxes": [
-                {
-                    "name": "Validation Box 1",
-                    "x": 0.18,
-                    "y": 0.20,
-                    "width": 0.24,
-                    "height": 0.18,
-                    "channels": [1],
-                }
-            ],
-            "analysis_valid": True,
-            "trained": True,
-        }
-    )
-    primary_test["light_training"].update(
-        {
-            "trained": True,
-            "noise_box_group": "Full Die",
-            "active_regions_enabled": False,
-            "sample_dies": [[0, 0], [3, 2], [-3, -2]],
-        }
-    )
-
     direct_light_test = default_test(
         2,
         recipe["wafer_properties"]["type"],
@@ -244,14 +223,6 @@ def demo_recipe() -> dict:
             "status": "Valid",
             "light_trained": True,
             "save_image_patches": True,
-        }
-    )
-    direct_light_test["care_areas"]["groups"] = deepcopy(primary_test["care_areas"]["groups"])
-    direct_light_test["light_training"].update(
-        {
-            "trained": True,
-            "noise_box_group": "Full Die",
-            "sample_dies": [[0, 0], [4, 1], [-4, -1]],
         }
     )
     recipe["tests"] = [primary_test, direct_light_test]
@@ -269,7 +240,7 @@ def demo_recipe() -> dict:
     recipe["run_setup"] = default_run_setup(recipe)
     recipe["run_setup"].update(
         {
-            "lot_id": "PUMA_VALIDATION_LOT",
+            "lot_id": "PUMA_DEMO_LOT",
             "wafer_id": "W01",
             "selected_tests": list(test_names),
             "instant_review": True,
@@ -287,7 +258,7 @@ def demo_recipe() -> dict:
     dbb = normalized_dbb_state(
         {
             "rdf_file": str(bundled_demo_root() / "design" / "PUMA_DEMO.rdf"),
-            "rdf_device": "DEMO-300",
+            "rdf_device": "PUMA-DEMO-300",
             "inspection_layer": "Metal-1",
             "registration_verified": True,
             "registered": True,
@@ -307,6 +278,8 @@ def demo_recipe() -> dict:
     recipe["dbb"] = dbb
     recipe["tests"][0]["run_dbb"] = True
     recipe["tests"][0]["dbb_classifier"] = {"name": "PUMA_DEMO_DBB", "type": "DBB"}
+    from .demo_setup import configure_photo_recipe
+    configure_photo_recipe(recipe, bundled_demo_root() / "design")
     return recipe
 
 
@@ -545,6 +518,21 @@ def ensure_virtual_figure_recipe(store, *, persist: bool = False) -> dict:
     )
 
 
+def demo_components(recipe):
+    components = {
+        "Wafer Layout": recipe["wafer_map"],
+        "Alignment": recipe["alignment"],
+        "Data Analysis": recipe["wafer_post_processing"],
+        "Lot Plan": recipe["lot_plan"],
+    }
+    for i, test in enumerate(recipe["tests"], 1):
+        components[f"Test {i}"] = test
+        components[f"{i}-Care Area"] = test["care_areas"]
+        components[f"{i}-Sensitivity"] = test["sensitivity"]
+        components[f"{i}-Sample Plan"] = test["sample_plan"]
+    return deepcopy(components)
+
+
 def ensure_demo_recipe(store, *, persist: bool = True) -> dict:
     """Install the bundled validation recipe without replacing operator edits."""
     existing = store.get_recipe(DEMO_RECIPE_ID)
@@ -565,21 +553,10 @@ def ensure_demo_recipe(store, *, persist: bool = True) -> dict:
         )
 
     component_source = demo_recipe()
-    tests = component_source["tests"]
-    components = {
-        "Wafer Layout": deepcopy(component_source["wafer_map"]),
-        "Alignment": deepcopy(component_source["alignment"]),
-        "Data Analysis": deepcopy(component_source["wafer_post_processing"]),
-        "Lot Plan": deepcopy(component_source["lot_plan"]),
-        "Test 1": deepcopy(tests[0]),
-        "1-Care Area": deepcopy(tests[0]["care_areas"]),
-        "1-Sensitivity": deepcopy(tests[0]["sensitivity"]),
-        "1-Sample Plan": deepcopy(tests[0]["sample_plan"]),
-    }
     store.install_component_bundle_if_missing(
         DEMO_COMPONENT_FILENAME,
         component_source,
-        components,
+        demo_components(component_source),
         persist=persist,
     )
     return existing

@@ -25,6 +25,14 @@ def process_events(delay: int = 15) -> None:
     QApplication.processEvents()
 
 
+def wait_for_image_grab(dialog):
+    for _ in range(200):
+        if not dialog.capture_timer.isActive():
+            return
+        process_events(20)
+    raise AssertionError("Segmentation image grab did not complete.")
+
+
 def click(widget) -> None:
     if not widget.isEnabled():
         raise AssertionError(f"Cannot click disabled widget: {widget!r}")

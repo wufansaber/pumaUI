@@ -67,7 +67,7 @@ from puma_ui.modules.inspection_tests.sensitivity import (
 )
 from puma_ui.qt_compat import QApplication, QDialog, QMessageBox, Qt
 
-from manual_ui_helpers import QTest, click, process_events, replace_text, select_combo, visible_button
+from manual_ui_helpers import QTest, click, process_events, replace_text, select_combo, visible_button, wait_for_image_grab
 
 
 class ManualInspectionSubdialogTests(unittest.TestCase):
@@ -905,7 +905,7 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         state = default_light_training_state()
         options = self.show_dialog(AdvancedLightOptionsDialog(state))
         self.assertFalse(options.high_endpoint.isEnabled())
-        select_combo(options.endpoint_mode, "Manual")
+        click(options.manual_radio)
         self.assertTrue(options.high_endpoint.isEnabled())
         options.high_endpoint.setValue(220)
         click(visible_button(options, "OK"))
@@ -1206,6 +1206,7 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
             click(visible_button(dialog, "Finish"))
         warning.assert_called_once()
         click(visible_button(dialog, "Grab Images"))
+        wait_for_image_grab(dialog)
         self.assertEqual(dialog.progress.value(), 100)
         click(visible_button(dialog, "Finish"))
         self.assertEqual(dialog.result(), QDialog.Accepted)

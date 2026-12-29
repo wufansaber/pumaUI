@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -59,6 +60,44 @@ def default_recipes_root() -> Path:
         return Path(configured)
     local_data = Path(os.environ.get("LOCALAPPDATA", Path.home()))
     return local_data / "Puma9980UI" / "Recipes"
+
+
+def segmentation_paths(root, image_set):
+    """Resolve portable capture IDs only within this machine's Images directory."""
+    if not isinstance(image_set, str) or len(image_set) != 32 or any(
+        c not in "0123456789abcdef" for c in image_set
+    ):
+        return ()
+    folder = Path(root) / image_set
+    return tuple(folder / f"Ch{n}.png" for n in (1, 2, 3))
+
+
+def _save_segmentation_images(recipe, root):
+    # Never replace a capture referenced by another copy of the recipe.
+    for test in recipe.get("tests") or []:
+        if not isinstance(test, dict):
+            continue
+        for site in (test.get("segmentation") or {}).get("sites") or []:
+            pending = site.pop("pending_images", None)
+            if pending is None and site.get("photo_rect") and site.get("grabbed") and not site.get("image_set"):
+                from .modules.inspection_tests.segmentation_grab import _encode_image, site_image
+                pending = [_encode_image(site_image(site, c)) for c in (1, 2, 3)]
+            if pending is None:
+                continue
+            if len(pending) != 3:
+                raise ValueError("A segmentation capture requires three channel images.")
+            image_set = uuid4().hex
+            paths = segmentation_paths(root, image_set)
+            paths[0].parent.mkdir(parents=True)
+            try:
+                for path, encoded in zip(paths, pending):
+                    path.write_bytes(base64.b64decode(encoded, validate=True))
+            except (OSError, ValueError):
+                for path in paths:
+                    path.unlink(missing_ok=True)
+                paths[0].parent.rmdir()
+                raise
+            site["image_set"] = image_set
 
 
 def safe_recipe_part(value, fallback: str) -> str:
@@ -229,6 +268,7 @@ class RecipeStore:
             path = local_data / "Puma9980UI" / "recipes.json"
         self.path = Path(path)
         self.recipes_root = self.path.parent / "Recipes"
+        self.images_root = self.path.parent / "Images"
         self._default_recipes = [deepcopy(recipe) for recipe in (default_recipes or [])]
         self._results_loaded = False
         self._results: list[dict] = []
@@ -654,6 +694,7 @@ class RecipeStore:
 
     def save_recipe(self, recipe: dict, *, event: str = "Save Recipe", detail: str = "") -> dict:
         saved = self._normalize_recipe(recipe)
+        _save_segmentation_images(saved, self.images_root)
         saved["last_modified"] = _now()
         saved["dirty"] = False
         managed_file = str(saved.get("path") or "").lower().endswith(".json")
@@ -742,7 +783,8 @@ class RecipeStore:
             "device": source_recipe.get("device", ""),
             "step": source_recipe.get("step", ""),
             "approval": source_recipe.get("approval") or "Engineering",
-            "wafer_diameter": (source_recipe.get("wafer_properties") or {}).get("diameter"),
+            "wafer_diameter": (source_recipe.get("wafer_properties") or {}).get("diameter")
+                              or (source_recipe.get("wafer_properties") or {}).get("diameter_mm"),
             "created": _now(),
             "version": 1,
             "components": deepcopy(components),
@@ -754,6 +796,8 @@ class RecipeStore:
         if previous is None:
             self._data["components"].append(bundle)
         else:
+            if previous.get("is_demo") and source_recipe.get("is_demo"):
+                bundle["is_demo"] = True
             bundle["id"] = previous.get("id") or bundle["id"]
             bundle["version"] = int(previous.get("version") or 1) + 1
             previous.clear()
@@ -784,7 +828,8 @@ class RecipeStore:
             "device": source_recipe.get("device", ""),
             "step": source_recipe.get("step", ""),
             "approval": source_recipe.get("approval") or "Engineering",
-            "wafer_diameter": (source_recipe.get("wafer_properties") or {}).get("diameter"),
+            "wafer_diameter": (source_recipe.get("wafer_properties") or {}).get("diameter")
+                              or (source_recipe.get("wafer_properties") or {}).get("diameter_mm"),
             "created": _now(),
             "version": 1,
             "is_demo": True,

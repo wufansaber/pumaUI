@@ -2530,6 +2530,13 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
         layout,
         test_layouts=test_layouts,
     )
+    if layout.get("photo_rect"):
+        from ...photo_wafer import die_rect
+        grid = InspectionGrid({}, layout)
+        for defect in defects:
+            col, row, u, v = grid.recipe_position(defect["x"], defect["y"])
+            dx, dy = grid.indices(col, row)
+            defect.update(photo_rect=die_rect(dx, dy), photo_uv=[u, v])
     dbb = recipe.get("dbb") or {}
     dbb_enabled = bool(dbb.get("enabled") and dbb.get("registered"))
     dbb_execution = {"enabled": dbb_enabled, "processed": 0, "sampled": 0, "clips": 0}

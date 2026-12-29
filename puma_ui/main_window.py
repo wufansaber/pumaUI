@@ -25,7 +25,9 @@ from .modules.results_review.dialogs import AdvancedReviewOpticsSettingsDialog, 
 from .modules.inspection_matching import InspectionMatchingUtilityDialog
 from .modules.inspection_tests import SamplePlanColorsDialog, TestsSetupDialog
 from .modules.inspection_tests.fourier import fourier_channel_training_score
-from .modules.inspection_tests.light_training import light_channel_metrics
+from .modules.inspection_tests.light_training import (
+    light_channel_metrics, noise_box_image, regional_light_rows,
+)
 from .modules.die_grid import InspectionGrid, care_rectangles, inspection_layout
 from .modules.inspection_tests.sample_plan import inspectable_die_count, paint_sample_grid
 from .modules.lot_plan import LotPlanDialog, update_lot_plan_tests, validate_lot_plan
@@ -498,6 +500,28 @@ class SamplePlanPreview(QWidget):
         self.setCursor(Qt.PointingHandCursor if self._over_magnifier(pos) else Qt.ArrowCursor)
 
 
+class LightChannelValues(QWidget):
+    """Keep the three overview columns aligned even for short values such as -1."""
+
+    def __init__(self):
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        self.columns = [QLabel() for _ in range(3)]
+        for label in self.columns:
+            label.setAlignment(Qt.AlignCenter)
+            layout.addWidget(label, 1)
+
+    def set_rows(self, rows):
+        for i, label in enumerate(self.columns):
+            label.setText("\n".join(row[i] if i < len(row) else "" for row in rows))
+
+    def text(self):
+        lines = [label.text().split("\n") for label in self.columns]
+        return "\n".join("    ".join(row).rstrip() for row in zip(*lines))
+
+
 class NoiseBoxStrip(QWidget):
     """Stacked PILO noise-box images shown in the recipe overview."""
 
@@ -505,6 +529,7 @@ class NoiseBoxStrip(QWidget):
         super().__init__(parent)
         self.zoom_callback = zoom_callback
         self.show_magnifier = show_magnifier
+        self.images = []
         self.setFixedSize(78 if show_magnifier else 150, 118 if show_magnifier else 220)
         self.setMouseTracking(True)
         if show_magnifier:
@@ -520,19 +545,10 @@ class NoiseBoxStrip(QWidget):
             left = 8
             top = 4
             width = self.width() - (28 if self.show_magnifier else 16)
-            bar_height = max(8, (self.height() - (22 if self.show_magnifier else 12)) // 6)
-            for index in range(6):
+            bar_height = max(8, (self.height() - 14) // 3)
+            for index, image in enumerate(self.images):
                 y = top + index * (bar_height + 2)
-                gradient_top = 245 - index * 28
-                gradient_bottom = max(20, gradient_top - 70)
-                painter.fillRect(left, y, width, bar_height, QColor(gradient_top, gradient_top, gradient_top))
-                painter.fillRect(
-                    left,
-                    y + bar_height // 2,
-                    width,
-                    bar_height - bar_height // 2,
-                    QColor(gradient_bottom, gradient_bottom, gradient_bottom),
-                )
+                painter.drawImage(QRectF(left, y, width, bar_height), image)
                 painter.setPen(QPen(QColor("#6a6a6a"), 1))
                 painter.drawRect(left, y, width, bar_height)
             if self.show_magnifier:
@@ -1878,7 +1894,7 @@ class PumaMainWindow(QMainWindow):
                 lambda: self.open_tests_setup(initial_module="light_level"),
             ),
             "test_sensitivity": (
-                "Sensitivity", "tests",
+                "Sensitivity Setup", "tests",
                 lambda: self.open_tests_setup(initial_module="sensitivity"),
             ),
             "test_defect_filters": (
@@ -1904,7 +1920,8 @@ class PumaMainWindow(QMainWindow):
         }
 
     def _navigate_to(self, route_key: str, *, record: bool = True):
-        if route_key in ("test_sample_plan", "test_fourier_filter", "test_care_areas", "test_light_level"):
+        if route_key in ("test_sample_plan", "test_fourier_filter", "test_care_areas", "test_light_level",
+                         "test_sensitivity"):
             return self.open_tests_setup(initial_module=route_key.removeprefix("test_"))
         if route_key == "select_inspection":
             return self.open_inspection_recipe()
@@ -2062,8 +2079,12 @@ class PumaMainWindow(QMainWindow):
                 route_key = "test_care_areas"
             elif route_key == "tests" and getattr(page, "light_training_page", None) is not None:
                 route_key = "test_light_level"
+            elif route_key == "tests" and getattr(page, "sensitivity_menu_active", False):
+                route_key = "test_sensitivity"
             if hasattr(self, "left_navigation"):
-                self.left_navigation.setVisible(route_key not in {"home", "run_commands", "test_care_areas", "test_light_level"})
+                self.left_navigation.setVisible(route_key not in {
+                    "home", "run_commands", "test_care_areas", "test_light_level", "test_sensitivity",
+                })
             self._sync_test_edit_actions(route_key)
         self.home_button.setChecked(route_key == "home")
         self._rebuild_breadcrumb(route_key)
@@ -2167,17 +2188,26 @@ class PumaMainWindow(QMainWindow):
     def _close_active_test_editor(self):
         page = self.workspace_stack.currentWidget()
         if isinstance(page, TestsSetupDialog):
-            editor = page.light_training_page or page.fourier_page or page.sample_plan_page or page.care_area_page
+            editor = (page.sensitivity_editor or page.light_training_page or page.fourier_page
+                      or page.sample_plan_page or page.care_area_page)
             if editor is not None:
                 editor.reject()
+                return True
+            if page.sensitivity_menu_active:
+                page.close_sensitivity_menu()
                 return True
         return False
 
     def _open_breadcrumb_target(self):
         button = self.sender()
         route_key = button.property("routeKey") if button is not None else None
-        if route_key == "tests" and self._close_active_test_editor():
-            return
+        if route_key == "tests":
+            page = self.workspace_stack.currentWidget()
+            if isinstance(page, TestsSetupDialog) and page.sensitivity_menu_active:
+                page.close_sensitivity_menu()
+                return
+            if self._close_active_test_editor():
+                return
         if route_key:
             self._navigate_to(str(route_key))
 
@@ -3323,7 +3353,7 @@ class PumaMainWindow(QMainWindow):
             width=160,
         )
         illumination = context["groups"]["Illumination Level Optimization"]
-        noise_preview = NoiseBoxStrip(zoom_callback=self.open_noise_box_zoom)
+        noise_preview = NoiseBoxStrip(zoom_callback=lambda i=context["index"]: self.open_noise_box_zoom(i))
         noise_preview.hide()
         context["noise_box_preview"] = noise_preview
         illumination.layout().insertWidget(1, noise_preview, alignment=Qt.AlignHCenter)
@@ -3508,26 +3538,18 @@ class PumaMainWindow(QMainWindow):
         title = self._overview_heading("Light Level Sensitivity", "Light Level")
         layout.addWidget(title)
         light_labels = context["light_level"]
-        for row in [
-            ("Channels", "CH1      CH2      CH3"),
-            ("Light Levels", "8.6       7.4       2.3"),
-            ("Camera Gains", "16.00    16.00    16.00"),
-            ("PILO Noise Values", "24.1     23.1     79.4"),
-            ("", ""),
-            ("Exposures", ""),
-        ]:
-            if not row[0] and not row[1]:
-                layout.addSpacing(12)
-                continue
-            line = QHBoxLayout()
-            name = QLabel(row[0])
-            name.setMinimumWidth(126)
-            line.addWidget(name)
-            value_label = QLabel(row[1])
-            light_labels[row[0]] = value_label
-            line.addWidget(value_label)
-            line.addStretch(1)
-            layout.addLayout(line)
+        context["light_names"] = {}
+        metrics = QGridLayout()
+        metrics.setColumnStretch(1, 1)
+        for i, key in enumerate(("Channels", "Light Levels", "Camera Gains", "PILO Noise Values",
+                                 "Exposures", "EDR")):
+            name = QLabel(key)
+            context["light_names"][key] = name
+            light_labels[key] = LightChannelValues()
+            metrics.addWidget(name, i, 0)
+            metrics.addWidget(light_labels[key], i, 1)
+        light_labels["Channels"].set_rows([["CH1", "CH2", "CH3"]])
+        layout.addLayout(metrics)
         layout.addStretch(1)
         grid.addWidget(group, row_index, column)
 
@@ -4362,11 +4384,15 @@ class PumaMainWindow(QMainWindow):
         recipe["path"] = str(recipe_folder_for(recipe, self.recipe_store.recipes_root))
         if recipe.get("status") == "Incomplete" and recipe.get("inspection") != "New":
             recipe["state"] = recipe.get("state") or "Recipe setup is incomplete."
-        saved = self.recipe_store.save_recipe(
-            recipe,
-            event="Save Inspection As" if save_copy else "Save Inspection",
-            detail=recipe.get("comments", ""),
-        )
+        try:
+            saved = self.recipe_store.save_recipe(
+                recipe,
+                event="Save Inspection As" if save_copy else "Save Inspection",
+                detail=recipe.get("comments", ""),
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Save Inspection", f"Could not save inspection.\n{error}")
+            return
         self._set_current_recipe(saved, message=f"Saved inspection {saved['inspection']}")
 
     def open_recipe_generation(self):
@@ -5054,7 +5080,7 @@ class PumaMainWindow(QMainWindow):
             if issue:
                 self.statusBar().showMessage(issue)
                 return False
-        if initial_module in ("sample_plan", "fourier_filter", "care_areas", "light_level"):
+        if initial_module in ("sample_plan", "fourier_filter", "care_areas", "light_level", "sensitivity"):
             # The overview and the Tests menu share one set of pending test edits.
             page = self._navigate_to("tests")
             if isinstance(page, TestsSetupDialog):
@@ -5069,6 +5095,8 @@ class PumaMainWindow(QMainWindow):
                     page._care_areas()
                 elif initial_module == "light_level":
                     page._light_training()
+                elif initial_module == "sensitivity":
+                    page.open_sensitivity_setup()
                 else:
                     page._sample_plan()
             return page
@@ -5089,6 +5117,7 @@ class PumaMainWindow(QMainWindow):
         development_wafer_ready = development_context["wafer_aligned"]
         dialog = TestsSetupDialog(
             self.current_recipe.get("tests", []),
+            images_root=self.recipe_store.images_root,
             npca_files=self.current_recipe.get("npca_files"),
             recipe_device=self.current_recipe.get("device", ""),
             design_registration=self.current_recipe.get("dbb"),
@@ -5118,12 +5147,10 @@ class PumaMainWindow(QMainWindow):
             parent=self,
         )
         dialog.pages.currentChanged.connect(lambda _index: self._tests_page_changed(dialog))
+        dialog.test_menus.currentChanged.connect(lambda _index: self._tests_page_changed(dialog))
         if initial_module is None:
             dialog.on_edit_state_changed = self._sync_test_edit_actions
-        route_key = {
-            "sensitivity": "test_sensitivity",
-            "defect_filters": "test_defect_filters",
-        }.get(initial_module, "tests")
+        route_key = "test_defect_filters" if initial_module == "defect_filters" else "tests"
         page = self._show_workspace_dialog(
             route_key,
             dialog,
@@ -7787,14 +7814,12 @@ class PumaMainWindow(QMainWindow):
         dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         self.statusBar().showMessage("Wafer Map image closed")
 
-    def open_noise_box_zoom(self):
-        dialog = OverviewPreviewDialog(
-            "PILO Noise Box Images",
-            NoiseBoxStrip(show_magnifier=False),
-            self,
-        )
-        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        self.statusBar().showMessage("PILO Noise Box images closed")
+    def open_noise_box_zoom(self, index=0):
+        preview = self.test_overview_contexts[index]["noise_box_preview"]
+        expand = preview.width() == 78
+        preview.setFixedSize(158 if expand else 78, 220 if expand else 118)
+        preview.setToolTip("Click the magnifier to restore the preview" if expand
+                           else "Click the magnifier to view the PILO Noise Box images")
 
     def open_care_area_zoom(self, index=0):
         source = self.test_overview_contexts[index]["care_preview"]
@@ -8315,12 +8340,16 @@ class PumaMainWindow(QMainWindow):
         properties = {
             "Test Name": test.get("name", "No Test"),
             "Orientation": self._overview_orientation(test.get("orientation")) if present else "-",
-            "Light Trained": "Trained on tool" if test.get("light_trained") else "Not trained",
+            "Light Trained": (
+                "Not trained" if not test.get("light_trained")
+                else "Trained on simulator" if light_training.get("training_source") == "simulator"
+                else "Trained on tool"
+            ),
             "Save Patch Images": "Yes" if test.get("save_image_patches") else "No",
             "Save Feature Vectors": "Yes" if test.get("save_feature_vectors") else "No",
             "iDO Classifier": ido_name,
             "RBB Recipe": self._overview_rbb_recipe(test),
-            "Dynamic Range": light_training.get("dynamic_range", "-") if present else "-",
+            "Dynamic Range": light_training.get("dynamic_range", "Extended") if present else "-",
         }
         for label, value in properties.items():
             self._set_test_overview_value(
@@ -8339,29 +8368,32 @@ class PumaMainWindow(QMainWindow):
                 "Inspection Optics", label, value, test_index=test_index
             )
 
-        noise_group = light_training.get("noise_box_group") or "-"
-        self._set_test_overview_value(
-            "Illumination Level Optimization",
-            "Noise Boxes",
-            noise_group,
-            test_index=test_index,
-        )
         algorithm = str(light_training.get("algorithm") or "")
-        noise_defined = bool(light_training.get("noise_box")) and (
+        legacy = algorithm == "Legacy Light Training"
+        box = light_training.get("captured_noise_box" if legacy else "noise_box") or []
+        noise_defined = len(box) == 4 and box[2] > 0 and box[3] > 0 and (
             bool(str(light_training.get("noise_box_group") or "").strip())
             or bool(light_training.get("trained"))
         )
         recipe_saved = not bool((self.current_recipe or {}).get("dirty"))
         show_noise_images = (
             present
-            and algorithm.startswith("Puma")
-            and "legacy" not in algorithm.lower()
+            and (algorithm.startswith("Puma") or legacy)
             and noise_defined
-            and recipe_saved
+            and light_training.get("capture_noise_box_image", True)
+            and (recipe_saved or light_training.get("trained"))
         )
         noise_preview = context.get("noise_box_preview")
+        self._set_test_overview_value(
+            "Illumination Level Optimization", "Noise Boxes",
+            "CH1, CH2, CH3" if show_noise_images else "-", test_index=test_index,
+        )
         if noise_preview is not None:
+            noise_preview.images = [
+                noise_box_image(channel, box, test.get("care_areas")) for channel in (1, 2, 3)
+            ] if show_noise_images else []
             noise_preview.setVisible(show_noise_images)
+            noise_preview.update()
 
         for index in range(3):
             channel = channels[index] if index < len(channels) else {}
@@ -8388,20 +8420,28 @@ class PumaMainWindow(QMainWindow):
         light_channels = list(light_training.get("channels") or channels)[:3]
         light_metrics = [light_channel_metrics(item) for item in light_channels]
 
-        def joined_metric(key):
-            if not light_metrics:
-                return "-"
-            return "    ".join(item[key] for item in light_metrics)
-
-        context["light_level"]["Light Levels"].setText(joined_metric("light_level"))
-        context["light_level"]["Camera Gains"].setText(joined_metric("camera_gain"))
-        context["light_level"]["PILO Noise Values"].setText(joined_metric("pilo_noise"))
-        exposures = [item["exposure"] for item in light_metrics]
-        if not any(exposures):
-            exposure_text = "-"
-        else:
-            exposure_text = "    ".join(value or "-" for value in exposures)
-        context["light_level"]["Exposures"].setText(exposure_text)
+        light = context["light_level"]
+        light["Light Levels"].set_rows([[m["light_level"] for m in light_metrics] or ["-"]])
+        light["Camera Gains"].set_rows([[m["camera_gain"] for m in light_metrics] or ["-"]])
+        light["PILO Noise Values"].set_rows([["-1" if legacy else m["pilo_noise"] for m in light_metrics]])
+        exposure_mode = light_training.get("dynamic_range") == "Exposure Control"
+        rows = list(regional_light_rows(light_channels, exposure_mode))
+        for key in ("Exposures", "EDR"):
+            name, value = context["light_names"][key], context["light_level"][key]
+            active = exposure_mode if key == "Exposures" else not exposure_mode and bool(rows)
+            name.setVisible(active)
+            value.setVisible(active)
+            if not active:
+                value.set_rows([])
+            elif rows:
+                prefix = "Exposures (%)" if exposure_mode else "EDR"
+                name.setText("\n".join(f"{prefix}  {region}" for region, _ in rows))
+                value.set_rows([values for _, values in rows])
+            else:
+                name.setText(key)
+                value.set_rows([[m["exposure"] or "-" for m in light_metrics] or ["-"]])
+        for labels in (context["light_names"], context["light_level"]):
+            labels["PILO Noise Values"].setVisible(algorithm.startswith("Puma") or legacy)
 
         regions = sensitivity.get("regions") or {}
         region_names = list(regions) or ["-"]

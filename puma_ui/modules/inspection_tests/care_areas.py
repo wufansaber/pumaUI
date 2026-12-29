@@ -7,6 +7,7 @@ from random import Random
 from pathlib import Path
 
 from .. import stage_link
+from ...photo_wafer import die_rect, photo_die
 from ..care_area_components import component_metadata, read_component
 from ..die_grid import (
     InspectionGrid, excluded_group, intersection_sources, region_type, threshold_expansion_order, wafer_care_area,
@@ -3521,6 +3522,10 @@ class CareAreasDialog(QDialog):
         if self.canvas.measurement_enabled:
             self.canvas.clear_tape()
         self.state["selected_die"] = list(selected_die)
+        if self.state.get("photo_rect"):
+            self.state["photo_rect"] = die_rect(*selected_die)
+            self.canvas.die_image = QPixmap.fromImage(photo_die(self.state))
+            self.canvas.update()
         self._update_report_controls()
 
     def _select_die(self):
@@ -4028,6 +4033,8 @@ class CareAreasDialog(QDialog):
 
 
 class CareAreaCanvas(QWidget):
+    view_background = "#71848b"
+
     def __init__(
         self,
         state,
@@ -4082,7 +4089,8 @@ class CareAreaCanvas(QWidget):
         self.derived_preview = []
         self.history = []
         self.redo_stack = []
-        self.die_image = self._build_simulated_die_image(1200, 1200)
+        image = photo_die(state)
+        self.die_image = QPixmap.fromImage(image) if image is not None else self._build_simulated_die_image(1200, 1200)
         self.macro_image = QPixmap()
         self.setMinimumSize(240, 160)
         self.horizontal_scroll = QScrollBar(Qt.Horizontal, self)
@@ -4178,6 +4186,8 @@ class CareAreaCanvas(QWidget):
         scale = 384 / max(width_um, height_um, 1)
         width, height = (max(2, round(size * scale)) for size in (width_um, height_um))
         image = self.die_image.scaled(width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).toImage()
+        if self.state.get("photo_rect"):
+            return QPixmap.fromImage(image)
         noise = Random(str(self.state["selected_die"]))
         previous = None
         for y in range(height):
@@ -4631,7 +4641,7 @@ class CareAreaCanvas(QWidget):
         try:
             show_image = self.show_image and self.correction is None
             macro_visible = show_image and self.image_acquired and self.macro_image_visible
-            painter.fillRect(self.rect(), QColor("#646464" if macro_visible else "#71848b"))
+            painter.fillRect(self.rect(), QColor("#646464" if macro_visible else self.view_background))
             view_left, view_top, view_width, view_height = self._view_geometry()
             if self.state.get("coordinate_space") == "wafer":
                 outline = QPainterPath()
@@ -4663,7 +4673,7 @@ class CareAreaCanvas(QWidget):
                     int(view_width),
                     int(view_height),
                 )
-            if show_image and not macro_visible and self.state.get("coordinate_space") != "wafer":
+            if show_image and not macro_visible and self.state.get("coordinate_space") != "wafer" and not self.state.get("photo_rect"):
                 grid_color = QColor("#9db0b3")
                 grid_color.setAlpha(image_opacity)
                 painter.setPen(QPen(grid_color, 1))

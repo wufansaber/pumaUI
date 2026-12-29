@@ -448,7 +448,6 @@ class ManualRecipeOrientationWorkflowTests(unittest.TestCase):
         self.assertEqual(page.stage_orientation, ORIENTATIONS[1])
         self.assertTrue(all(page.module_buttons[key].isEnabled() for key in gated))
         page.test_selection.setCurrentText("All Tests")
-        page.retrain_light.setChecked(True)
         page.do_not_retrain_valid.setChecked(False)
         with patch.object(QMessageBox, "warning") as warning:
             page._retrain()

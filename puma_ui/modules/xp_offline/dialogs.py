@@ -309,14 +309,19 @@ class RecipeComparatorDialog(QDialog):
         for row_index, row in enumerate(rows):
             self.comparison.setItem(row_index, 0, QTableWidgetItem(row["parameter"]))
             for column, value in enumerate(row["values"], 1):
-                item = QTableWidgetItem(str(value));
+                item = QTableWidgetItem(str(value))
+                if value is None and "exposure" in row["parameter"]:
+                    item.setText("")
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 if row["different"][column - 1]: item.setBackground(QColor("#dff4da"))
                 self.comparison.setItem(row_index, column, item)
         test_rows = [row for row in rows if row["category"] == "tests"]
         self.tests_table.setColumnCount(self.comparison.columnCount()); self.tests_table.setHorizontalHeaderLabels(["Test Parameter"] + [item.get("inspection", "") for item in self.loaded_recipes]); self.tests_table.setRowCount(len(test_rows))
         for row_index, row in enumerate(test_rows):
             self.tests_table.setItem(row_index, 0, QTableWidgetItem(row["parameter"]))
-            for column, value in enumerate(row["values"], 1): self.tests_table.setItem(row_index, column, QTableWidgetItem(str(value)))
+            for column, value in enumerate(row["values"], 1):
+                blank = value is None and "exposure" in row["parameter"]
+                self.tests_table.setItem(row_index, column, QTableWidgetItem("" if blank else str(value)))
         self._building_comparison = False
 
     def _edit_parameter(self, item):

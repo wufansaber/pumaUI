@@ -23,6 +23,7 @@ from ...qt_compat import (
     QFileDialog,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -31,6 +32,7 @@ from ...qt_compat import (
     QMessageBox,
     QPainter,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QStyle,
@@ -65,6 +67,7 @@ from .light_training import (
     default_light_training_state,
     light_level_editor,
     normalized_light_training_state,
+    simulate_light_training,
     validate_light_training_state,
 )
 from .nef import (
@@ -86,8 +89,13 @@ from .nanopoint import (
     validate_nanopoint_state,
 )
 from .sample_plan import SamplePlanDialog, default_sample_plan, normalized_sample_plan
-from .segmentation import SegmentationDialog, default_segmentation_state, validate_segmentation_regions
-from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, die_coverage, wafer_coverage
+from .segmentation_grab import load_site_images
+from .segmentation import (
+    SegmentationDialog, SegmentationImageGrabDialog, SegmentationSetupDialog,
+    SingleDieInspectionDialog, default_segmentation_state, normalized_segmentation_state,
+    validate_segmentation_regions,
+)
+from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, die_coverage, excluded_group, wafer_coverage
 from .sensitivity import (
     SensitivityDialog,
     default_sensitivity_state,
@@ -322,6 +330,15 @@ def training_care_state(test):
     return state
 
 
+def _apply_light_training(test, state):
+    test["light_training"] = state
+    test["light_trained"] = bool(state.get("trained"))
+    for channel, trained in zip(test["channels"], state["channels"]):
+        for key in ("light_level", "exposure", "edr"):
+            if key in trained:
+                channel[key] = trained[key]
+
+
 def has_inspection_area(test):
     rectangles = care_rectangles(test)
     if (test.get("care_areas") or {}).get("coordinate_space") == "wafer":
@@ -535,6 +552,7 @@ class TestsSetupDialog(QDialog):
         npca_files=None,
         recipe_device="",
         design_registration=None,
+        images_root=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -544,6 +562,7 @@ class TestsSetupDialog(QDialog):
         self.optics_files = default_inspection_optics_files() if optics_files is None else optics_files
         self.on_edit_state_changed = None
         self.wafer_type = wafer_type
+        self.images_root = images_root
         self.wafer_orientation = canonical_orientation(str(wafer_orientation))
         self.inner_die_defined = bool(inner_die_defined)
         self.wafer_loaded = bool(wafer_loaded)
@@ -581,6 +600,8 @@ class TestsSetupDialog(QDialog):
         self.nanopoint_page = None
         self.care_area_page = None
         self.light_training_page = None
+        self.sensitivity_editor = None
+        self._sensitivity_action = None
         self.stage_orientation = (
             self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
         )
@@ -607,7 +628,7 @@ class TestsSetupDialog(QDialog):
         handlers = {
             "fourier_filter": self._fourier_training,
             "light_level": self._light_training,
-            "sensitivity": self._sensitivity_setup,
+            "sensitivity": self.open_sensitivity_setup,
             "defect_filters": self._sensitivity_setup,
             "care_areas": self._care_areas,
             "sample_plan": self._sample_plan,
@@ -640,12 +661,11 @@ class TestsSetupDialog(QDialog):
             return "Rotate the wafer to the Test Orientation first."
         return issue
 
-    def _retrain_hint(self):
-        if self._wafer_ready():
-            return ""
-        if self.wafer_type == "Blank":
-            return "Load a wafer before retraining."
-        return "Load and align a wafer before retraining."
+    def _refresh_retrain_access(self):
+        # An offline recipe can have alignment data without a wafer on the stage.
+        ready = self.wafer_loaded and self.wafer_aligned and self.stage_ready
+        self.retrain_group.setEnabled(ready)
+        self.retrain_button.setToolTip("" if ready else "Load and align a wafer before retraining.")
 
     def update_wafer_context(
         self,
@@ -663,19 +683,7 @@ class TestsSetupDialog(QDialog):
         if die_size_um is not None:
             self.die_size_um = [float(value) for value in die_size_um[:2]]
             self._sync_blank_dimensions()
-        retrain_ready = self._wafer_ready()
-        for widget_name in (
-            "test_selection",
-            "retrain_light",
-            "retrain_fourier",
-            "do_not_retrain_valid",
-            "retrain_button",
-        ):
-            widget = getattr(self, widget_name, None)
-            if widget is not None:
-                widget.setEnabled(retrain_ready)
-        if hasattr(self, "retrain_button"):
-            self.retrain_button.setToolTip(self._retrain_hint())
+        self._refresh_retrain_access()
         if self.care_area_page is not None:
             self.care_area_page.update_access(self._care_area_issue(), self.wafer_aligned)
         if self.nanopoint_page is not None:
@@ -716,15 +724,29 @@ class TestsSetupDialog(QDialog):
             QFrame#rightPanel { background: #e7e4dc; border-left: 1px solid #a8a49a; }
             """
         )
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        # Keep the command column outside the stack that switches the editor.
+        sidebar = QWidget()
+        column = QVBoxLayout(sidebar)
+        column.setContentsMargins(8, 8, theme.PANE_GAP, 8)
+        self.test_menus = QStackedWidget()
+        self.test_menus.setFixedWidth(132)
+        self.test_menus.addWidget(self._left_menu())
+        self.test_menus.addWidget(self._sensitivity_menu())
+        column.addWidget(self.test_menus)
+        layout.addWidget(sidebar)
         self.pages = QStackedWidget()
-        layout.addWidget(self.pages)
+        layout.addWidget(self.pages, 1)
         self.summary_page = QWidget()
         self.pages.addWidget(self.summary_page)
+        self.pages.currentChanged.connect(
+            lambda index: sidebar.setVisible(index == 0 or self.sensitivity_editor is not None)
+        )
         root = QHBoxLayout(self.summary_page)
         theme.apply_layout(root, 8, 8, theme.PANE_GAP)
-        root.addWidget(self._left_menu())
+        root.setContentsMargins(0, 8, 8, 8)
 
         center = QVBoxLayout()
         # The application theme sizes standalone controls taller than a table row.
@@ -795,7 +817,7 @@ class TestsSetupDialog(QDialog):
             "Light Training": self._light_training,
             "Segmentation": self._segmentation,
             "Sample Plan": self._sample_plan,
-            "Sensitivity\nSetup": self._sensitivity_setup,
+            "Sensitivity\nSetup": self.open_sensitivity_setup,
         }
         self.module_buttons = {}
         for label, handler in handlers.items():
@@ -809,53 +831,116 @@ class TestsSetupDialog(QDialog):
         layout.addWidget(end)
         return panel
 
+    def _sensitivity_menu(self):
+        panel = QFrame()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setSpacing(12)
+        self.sensitivity_buttons = {}
+        for name, label in (
+            ("grab", "Segmentation\nImage Grab"),
+            ("setup", "Segmentation\nSetup"),
+            ("sdi", "Single Die\nInspection"),
+            ("sensitivity", "Sensitivity"),
+        ):
+            button = ClassicButton(label)
+            button.setMinimumHeight(48)
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, action=name: self._switch_sensitivity_editor(action))
+            layout.addWidget(button)
+            self.sensitivity_buttons[name] = button
+        self.sensitivity_notice = QLabel("Choose Finish or Cancel before switching.")
+        self.sensitivity_notice.setWordWrap(True)
+        self.sensitivity_notice.hide()
+        layout.addWidget(self.sensitivity_notice)
+        layout.addStretch()
+        end = ClassicButton("End")
+        end.clicked.connect(lambda: self._switch_sensitivity_editor(None))
+        layout.addWidget(end)
+        return panel
+
+    @property
+    def sensitivity_menu_active(self):
+        return self.test_menus.currentIndex() == 1
+
+    def open_sensitivity_setup(self):
+        """Enter the image workspace directly when the selected test is ready."""
+        self.test_menus.setCurrentIndex(1)
+        self._open_sensitivity_editor("setup")
+
+    def _switch_sensitivity_editor(self, action):
+        for name, button in self.sensitivity_buttons.items():
+            button.setChecked(name == self._sensitivity_action)
+        if self.sensitivity_editor is not None:
+            if action == self._sensitivity_action:
+                return
+            if self._sensitivity_dirty():
+                self.sensitivity_notice.show()
+                return
+            self.sensitivity_editor.reject()
+        if action is None:
+            self.close_sensitivity_menu()
+        else:
+            self._open_sensitivity_editor(action)
+
+    def close_sensitivity_menu(self):
+        if self.sensitivity_editor is not None:
+            self.sensitivity_editor.reject()
+        self.test_menus.setCurrentIndex(0)
+        self.workflow_hint.setText(self.default_workflow_hint)
+        self.module_buttons["Sensitivity\nSetup"].setFocus()
+
     def _right_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("rightPanel")
         panel.setFixedWidth(220)
+        panel.setStyleSheet("""
+            QGroupBox { margin-top: 6px; padding-top: 9px; border: 1px solid #c6c2b7; }
+            QGroupBox::title { subcontrol-origin: margin; left: 7px; padding: 0 4px; }
+            QGroupBox::title:enabled { color: #174eac; }
+        """)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(9, 9, 9, 9)
+        layout.setSpacing(6)
         self.current_label = QLabel("Current Test:  Test 1")
-        self.current_label.setStyleSheet("font-weight: 700;")
+        self.current_label.setAlignment(Qt.AlignCenter)
+        self.current_label.setStyleSheet("font-weight: 700; font-size: 14px; padding: 5px;")
         layout.addWidget(self.current_label)
-        self.defined_only = QCheckBox("Defined Tests Only")
-        self.defined_only.toggled.connect(self._rebuild_matrix)
-        layout.addWidget(self.defined_only)
+        selection = QGroupBox("Test Selection")
+        selection_layout = QVBoxLayout(selection)
+        self.test_filter = QComboBox()
+        self.test_filter.addItems(["All Tests", "Defined Tests Only"])
+        self.test_filter.currentIndexChanged.connect(self._rebuild_matrix)
+        selection_layout.addWidget(self.test_filter)
+        layout.addWidget(selection)
+
+        self.retrain_group = QGroupBox("Retrain Test")
+        retrain = QVBoxLayout(self.retrain_group)
+        self.test_selection = QComboBox()
+        self.test_selection.addItems(["Current Test", "All Tests"])
+        retrain.addWidget(self.test_selection)
+        self.do_not_retrain_valid = QCheckBox("Do not retrain valid tests")
+        self.do_not_retrain_valid.setChecked(True)
+        retrain.addWidget(self.do_not_retrain_valid)
+        retrain.addSpacing(6)
+        self.retrain_button = QPushButton("Retrain")
+        self.retrain_button.setMinimumWidth(96)
+        self.retrain_button.clicked.connect(self._retrain)
+        retrain.addWidget(self.retrain_button, 0, Qt.AlignHCenter)
+        layout.addWidget(self.retrain_group)
+        self._refresh_retrain_access()
+
         self.stage_label = QLabel()
         self.stage_label.setWordWrap(True)
         layout.addWidget(self.stage_label)
         self.rotate_test_button = QPushButton("Rotate Wafer")
         self.rotate_test_button.clicked.connect(self.rotate_to_current_test)
         layout.addWidget(self.rotate_test_button)
-        layout.addWidget(QLabel("Test Selection"))
-        self.test_selection = QComboBox()
-        self.test_selection.addItems(["Current Test", "All Tests"])
-        layout.addWidget(self.test_selection)
         layout.addWidget(QLabel("Result Test"))
         self.result_test = QComboBox()
         self.result_test.currentIndexChanged.connect(self._select_test)
         layout.addWidget(self.result_test)
-        layout.addWidget(QLabel("Retrain"))
-        self.retrain_light = QCheckBox("Light")
-        self.retrain_fourier = QCheckBox("Fourier Filter")
-        layout.addWidget(self.retrain_light)
-        layout.addWidget(self.retrain_fourier)
-        self.do_not_retrain_valid = QCheckBox("Do not retrain valid tests")
-        layout.addWidget(self.do_not_retrain_valid)
-        self.retrain_button = QPushButton("Retrain")
-        self.retrain_button.clicked.connect(self._retrain)
-        layout.addWidget(self.retrain_button)
-        retrain_ready = self._wafer_ready()
-        for widget in (
-            self.test_selection,
-            self.retrain_light,
-            self.retrain_fourier,
-            self.do_not_retrain_valid,
-            self.retrain_button,
-        ):
-            widget.setEnabled(retrain_ready)
-        self.retrain_button.setToolTip(self._retrain_hint())
-        layout.addSpacing(14)
+        layout.addSpacing(4)
         hint = QLabel(
             "Select a test heading, then use Edit > Copy Test or Paste Test. "
             "To delete a test, select No Test in its Mode cell."
@@ -893,7 +978,7 @@ class TestsSetupDialog(QDialog):
                     care.update(coordinate_space="wafer", die_size_um=list(self.die_size_um))
                     test["care_areas"] = care
 
-    def _rebuild_matrix(self, checked: bool = False):
+    def _rebuild_matrix(self):
         self._sync_blank_dimensions()
         self.add_test_button.setEnabled(self._can_add_test())
         self.add_test_button.setToolTip(f"Maximum tests per recipe: {self.maximum_tests}")
@@ -901,7 +986,7 @@ class TestsSetupDialog(QDialog):
         visible_indexes = [
             index
             for index, test in enumerate(self.tests)
-            if not self.defined_only.isChecked() or test.get("mode") != "No Test"
+            if self.test_filter.currentIndex() == 0 or test.get("mode") != "No Test"
         ]
         self.visible_indexes = visible_indexes
         self.matrix.clear()
@@ -1408,6 +1493,8 @@ class TestsSetupDialog(QDialog):
     def _mark_incomplete(self, index):
         self.tests[index]["status"] = "Incomplete"
         self.changed = True
+        if self.sensitivity_menu_active and index == self.current_test and self.sensitivity_editor is None:
+            self._refresh_sensitivity_buttons()
         if index in self.visible_indexes:
             row = next(i for i, (_, field, _) in enumerate(self.PARAMETER_ROWS) if field == "estimated_time")
             self.matrix.cellWidget(row, self.visible_indexes.index(index) + 1).setText("00:00")
@@ -1500,7 +1587,7 @@ class TestsSetupDialog(QDialog):
             f"{test['name']} requires {test['orientation']}. The wafer is at {self.stage_orientation}. "
             "Select this test and click Rotate Wafer before continuing."
         )
-        if title == "Light Training" or (title == "Retrain" and self.retrain_light.isChecked()):
+        if title in ("Light Training", "Retrain"):
             self.workflow_hint.setText(message)
         else:
             QMessageBox.warning(self, title, message)
@@ -1547,6 +1634,14 @@ class TestsSetupDialog(QDialog):
         test_defined = test.get("mode") != "No Test"
         for button in self.module_buttons.values():
             button.setEnabled(test_defined)
+        if self.sensitivity_menu_active:
+            self._refresh_sensitivity_buttons()
+        if isinstance(self.sensitivity_editor, SingleDieInspectionDialog):
+            self.sensitivity_editor.update_capture_access(self._sdi_issue(test))
+        elif isinstance(self.sensitivity_editor, SegmentationImageGrabDialog):
+            self.sensitivity_editor.update_capture_access(
+                self._segmentation_issue(test) or self._segmentation_stage_issue()
+            )
         mismatch = test_defined and not self._orientation_matches(self.current_test)
         self.stage_label.setText(
             f"Wafer: {self.stage_orientation}" + (f"\nTest: {test['orientation']}" if mismatch else "")
@@ -2021,40 +2116,31 @@ class TestsSetupDialog(QDialog):
         self._rebuild_matrix()
 
     def _retrain(self):
-        def notify(popup, message):
-            if self.retrain_light.isChecked():
-                self.workflow_hint.setText(message)
-            else:
-                popup(self, "Retrain", message)
+        self._retrain_batch(run_light=True, run_ff=False)
 
+    def _retrain_batch(self, *, run_light, run_ff):
         self._refresh_external_wafer_context()
-        if not self._wafer_ready():
-            notify(QMessageBox.warning, self.retrain_button.toolTip())
+        if not self.retrain_group.isEnabled():
+            self.workflow_hint.setText(self.retrain_button.toolTip())
             return
         candidates = (
             range(len(self.tests))
             if self.test_selection.currentText() == "All Tests"
             else [self.current_test]
         )
-        indexes = [
-            index
-            for index in candidates
-            if self.tests[index].get("mode") != "No Test"
-            and not (
-                self.do_not_retrain_valid.isChecked()
-                and self.tests[index].get("status") == "Valid"
-            )
-        ]
+        defined = [i for i in candidates if self.tests[i].get("mode") != "No Test"]
+        # An unrelated change can make the test incomplete without invalidating light levels.
+        trained_key = "light_trained" if run_light else "fourier_trained"
+        indexes = defined
+        if self.do_not_retrain_valid.isChecked():
+            indexes = [i for i in defined if not self.tests[i].get(trained_key)]
         if not indexes:
-            notify(QMessageBox.information, "No defined tests require retraining.")
+            self.workflow_hint.setText(
+                "Selected tests are already trained." if defined else "No defined tests in the selected scope."
+            )
             return
         # Preflight the entire selection before changing any trained flags.
         if any(not self._require_test_orientation("Retrain", index) for index in indexes):
-            return
-        run_ff = self.retrain_fourier.isChecked()
-        run_light = self.retrain_light.isChecked()
-        if not (run_ff or run_light):
-            notify(QMessageBox.information, "Select Fourier Filter or Light to retrain.")
             return
         pending = {}
         for index in indexes:
@@ -2069,10 +2155,9 @@ class TestsSetupDialog(QDialog):
             elif run_light:
                 errors = _selected_fourier_errors(test)
             if errors:
-                notify(
-                    QMessageBox.warning,
+                self.workflow_hint.setText(
                     "Open Fourier Filter Training and correct the setup first.\n"
-                    f"{test['name']}: {errors[0]}",
+                    f"{test['name']}: {errors[0]}"
                 )
                 return
 
@@ -2087,29 +2172,34 @@ class TestsSetupDialog(QDialog):
                 self._apply_fourier_training(candidate, trained)
             if run_light:
                 light = normalized_light_training_state(candidate["light_training"])
+                layout = self._fourier_layout(candidate)
+                care = training_care_state(candidate)
                 errors = validate_light_training_state(
                     light,
                     candidate.get("focus_mode", "Median Die"),
-                    training_care_state(candidate),
+                    care,
                     self.die_size_um,
+                    layout,
                 )
                 if errors:
-                    notify(QMessageBox.warning, f"{test['name']}: {errors[0]}")
+                    self.workflow_hint.setText(f"{test['name']}: {errors[0]}")
                     return
-                light["trained"] = True
-                candidate["light_training"] = light
-                candidate["light_trained"] = True
+                simulate_light_training(light, care, layout)
+                if not train_filter:
+                    candidate["channels"] = deepcopy(test["channels"])
+                _apply_light_training(candidate, light)
             pending[index] = candidate
         for index, candidate in pending.items():
             self.tests[index].update(candidate)
             self._mark_incomplete(index)
         self._populate_channels()
         self._refresh_module_buttons()
-        notify(
-            QMessageBox.information,
-            f"Training data refreshed for {len(pending)} test(s)."
-            + ("\nNaturally filtered arrays skipped." if len(pending) < len(indexes) else ""),
-        )
+        message = f"Retrained {len(pending)} {'test' if len(pending) == 1 else 'tests'}."
+        if len(defined) > len(indexes):
+            message += f" Already trained and skipped: {len(defined) - len(indexes)}."
+        if len(pending) < len(indexes):
+            message += "\nNaturally filtered arrays skipped."
+        self.workflow_hint.setText(message)
 
     def _fourier_layout(self, test):
         layout = dict(self.orientation_maps.get(test["orientation"], self.wafer_map) or {})
@@ -2465,7 +2555,7 @@ class TestsSetupDialog(QDialog):
             focus_mode=test.get("focus_mode", "Median Die"),
             care_areas=care_state,
             die_size_um=self.die_size_um,
-            wafer_map=self.orientation_maps.get(test["orientation"], self.wafer_map),
+            wafer_map=self._fourier_layout(test),
             orientation=test["orientation"],
             parent=self.pages,
         )
@@ -2490,48 +2580,175 @@ class TestsSetupDialog(QDialog):
         if result != QDialog.Accepted or dialog.result_state is None:
             return
         test = self.tests[self.light_training_index]
-        test["light_training"] = deepcopy(dialog.result_state)
-        test["light_trained"] = bool(dialog.result_state.get("trained"))
-        for index, trained_channel in enumerate(dialog.result_state.get("channels", [])):
-            if index < len(test["channels"]):
-                test["channels"][index]["light_level"] = trained_channel["light_level"]
-                test["channels"][index]["exposure"] = trained_channel["exposure"]
-                test["channels"][index]["edr"] = trained_channel["edr"]
+        _apply_light_training(test, deepcopy(dialog.result_state))
         self._mark_incomplete(self.light_training_index)
         self._populate_channels()
         self._refresh_module_buttons()
 
+    def _segmentation_issue(self, test):
+        if test.get("mode") == "No Test":
+            return "Select a defined test."
+        if len(self.die_size_um) != 2 or min(self.die_size_um) <= 0:
+            return "Define die dimensions before Segmentation."
+        if self.wafer_type != "Blank" and not self.wafer_geometry_defined:
+            return "Complete wafer geometry and Wafer Map before Segmentation."
+        if error := scan_error(test.get("inspection_optics")):
+            return error
+        if not any(channel.get("enabled") for channel in test["channels"]):
+            return "Enable a collection channel before Segmentation."
+        if not has_inspection_area(test) or not self._care_geometry_matches(test["care_areas"]):
+            return "Define Care Areas before Segmentation."
+        if not test.get("light_trained"):
+            return "Complete Light Training before Segmentation."
+        if _selected_fourier_errors(test):
+            return "Complete Fourier Filter Training for the selected channels before Segmentation."
+        return ""
+
+    @staticmethod
+    def _segmentation_groups(test):
+        return [group for group in training_care_state(test)["groups"]
+                if group.get("enabled", True) and not excluded_group(group)
+                and "Page Break" not in group.get("kind", "")]
+
+    def _segmentation_stage_issue(self):
+        if self.wafer_type != "Patterned":
+            return "Load and align a patterned wafer before grabbing images or measuring a die."
+        if not self._wafer_ready() or not self.stage_ready:
+            return "Load and align the wafer before grabbing images or measuring a die."
+        if not self._orientation_matches(self.current_test):
+            return "Click Rotate Wafer to match the test orientation."
+        return ""
+
+    def _sdi_issue(self, test):
+        if test.get("mode") == "No Test":
+            return "Select a defined test."
+        if len(self.die_size_um) != 2 or min(self.die_size_um) <= 0:
+            return "Define die dimensions before measuring cell size."
+        return self._segmentation_stage_issue()
+
+    def _refresh_sensitivity_buttons(self):
+        test = self.tests[self.current_test]
+        issue = self._segmentation_issue(test)
+        stage = self._segmentation_stage_issue()
+        sites = (test.get("segmentation") or {}).get("sites") or []
+        has_images = any(load_site_images(site, self.images_root) for site in sites)
+        missing = "" if has_images else "Grab at least one segmentation image first."
+        reasons = {
+            "grab": issue or stage,
+            "setup": issue or missing,
+            "sdi": self._sdi_issue(test),
+            "sensitivity": "Select a defined test." if test.get("mode") == "No Test" else "",
+        }
+        for name, button in self.sensitivity_buttons.items():
+            button.setEnabled(not reasons[name])
+            button.setToolTip(reasons[name])
+        if not issue and missing:
+            issue = stage or missing
+        self.workflow_hint.setText(issue or "Use Segmentation Setup to review the images and set segment breaks.")
+
+    def _open_sensitivity_editor(self, action):
+        if self.sensitivity_editor is not None:
+            return
+        self._refresh_external_wafer_context()
+        self._refresh_sensitivity_buttons()
+        if not self.sensitivity_buttons[action].isEnabled():
+            self.workflow_hint.setText(self.sensitivity_buttons[action].toolTip())
+            return
+        test = self.tests[self.current_test]
+        if action == "sensitivity":
+            editor = self._sensitivity_dialog(test)
+            if not self.sensitivity_buttons["setup"].isEnabled():
+                editor.tabs.setTabEnabled(0, False)
+                editor.tabs.setTabToolTip(0, self.sensitivity_buttons["setup"].toolTip())
+                editor.tabs.setCurrentIndex(1)
+        else:
+            state = normalized_segmentation_state(test.get("segmentation"))
+            if action == "grab":
+                editor = SegmentationImageGrabDialog(
+                    state["sites"], self.pages, care_state=training_care_state(test),
+                    die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
+                    images_root=self.images_root,
+                )
+            elif action == "setup":
+                # A sensitivity region can be shared by multiple Care Area groups.
+                care = training_care_state(test)
+                editor = SegmentationSetupDialog(
+                    state["regions"], care["thresholds"], self.pages, sites=state["sites"],
+                    images_root=self.images_root, care_state=care,
+                )
+                editor.select_projection_channel()
+            else:
+                editor = SingleDieInspectionDialog(
+                    state["sdi"], self._segmentation_groups(test), self.pages,
+                    care_state=training_care_state(test), regions=state["regions"],
+                    die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
+                    test_number=self.current_test+1,
+                )
+
+        def finish(result):
+            self.sensitivity_editor = None
+            self._sensitivity_action = None
+            self._sensitivity_dirty = None
+            self.sensitivity_notice.hide()
+            self.sensitivity_buttons[action].setChecked(False)
+            self.pages.setCurrentWidget(self.summary_page)
+            self.pages.removeWidget(view)
+            view.deleteLater()
+            unchanged = action == "grab" and not editor.captured and editor.result_sites == state["sites"]
+            if result == QDialog.Accepted and not unchanged:
+                if action == "sensitivity":
+                    self._apply_sensitivity(test, editor)
+                else:
+                    if action == "grab":
+                        state["sites"] = editor.result_sites
+                        state["valid"] = False
+                    elif action == "setup":
+                        state["regions"] = editor.result_regions
+                        state["valid"] = any(
+                            channel.get("type", "Off") != "Off" and channel.get("breaks")
+                            for region in state["regions"].values() for channel in region.get("channels", [])
+                        )
+                    else:
+                        state["sdi"] = editor.result_state
+                    self._set_segmentation(test, state)
+                    self._mark_incomplete(self.current_test)
+            self._refresh_sensitivity_buttons()
+            self.sensitivity_buttons[action].setFocus()
+
+        self.sensitivity_editor = editor
+        self._sensitivity_action = action
+        self.sensitivity_buttons[action].setChecked(True)
+        if action == "grab":
+            self._sensitivity_dirty = lambda: (
+                editor.capture_timer.isActive() or editor.captured or editor.result_sites != state["sites"]
+            )
+        elif action == "sensitivity":
+            self._sensitivity_dirty = lambda: editor.changed
+        else:
+            data = editor.result_regions if action == "setup" else editor.result_state
+            initial = deepcopy(data)
+            self._sensitivity_dirty = lambda: data != initial or (action == "sdi" and editor.editing)
+        editor.setWindowFlags(Qt.Widget)
+        editor.setMinimumSize(0, 0)
+        view = QScrollArea()
+        view.setFrameShape(QFrame.NoFrame)
+        view.setWidgetResizable(True)
+        view.setWidget(editor)
+        editor.finished.connect(finish)
+        self.pages.addWidget(view)
+        self.pages.setCurrentWidget(view)
+
     def _segmentation(self):
         self._refresh_external_wafer_context()
         test = self.tests[self.current_test]
-        care_state = training_care_state(test)
-        if not has_inspection_area(test):
-            QMessageBox.warning(self, "Segmentation", "Define Care Areas before Segmentation.")
+        if issue := self._segmentation_issue(test):
+            QMessageBox.warning(self, "Segmentation", issue)
             return
-        if not test.get("light_trained"):
-            QMessageBox.warning(
-                self,
-                "Segmentation",
-                "Complete Light Training before Segmentation.",
-            )
-            return
-        if _selected_fourier_errors(test):
-            QMessageBox.warning(
-                self,
-                "Segmentation",
-                "Fourier Filter is enabled for this test. Complete its training before Segmentation.",
-            )
-            return
-        eligible_groups = [
-            group for group in care_state["groups"]
-            if group.get("enabled", True)
-            and group.get("kind") != "DCA"
-            and "Page Break" not in group.get("kind", "")
-        ]
         dialog = SegmentationDialog(
             test.get("segmentation"),
-            care_groups=eligible_groups,
-            wafer_ready=self._wafer_ready(),
+            care_groups=self._segmentation_groups(test),
+            wafer_ready=not self._segmentation_stage_issue(),
+            images_root=self.images_root,
             parent=self,
         )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
@@ -2542,20 +2759,26 @@ class TestsSetupDialog(QDialog):
         self.changed = True
         self._rebuild_matrix()
 
-    def _sensitivity_setup(self):
-        test = self.tests[self.current_test]
+    def _sensitivity_dialog(self, test):
         care_state = training_care_state(test)
         region_names = [item["name"] for item in care_state["thresholds"]]
-        dialog = SensitivityDialog(
+        return SensitivityDialog(
             test.get("sensitivity"),
             region_names,
             self,
             feature_vector_version=test.get("feature_vector_version", "3.0A"),
             segmentation_state=test.get("segmentation"),
         )
+
+    def _sensitivity_setup(self):
+        test = self.tests[self.current_test]
+        dialog = self._sensitivity_dialog(test)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result != QDialog.Accepted or dialog.result_state is None:
             return
+        self._apply_sensitivity(test, dialog)
+
+    def _apply_sensitivity(self, test, dialog):
         test["sensitivity"] = deepcopy(dialog.result_state)
         self._sync_tbi_settings(test)
         if dialog.result_segmentation_state is not None:

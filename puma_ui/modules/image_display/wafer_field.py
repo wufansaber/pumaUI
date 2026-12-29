@@ -8,6 +8,7 @@ microns on that same scale.
 
 from __future__ import annotations
 
+from math import floor
 from pathlib import Path
 
 from ...qt_compat import QIcon, QPainter, QPixmap, Qt
@@ -49,14 +50,24 @@ def wafer_field_pixmap() -> QPixmap | None:
     return _field
 
 
-def wafer_microns_per_pixel(field_width: float, field_height: float) -> float:
+def wafer_microns_per_pixel(field_width: float, field_height: float, layout=None) -> float:
     """Photo disk equals the wafer diameter. One pixel is that many microns."""
+    if layout and layout.get("photo_diameter_px"):
+        return layout["diameter_um"] / layout["photo_diameter_px"]
     disk = min(float(field_width), float(field_height))
     return wafer_diameter_um() / max(disk, 1.0)
 
 
-def stage_on_photo(stage_x: float, stage_y: float, field_width: float, field_height: float):
+def stage_on_photo(stage_x: float, stage_y: float, field_width: float, field_height: float, layout=None):
     """Stage microns on the complete-wafer photograph. Right is +X, down is +Y."""
+    if layout and layout.get("photo_rect"):
+        from ...photo_wafer import die_rect
+        # Match the local street positions, including the skew of the camera.
+        ox, oy = layout["die_corner_stage"]
+        col = round((stage_x - ox) / layout["die_pitch_width"], 10)
+        row = round((stage_y - oy) / layout["die_pitch_height"], 10)
+        x, y, w, h = die_rect(floor(col), -floor(row))
+        return x + (col % 1) * w, y + (row % 1) * h
     um = wafer_microns_per_pixel(field_width, field_height)
     return (
         float(field_width) / 2.0 + float(stage_x) / um,
@@ -73,6 +84,7 @@ def field_crop(
     view_height: int,
     zoom_percent: int = 100,
     high_mag: bool = False,
+    layout=None,
 ) -> tuple[int, int, int, int]:
     """Viewport-sized window inside the one complete wafer photo.
 
@@ -88,7 +100,7 @@ def field_crop(
     source_height = max(48, int(max(1, view_height) / zoom))
     source_width = min(source_width, max(1, field_width))
     source_height = min(source_height, max(1, field_height))
-    center_x, center_y = stage_on_photo(stage_x, stage_y, field_width, field_height)
+    center_x, center_y = stage_on_photo(stage_x, stage_y, field_width, field_height, layout)
     left = int(center_x - source_width / 2.0)
     top = int(center_y - source_height / 2.0)
     left = max(0, min(left, field_width - source_width))

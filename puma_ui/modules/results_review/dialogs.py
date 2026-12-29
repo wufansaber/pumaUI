@@ -981,6 +981,19 @@ class DefectImageWidget(QWidget):
         margin = min(max(radius + 2, 28), frame.width() // 3, frame.height() // 3)
         cx = max(frame.left() + margin, min(frame.right() - margin, cx))
         cy = max(frame.top() + margin, min(frame.bottom() - margin, cy))
+        if self.defect.get("photo_rect"):
+            from ...photo_wafer import die_rect, photo_die
+            from ..inspection_tests.nanopoint_search import difference_image
+            side = max(1, min(512, round(192 / max(.1, scale))))
+            u, v = self.defect["photo_uv"]
+            x, y = (max(0, min(512-side, round(f*512 - side/2))) for f in (u, v))
+            image = photo_die(self.defect).copy(x, y, side, side)
+            if self.title in ("Reference Image", "Difference Image"):
+                reference = photo_die({"photo_rect": die_rect()}).copy(x, y, side, side)
+                image = reference if self.title == "Reference Image" else difference_image(image, reference)
+            painter.drawImage(frame, image)
+            cx = frame.left() + round((u*512-x) * frame.width() / side)
+            cy = frame.top() + round((v*512-y) * frame.height() / side)
         color = QColor(palette[2])
         blur = min(12, abs(self.optics.get("focus_offset", 0)))
         color.setAlpha(round(255 / (1 + blur)))

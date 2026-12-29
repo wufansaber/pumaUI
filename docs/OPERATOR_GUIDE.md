@@ -43,6 +43,17 @@ Names beginning with an underscore are reserved for defaults. The Save window om
 
 Open `Set Up > Tests`. Add, copy, delete, rename, and orient tests in the test matrix. Configure Inspection Optics, Collection Optics, Fourier Filter, Care Areas, Light Training, Segmentation, Sample Plan, Sensitivity, Defect Filters, iDO/NEF classifiers, and Single Die Inspection from each test row. A test must pass validation before it can be assigned to a Lot Plan.
 
+### Single Die Inspection
+
+1. Load and align a patterned wafer. Match the stage to the current test orientation and open **Set Up > Tests > Sensitivity Setup > Single Die Inspection**.
+2. Check **SDI** for individual groups or an entire region. Click **Measure Cell Size**. The main button grabs only missing or changed boxes. Use its arrow and **Re-Grab Images** to update all checked groups.
+3. Check the detected pattern and channel scores. Red means below 50, yellow means 50 to below 75 and green means 75 or higher. For multiple boxes, each channel score is the mean across the boxes. **Minimal Consistency** appears only for multiple boxes and ranges from 0 to 1. The simulator uses the smallest ratio of shortest to longest measured pitch across the repeating axes.
+4. Review each channel in **Original**, **Processed Image** or **Graph with Peaks**. The simulator plots normalized cross-correlation against pixel lag. The processed view shows absolute differences between neighboring repeats. If detection picked the wrong direction, choose **Force Horizontal** or **Force Vertical** and measure again.
+5. To reposition a crop, select its group and click **Edit Box**. Use **Move Stage** or **Shift+click** to center the cyan box on a repeating pattern. Click **Mark and Advance**. Use **Back** or **Next** to review other boxes. **Add Box** creates another crop for the same group. **Coordinates** allows precise resizing in fractions of die dimensions. Click **Done** and then **Measure Cell Size** to update the changed boxes.
+6. Use **Advanced** for group parameters. Click **Finish** to apply the setup or **Cancel** to discard edits. The test matrix controls **Run Single Die Inspection** separately. Save the recipe to keep the changes.
+
+The PUMA-DEMO-300 simulator takes the three channel inputs from the RGB planes of a wafer photograph. Treat pitches and scores as simulated estimates.
+
 ### Define Don't Care Areas
 
 1. In **Set Up > Tests > Care Areas**, click **DCA** in the Care Area Groups pane. The **Edit Care Area** controls appear under Die View. The red crosshair starts just inside the upper-left corner of the die.

@@ -30,7 +30,7 @@ from puma_ui.modules.select_inspection.dialog import DeleteRecipeConfirmationDia
 from puma_ui.qt_compat import QApplication, QComboBox, QDialog, QLabel, QMenu, QMessageBox, Qt, QTimer
 from puma_ui.recipe_store import RecipeStore
 
-from manual_ui_helpers import QTest, click, process_events, select_combo, visible_button
+from manual_ui_helpers import QTest, click, process_events, select_combo, visible_button, wait_for_image_grab
 
 
 class ManualChapterThreeFourCompletionTests(unittest.TestCase):
@@ -1612,6 +1612,7 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
         warning.assert_called_once()
         click(visible_button(dialog, "Mark New Site"))
         click(visible_button(dialog, "Grab Images"))
+        wait_for_image_grab(dialog)
         select_combo(dialog.image_channel, "Channel 3")
         select_combo(dialog.image_mode, "Overlay")
         dialog.image_zoom.setValue(175)

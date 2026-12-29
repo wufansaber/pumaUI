@@ -1,6 +1,20 @@
 from __future__ import annotations
 
-from .qt_compat import QColor, QPainter, QPen, Qt
+from functools import lru_cache
+
+from .qt_compat import QColor, QImage, QPainter, QPen, Qt
+
+
+@lru_cache(maxsize=3)
+def simulated_die_image(channel):
+    """Shared, read-only brightfield image for light training and segmentation."""
+    image = QImage(512, 512, QImage.Format_RGB32)
+    painter = QPainter(image)
+    try:
+        paint_simulated_die(painter, image.rect(), channel=channel, brightfield=True, grayscale=True)
+    finally:
+        painter.end()
+    return image
 
 
 def paint_simulated_die(

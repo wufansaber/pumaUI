@@ -1922,6 +1922,13 @@ class AlignmentSiteImageView(QWidget):
             painter.fillRect(self.rect(), QColor("#2f6b5c"))
             width = max(self.width(), 1)
             height = max(self.height(), 1)
+            if getattr(self, "photo_rect", None):
+                from ...photo_wafer import photo
+                painter.drawImage(self.rect(), photo().copy(*self.photo_rect))
+                painter.setPen(QPen(QColor("#d51010"), 1))
+                painter.drawLine(width//2, 0, width//2, height)
+                painter.drawLine(0, height//2, width, height//2)
+                return
             for index in range(520):
                 x = (index * 37 + 11) % width
                 y = (index * 19 + 7) % height
@@ -1957,6 +1964,7 @@ class AlignmentSiteImageDialog(QDialog):
         frame_layout = QVBoxLayout(frame)
         frame_layout.setContentsMargins(1, 1, 1, 1)
         self.view = AlignmentSiteImageView()
+        self.view.photo_rect = record.get("photo_rect")
         frame_layout.addWidget(self.view)
         close = QPushButton("X")
         close.setParent(self.view)
@@ -2615,6 +2623,10 @@ class SelectAlignmentSitesDialog(QDialog):
             self._show_saved_site_image(row)
 
     def _site_image_record(self, row: int, x_value: float, y_value: float) -> dict:
+        state = getattr(self.parent(), "alignment_state", {})
+        for record in state.get("alignment_site_images", []):
+            if record.get("photo_rect") and (record["x"], record["y"]) == (x_value, y_value):
+                return dict(record)
         return {
             "name": f"Alignment Site {row + 1} ({self.mode})",
             "x": float(x_value),

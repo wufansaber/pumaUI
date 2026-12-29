@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from copy import deepcopy
 from math import exp, hypot, isfinite
+from statistics import NormalDist, fmean, pstdev
 
 from ...machine_profile import DEFAULT_LIGHT_LEVEL, MAX_LIGHT_LEVEL, MIN_LIGHT_LEVEL
 from ...widgets import ClassicButton, NavigationPanel, SubmenuButtonRow
-from ..die_grid import care_rectangles, wafer_care_area
+from ..die_grid import InspectionGrid, care_rectangles, wafer_care_area
 from .. import stage_link
 from ..wafer_alignment.dialogs import alignment_stage_step, install_alignment_move_pad
 from .measuring_tape import wafer_origin_um
+from .light_histogram import HistogramPlot, analyze_regions, sample_regions
+from .light_sample_plan import LightDieCanvas, LightSamplePlanDialog, sample_responses
 from .select_die import SelectDieDialog, StageJoystick
 from ...qt_compat import (
     QAbstractItemView,
@@ -41,7 +44,8 @@ from ...qt_compat import (
     QVBoxLayout,
     QWidget,
 )
-from ...simulation_imaging import paint_simulated_die
+from ...simulation_imaging import paint_simulated_die, simulated_die_image
+from ...photo_wafer import die_rect, photo_die
 
 
 def light_channel_metrics(channel: dict | None) -> dict:
@@ -93,6 +97,10 @@ def light_level_editor(value):
     return spin
 
 
+def auto_endpoint(dynamic_range):
+    return 2890 if dynamic_range == "Exposure Control" else 3480
+
+
 def default_light_training_state() -> dict:
     return {
         "trained": False,
@@ -110,6 +118,7 @@ def default_light_training_state() -> dict:
         "focus_offset_um": 0.0,
         "focus_trained": False,
         "sample_dies": [[0, 0]],
+        "sample_plan": {},
         "channels": [
             {"name": name, "light_level": DEFAULT_LIGHT_LEVEL, "exposure": 1.0, "edr": 16.0}
             for name in ("1 (Left)", "2 (Right)", "3 (Center)")
@@ -121,6 +130,10 @@ def normalized_light_training_state(state: dict | None) -> dict:
     result = default_light_training_state()
     if isinstance(state, dict):
         result.update(deepcopy(state))
+    if result["dynamic_range"] == "EDR":
+        result["dynamic_range"] = "Extended"
+    if result["endpoint_mode"] == "Auto":
+        result["high_endpoint"] = auto_endpoint(result["dynamic_range"])
     try:
         density = float(result.get("density", 0.001))
     except (TypeError, ValueError):
@@ -170,16 +183,152 @@ def _page_breaks(care_areas):
             if "Page Break" in group.get("kind", "") for area in group.get("areas", [])]
 
 
+def noise_box_image(channel, box, source=None):
+    image = photo_die(source, channel) or simulated_die_image(channel)
+    x, y, w, h = box
+    return image.copy(int(x * image.width()), int(y * image.height()),
+                      max(1, round(w * image.width())), max(1, round(h * image.height())))
+
+
+def _light_samples(channel, rectangles, source=None):
+    # Bound the work even for a large array of repeated care areas.
+    stride = max(1, (len(rectangles) + 31) // 32)
+    for box in rectangles[::stride]:
+        patch = noise_box_image(channel, box, source).scaled(32, 32)
+        for y in range(32):
+            for x in range(32):
+                yield patch.pixel(x, y) & 255
+
+
+def _light_regions(care_areas):
+    regions = {}
+    for group in (care_areas or {}).get("groups", []):
+        rectangles = _training_rectangles(care_areas, group)
+        if rectangles:
+            name = str(group.get("threshold") or "T1")
+            regions.setdefault(name, []).extend(rectangles)
+    return regions
+
+
+def simulate_light_training(state, care_areas, wafer_map=None):
+    """Estimate channel levels from the simulated die after validating the training box."""
+    regions = _light_regions(care_areas) or {"T1": [[0, 0, 1, 1]]}
+
+    pilo = state["algorithm"].startswith("Puma")
+    exposure_mode = state["dynamic_range"] == "Exposure Control"
+    if state["endpoint_mode"] == "Auto":
+        state["high_endpoint"] = auto_endpoint(state["dynamic_range"])
+    # Approximate the high tail at the requested density in a 12-bit sensor.
+    z = NormalDist().inv_cdf(1 - min(state["density"], 0.9999))
+    responses = list(sample_responses(state["sample_dies"], wafer_map).elements())
+    mean_factor = fmean(responses)
+    mean_square = fmean(value * value for value in responses)
+    variation = pstdev(responses)
+    for index, channel in enumerate(state["channels"], 1):
+        noise = pstdev(_light_samples(index, [state["noise_box"]], care_areas)) * mean_factor if pilo else 0
+        targets = {}
+        for name, areas in regions.items():
+            samples = list(_light_samples(index, areas, care_areas))
+            # Combine within-die pixel variance and between-die variation
+            # without expanding every pixel once for each selected die.
+            mean = fmean(samples)
+            deviation = hypot(pstdev(samples) * mean_square ** .5, mean * variation)
+            high = max(1, mean * mean_factor + z * deviation)
+            # PILO reserves extra headroom for variation inside the noise box.
+            targets[name] = state["high_endpoint"] / (high + noise)
+        # Use the noise-limited level for PILO and the brightest region for Legacy.
+        if pilo:
+            noise_limit = state["high_endpoint"] / (128 + noise)
+            requested = min(noise_limit, (noise_limit + fmean(targets.values())) / 2)
+        else:
+            requested = min(targets.values())
+        level = max(MIN_LIGHT_LEVEL, min(MAX_LIGHT_LEVEL, requested))
+        channel["light_level"] = round(level, 2)
+        # The stored edr field is the base camera gain. Legacy uses unity gain
+        # and reports -1 for noise because it does not sample a PILO box.
+        channel["pilo_noise"] = round(noise, 2) if pilo else -1
+        channel["edr"] = 16.0 if pilo else 1.0
+        channel["exposure"] = 1.0
+        channel.pop("region_exposures", None)
+        channel.pop("region_edr", None)
+        if exposure_mode:
+            channel["region_exposures"] = {
+                name: round(max(0.1, min(16.0, target / level)), 3)
+                for name, target in targets.items()
+            }
+            channel["exposure"] = next(iter(channel["region_exposures"].values()))
+        else:
+            channel["region_edr"] = {
+                name: round(channel["edr"] * target / level, 2) for name, target in targets.items()
+            }
+    if not state.get("capture_noise_box_image", True):
+        state.pop("captured_noise_box", None)
+    elif pilo:
+        # Retain the sampled crop for Overview when changing training schemes.
+        state["captured_noise_box"] = list(state["noise_box"])
+    state["trained"] = True
+    state["training_source"] = "simulator"
+
+
+def regional_light_rows(channels, exposure_mode):
+    key = "region_exposures" if exposure_mode else "region_edr"
+    names = dict.fromkeys(name for channel in channels for name in channel.get(key, {}))
+    for name in names:
+        values = []
+        for channel in channels:
+            value = channel.get(key, {}).get(name)
+            if value is None:
+                values.append("-")
+            elif exposure_mode:
+                values.append(f"{value * 100:.1f}".removesuffix(".0"))
+            else:
+                values.append(f"{value:.2f}")
+        yield name, values
+
+
+def _show_light_values(table, channels, exposure_mode, pilo, *, max_rows=6):
+    metrics = [light_channel_metrics(channel) for channel in channels]
+    rows = [("Light Level", [m["light_level"] for m in metrics]),
+            ("Camera Gain", [m["camera_gain"] for m in metrics])]
+    if pilo:
+        rows.append(("PILO Noise", [m["pilo_noise"] for m in metrics]))
+    if exposure_mode:
+        rows.append(("Exposures (%)", [""] * len(channels)))
+        rows.extend(list(regional_light_rows(channels, True)) or [
+            ("T1", [f"{ch.get('exposure', 1.0) * 100:g}" for ch in channels])
+        ])
+    table.setRowCount(len(rows))
+    table.setVerticalHeaderLabels([name for name, _ in rows])
+    illumination = getattr(table.window(), "illumination_button", None)
+    if illumination is not None:
+        table.verticalHeaderItem(0).setIcon(illumination.icon())
+    table.verticalHeader().setMinimumSectionSize(19)
+    table.verticalHeader().setDefaultSectionSize(22)
+    header_height = table.horizontalHeader().sizeHint().height()
+    table.setFixedHeight(max(106, min(len(rows), max_rows) * 22 + header_height + 4))
+    for row, (_, values) in enumerate(rows):
+        for column, text in enumerate(values):
+            item = QTableWidgetItem(text)
+            item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row, column, item)
+
+
 def validate_light_training_state(
     state,
     focus_mode="Median Die",
     care_areas=None,
     die_size_um=(5100.0, 16600.0),
+    wafer_map=None,
 ):
     state = normalized_light_training_state(state)
     errors = []
     if not state.get("sample_dies"):
         errors.append("select at least one Light Level training die")
+    elif wafer_map is not None:
+        grid = InspectionGrid({}, wafer_map)
+        col, row = grid.origin
+        if any(not grid.eligible(col + x, row - y) for x, y in state["sample_dies"]):
+            errors.append("Some training die are unavailable on this wafer. Review the Light Level Sample Plan.")
     if state.get("active_regions_enabled") and focus_mode != "Active Die":
         errors.append("Active Regions require Focus Mode Active Die")
     if state.get("active_regions_enabled") and not state.get("active_regions"):
@@ -198,14 +347,18 @@ def validate_light_training_state(
         if not state.get("noise_box"):
             errors.append("PILO requires a Light Training Noise Box")
         else:
-            x, y, width, height = [float(value) for value in state["noise_box"]]
+            try:
+                x, y, width, height = [float(value) for value in state["noise_box"]]
+            except (TypeError, ValueError):
+                errors.append("PILO requires four numeric Noise Box coordinates")
+                return errors
             if not all(map(isfinite, (x, y, width, height))) or width <= 0 or height <= 0:
                 errors.append("PILO Noise Box requires a positive width and height")
                 return errors
             die_width_um, die_height_um = [
                 max(1.0, float(value)) for value in die_size_um[:2]
             ]
-            if width * die_width_um > 2000.0 or height * die_height_um > 2000.0:
+            if max(width * die_width_um, height * die_height_um) > 2000.0 + 1e-9:
                 errors.append("PILO Noise Box exceeds the 2000 x 2000 um limit")
             if x < 0 or y < 0 or x + width > 1 or y + height > 1:
                 errors.append("Light Training Noise Box must remain inside the die")
@@ -258,12 +411,16 @@ class _LightWorkspace(QDialog):
         self.pages.addWidget(self.main_page)
         self.child_page = None
 
-    def _open_page(self, page, apply):
+    def _open_page(self, page, apply, *, overlay=False):
         focus = self.focusWidget()
         page.setWindowFlags(Qt.Widget)
         self.child_page = page
         self.page_title.setText(page.windowTitle())
-        self.page_title.show()
+        self.page_title.setVisible(not overlay)
+        stack = self.pages.layout()
+        if overlay:
+            self.main_page.setEnabled(False)
+            stack.setStackingMode(type(stack).StackAll)
         self.pages.addWidget(page)
 
         def leave(result):
@@ -271,6 +428,9 @@ class _LightWorkspace(QDialog):
             self.page_title.hide()
             self.pages.setCurrentWidget(self.main_page)
             self.pages.removeWidget(page)
+            if overlay:
+                stack.setStackingMode(type(stack).StackOne)
+                self.main_page.setEnabled(True)
             page.deleteLater()
             if result == QDialog.Accepted:
                 apply(page)
@@ -306,6 +466,11 @@ class LightTrainingDialog(_LightWorkspace):
         self.wafer_map = wafer_map or {}
         self.orientation = orientation
         self.state = normalized_light_training_state(state)
+        try:
+            box = [float(value) for value in self.state["noise_box"]]
+        except (TypeError, ValueError):
+            box = []
+        self.state["noise_box"] = box if len(box) == 4 and all(map(isfinite, box)) else [0.0] * 4
         self.test_name = str(test_name or "Test 1")
         self.focus_mode = focus_mode
         self.care_areas = deepcopy(care_areas) if care_areas is not None else None
@@ -411,15 +576,11 @@ class LightTrainingDialog(_LightWorkspace):
         details = QVBoxLayout(details_panel)
         details.setContentsMargins(0, 0, 0, 0)
         details.addWidget(QLabel("Light Level Values"))
-        self.channel_table = QTableWidget(3, 3)
+        self.channel_table = QTableWidget(0, len(self.state["channels"]))
         self.channel_table.setHorizontalHeaderLabels(
             [item["name"] for item in self.state["channels"]]
         )
-        self.channel_table.setVerticalHeaderLabels(
-            ["Light Level", "Camera Gain", "PILO Noise"]
-        )
         self.channel_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.channel_table.setFixedHeight(124)
         details.addWidget(self.channel_table)
 
         analysis_buttons = QHBoxLayout()
@@ -427,9 +588,9 @@ class LightTrainingDialog(_LightWorkspace):
         analysis_buttons.addWidget(self.sample_plan_button)
         details.addLayout(analysis_buttons)
 
-        noise_frame = QFrame()
-        noise_frame.setFrameShape(QFrame.StyledPanel)
-        noise_layout = QGridLayout(noise_frame)
+        self.noise_frame = QFrame()
+        self.noise_frame.setFrameShape(QFrame.StyledPanel)
+        noise_layout = QGridLayout(self.noise_frame)
         noise_layout.addWidget(QLabel("Noise Box"), 0, 0, 1, 4)
         self.noise_controls = []
         for column, label in enumerate(("X1 (um)", "Y1 (um)", "X2 (um)", "Y2 (um)")):
@@ -454,7 +615,7 @@ class LightTrainingDialog(_LightWorkspace):
         self.capture_noise_box.setChecked(self.state["capture_noise_box_image"])
         self.capture_noise_box.toggled.connect(self._capture_noise_box_changed)
         noise_layout.addWidget(self.capture_noise_box, 5, 0, 1, 4)
-        details.addWidget(noise_frame)
+        details.addWidget(self.noise_frame)
 
         self.instructions = QLabel()
         self.instructions.setWordWrap(True)
@@ -462,10 +623,7 @@ class LightTrainingDialog(_LightWorkspace):
         self.instructions.setMinimumHeight(68)
         self.instructions.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.instructions.setStyleSheet("background: white; border: 1px solid #aaa69d; padding: 5px;")
-        self.instructions.setText(
-            "Click Light Level Training to mark a Noise Box in the selected Care Area, "
-            "or use Auto Light for automatic placement."
-        )
+        self._show_training_instructions()
         details.addWidget(self.instructions, 1)
         training_body.addWidget(details_panel)
         content.addLayout(training_body, 1)
@@ -608,8 +766,22 @@ class LightTrainingDialog(_LightWorkspace):
         if self.state.get("trained"):
             self.instructions.setText(
                 "Auto Light selected a valid Light Box and optimized all enabled channels."
+                if self.state["algorithm"].startswith("Puma")
+                else "Legacy training complete. Click Finish, then End to retain the light levels."
             )
             self._refresh()
+
+    def _show_training_instructions(self):
+        if self.state["algorithm"].startswith("Puma"):
+            self.instructions.setText(
+                "Click Light Level Training to mark a Noise Box in the selected Care Area, "
+                "or use Auto Light for automatic placement."
+            )
+        else:
+            self.instructions.setText(
+                "Legacy Light Training uses the defined Care Areas. Click Advanced to adjust "
+                "the endpoint and density, or Train Light to use the current settings."
+            )
 
     def _noise_box(self):
         groups = eligible_light_training_groups(self.care_areas)
@@ -617,6 +789,11 @@ class LightTrainingDialog(_LightWorkspace):
             self.instructions.setText("Define an enabled Care Area before marking the PILO Noise Box.")
             return
         self.workflow_active = True
+        if not self.state["algorithm"].startswith("Puma"):
+            self.stage_prompt.setText("Legacy Light Training uses the defined Care Areas.")
+            self.instructions.setText("Click Train Light, then Finish and End.")
+            self._refresh_workflow_controls()
+            return
         self.box_ready = False
         self.training_step_finished = False
         self.first_corner = None
@@ -640,7 +817,7 @@ class LightTrainingDialog(_LightWorkspace):
         self.stage_position = position
         self.preview.stage_position = position
         self.preview.update()
-        if self.workflow_active:
+        if self.workflow_active and self.state["algorithm"].startswith("Puma"):
             corner = "upper-left" if self.first_corner is None else "lower-right"
             self.stage_prompt.setText(
                 f"Mark the {corner} corner of the Noise Box.     "
@@ -690,7 +867,7 @@ class LightTrainingDialog(_LightWorkspace):
             self._show_marking_instructions()
         else:
             self.workflow_active = False
-            self.instructions.setText("Select Light Level Training to mark the Noise Box.")
+            self._show_training_instructions()
         self.preview.update()
         self._refresh_workflow_controls()
 
@@ -747,6 +924,7 @@ class LightTrainingDialog(_LightWorkspace):
             (x2 - x1) / self.die_size_um[0],
             (y2 - y1) / self.die_size_um[1],
         ]
+        self.first_corner = self.preview.first_corner = None
         self.changed = True
         self.noise_size_label.setText(f"Width x Height: {x2 - x1:.2f} x {y2 - y1:.2f} µm")
         self._refresh()
@@ -765,6 +943,8 @@ class LightTrainingDialog(_LightWorkspace):
 
     def _capture_noise_box_changed(self, checked):
         self.state["capture_noise_box_image"] = bool(checked)
+        if not checked:
+            self.state.pop("captured_noise_box", None)
         self.changed = True
 
     def _histogram(self):
@@ -777,14 +957,19 @@ class LightTrainingDialog(_LightWorkspace):
             algorithm=self.state["algorithm"],
             endpoint_mode=self.state["endpoint_mode"],
             high_endpoint=self.state["high_endpoint"],
+            density=self.state["density"],
+            care_areas=self.care_areas,
             test_name=self.test_name,
             sample_dies=self.state["sample_dies"],
+            sample_plan=self.state["sample_plan"],
+            wafer_map=self.wafer_map,
             parent=self,
         )
 
         def apply(dialog):
             self.state["channels"] = dialog.result_channels
             self.state["sample_dies"] = dialog.result_sample_dies
+            self.state["sample_plan"] = dialog.result_sample_plan
             self.changed = True
             self._refresh()
 
@@ -794,13 +979,20 @@ class LightTrainingDialog(_LightWorkspace):
         dialog = LightSamplePlanDialog(
             self.state["sample_dies"],
             test_name=self.test_name,
+            wafer_map=self.wafer_map,
+            settings=self.state["sample_plan"],
             parent=self,
         )
 
         def apply(dialog):
-            self.state["sample_dies"] = dialog.result_dies
-            self.state["trained"] = False
-            self.training_step_finished = False
+            if dialog.result_dies != sorted(self.state["sample_dies"]):
+                self.state["sample_dies"] = dialog.result_dies
+                self.state["trained"] = False
+                self.training_step_finished = False
+                self.instructions.setText(
+                    f"Selected {len(dialog.result_dies)} die. Click Train Light to update all channels."
+                )
+            self.state["sample_plan"] = dialog.result_settings
             self.changed = True
             self._refresh()
 
@@ -814,16 +1006,21 @@ class LightTrainingDialog(_LightWorkspace):
             self.state["trained"] = False
             self.training_step_finished = False
             self.changed = True
+            if not self.state["algorithm"].startswith("Puma"):
+                self.first_corner = self.preview.first_corner = None
             self._refresh()
+            self._train()
 
-        self._open_page(dialog, apply)
+        self._open_page(dialog, apply, overlay=True)
 
     def _train(self, *, automatic=False):
-        if self.first_corner is not None or (self.workflow_active and not self.box_ready):
+        pilo = self.state["algorithm"].startswith("Puma")
+        if pilo and (self.first_corner is not None or (self.workflow_active and not self.box_ready)):
             self.instructions.setText("Mark both corners of the Noise Box before training.")
+            self._stage_moved(self.stage_position)
             return
         x1, y1, x2, y2 = [control.value() for control in self.noise_controls]
-        if x2 <= x1 or y2 <= y1:
+        if pilo and (x2 <= x1 or y2 <= y1):
             self.instructions.setText("Enter a valid upper-left and lower-right corner before training.")
             return
         errors = validate_light_training_state(
@@ -831,6 +1028,7 @@ class LightTrainingDialog(_LightWorkspace):
             self.focus_mode,
             self.care_areas,
             self.die_size_um,
+            self.wafer_map,
         )
         if not automatic and not self.fourier_ready and self.state["algorithm"].startswith("Puma"):
             errors.append("Complete Fourier Filter Training before manual PILO training. "
@@ -844,17 +1042,13 @@ class LightTrainingDialog(_LightWorkspace):
             self._refresh()
             return
         self.progress.setValue(0)
-        multiplier = 1.12 if self.state["algorithm"].startswith("Puma") else 1.04
-        for index, channel in enumerate(self.state["channels"]):
-            channel["light_level"] = max(MIN_LIGHT_LEVEL, round((7.8 - index * 1.85) * multiplier, 2))
-            channel["exposure"] = round(0.92 + index * 0.11, 2)
-            channel["edr"] = round(15.5 + index * 0.8, 2)
-            self.progress.setValue((index + 1) * 33)
+        simulate_light_training(self.state, self.care_areas, self.wafer_map)
         self.progress.setValue(100)
-        self.state["trained"] = True
         self.training_step_finished = False
         self.changed = True
-        self.stage_prompt.setText("Light levels trained. Review the results and click Finish.")
+        self.stage_prompt.setText(
+            f"Light levels trained on {len(self.state['sample_dies'])} die. Review the results and click Finish."
+        )
         self.instructions.setText("Click Finish, then End to keep the results. Cancel restores the original settings.")
         self._refresh()
 
@@ -866,12 +1060,9 @@ class LightTrainingDialog(_LightWorkspace):
             f"Training die: {len(self.state['sample_dies'])} | Focus: "
             f"{self.state['focus_offset_um']:+.3f} um | Light Levels: {values} | Status: {status}"
         )
-        for column, channel in enumerate(self.state["channels"]):
-            metrics = light_channel_metrics(channel)
-            for row, key in enumerate(("light_level", "camera_gain", "pilo_noise")):
-                item = QTableWidgetItem(metrics[key])
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.channel_table.setItem(row, column, item)
+        _show_light_values(self.channel_table, self.state["channels"],
+                           self.state["dynamic_range"] == "Exposure Control",
+                           self.state["algorithm"].startswith("Puma"))
         self.preview.state = self.state
         self.preview.care_areas = self.care_areas
         self.preview.update()
@@ -879,7 +1070,10 @@ class LightTrainingDialog(_LightWorkspace):
 
     def _refresh_workflow_controls(self):
         marking = self.workflow_active
-        ready = not marking or (self.box_ready and self.first_corner is None)
+        pilo = self.state["algorithm"].startswith("Puma")
+        ready = not pilo or not marking or (self.box_ready and self.first_corner is None)
+        self.noise_frame.setVisible(pilo)
+        self.set_light_box_button.setEnabled(pilo)
         trained = bool(self.state.get("trained")) and ready
         for row in self.setup_commands:
             row.setVisible(not marking)
@@ -891,25 +1085,27 @@ class LightTrainingDialog(_LightWorkspace):
         self.histogram_button.setVisible(not marking)
         self.sample_plan_button.setVisible(not marking)
         self.training_histogram.setEnabled(trained)
-        self.training_sample_plan.setEnabled(ready)
+        self.training_sample_plan.setEnabled(True)
         self.train_button.setEnabled(ready)
         if not trained:
             self.progress.setValue(0)
-        self.preview.marking = marking
-        self.preview.show_noise_box = ready
+        self.preview.marking = marking and pilo
+        self.preview.show_noise_box = ready and pilo
         self.preview.update()
         self.histogram_button.setEnabled(trained)
         self.finish_button.setEnabled(trained)
         self.end_button.setEnabled(trained and self.training_step_finished)
         self.back_mark_button.setEnabled(self.workflow_active)
-        self.mark_button.setEnabled(self.workflow_active)
-        self.next_mark_button.setEnabled(self.workflow_active)
+        self.mark_button.setEnabled(marking and pilo)
+        self.next_mark_button.setEnabled(marking and pilo)
 
     def _show_legend(self):
-        self.instructions.setText("Gray: Care Area\nYellow: Noise Box\nGreen: Active Region\nRed crosshair: stage position")
+        noise = "Yellow: Noise Box\n" if self.state["algorithm"].startswith("Puma") else ""
+        self.instructions.setText(f"Gray: Care Area\n{noise}Green: Active Region\nRed crosshair: stage position")
 
     def _complete_training_step(self):
-        if not self.state.get("trained") or (self.workflow_active and not self.box_ready):
+        needs_box = self.workflow_active and self.state["algorithm"].startswith("Puma")
+        if not self.state.get("trained") or (needs_box and not self.box_ready):
             self.instructions.setText("Click Train Light and complete training before Finish.")
             return
         self.training_step_finished = True
@@ -929,6 +1125,14 @@ class LightTrainingDialog(_LightWorkspace):
             return
         self.result_state = deepcopy(self.state)
         self.accept()
+
+
+def focus_sweep(center, step, channels):
+    average = sum(float(ch.get("light_level", 0)) for ch in channels) / max(1, len(channels))
+    target = center + max(-.15, min(.15, (average - 5.5) * .08))
+    width = max(.04, step * 1.8)
+    offsets = (center + n * step for n in range(-4, 5))
+    return [(100 * exp(-((offset - target) / width) ** 2), offset) for offset in offsets]
 
 
 class FocusWizardDialog(QDialog):
@@ -998,18 +1202,9 @@ class FocusWizardDialog(QDialog):
     def _run(self):
         center = self.current.value()
         step = self.step.value()
-        average_light = (
-            sum(float(channel.get("light_level", 0.0)) for channel in self.channels)
-            / max(1, len(self.channels))
-        )
-        target = center + max(-0.15, min(0.15, (average_light - 5.5) * 0.08))
-        samples = []
-        width = max(0.04, step * 1.8)
-        for row in range(9):
-            offset = center + (row - 4) * step
-            sharpness = 100.0 * exp(-((offset - target) / width) ** 2)
+        samples = focus_sweep(center, step, self.channels)
+        for row, (sharpness, offset) in enumerate(samples):
             contrast = 42.0 + sharpness * 0.54
-            samples.append((sharpness, offset))
             for column, value in enumerate(
                 (f"{offset:+.3f}", f"{contrast:.2f}", f"{sharpness:.2f}", "")
             ):
@@ -1063,8 +1258,8 @@ class LightPreview(QWidget):
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
-        self.drag_start = self._normalized(self._point(event))
-        self.stage_position = self.drag_start
+        self.stage_position = self._normalized(self._point(event))
+        self.drag_start = self.stage_position if self.state["algorithm"].startswith("Puma") else None
         self.on_stage_moved(self.stage_position)
         self.update()
 
@@ -1109,7 +1304,11 @@ class LightPreview(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            paint_simulated_die(painter, self.rect(), channel=2, brightfield=True)
+            image = photo_die(self.care_areas)
+            if image is not None:
+                painter.drawImage(self.rect(), image)
+            else:
+                paint_simulated_die(painter, self.rect(), channel=2, brightfield=True)
             painter.setPen(QPen(QColor("#777777"), 1))
             painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
             for group in (self.care_areas or {}).get("groups", []):
@@ -1256,7 +1455,11 @@ class ActiveRegionCanvas(QWidget):
         try:
             painter.fillRect(self.rect(), QColor("#656565"))
             die = self._die_geometry()
-            paint_simulated_die(painter, die.toRect(), channel=2, brightfield=True)
+            image = photo_die(getattr(self, "wafer_map", None))
+            if image is not None:
+                painter.drawImage(die.toRect(), image)
+            else:
+                paint_simulated_die(painter, die.toRect(), channel=2, brightfield=True)
             painter.fillRect(die, QColor(201, 198, 202, 175))
             painter.setPen(QPen(QColor("#ffffff"), 1))
             painter.setBrush(Qt.NoBrush)
@@ -1340,6 +1543,9 @@ class ActiveRegionsDialog(_LightWorkspace):
         center.setContentsMargins(0, 9, 0, 9)
         self.canvas = ActiveRegionCanvas(self.result_regions, self._region_drawn, self._select_region,
                                          self, die_size_um=self.die_size_um, on_stage=self._move_stage)
+        self.canvas.wafer_map = dict(self.wafer_map)
+        if self.wafer_map.get("photo_rect"):
+            self.canvas.wafer_map["photo_rect"] = die_rect(*self.reference_die)
         center.addWidget(self.canvas, 1)
         actions = QHBoxLayout()
         actions.addStretch()
@@ -1449,6 +1655,9 @@ class ActiveRegionsDialog(_LightWorkspace):
         def apply(dialog):
             if dialog.selected_die is not None:
                 self.reference_die = tuple(dialog.selected_die)
+                if self.wafer_map.get("photo_rect"):
+                    self.canvas.wafer_map["photo_rect"] = die_rect(*self.reference_die)
+                    self.canvas.update()
                 self.origin = wafer_origin_um(self._die_state(), self.wafer_map)
                 self._move_stage(0, 0)
 
@@ -1690,60 +1899,123 @@ class AdvancedLightOptionsDialog(QDialog):
         super().__init__(parent)
         self.result_options = None
         self.setWindowTitle("Advanced Light Options")
+        self.setObjectName("lightOptionsLayer")
+        self.setStyleSheet("QDialog#lightOptionsLayer { background: transparent; }")
         outer = QVBoxLayout(self)
-        panel = QGroupBox("Training parameters")
-        panel.setFixedSize(560, 350)
+        if isinstance(parent, LightTrainingDialog):
+            outer.setContentsMargins(110, 8, 330, 8)
+        panel = QFrame()
+        panel.setObjectName("advancedLight")
+        panel.setFixedWidth(520)
+        panel.setStyleSheet(
+            "QFrame#advancedLight { background: #d4d0c8; border: 2px outset #eeeae3; }"
+            "QGroupBox { margin-top: 8px; padding-top: 10px; border: 1px solid #88857e; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }"
+            "QComboBox, QSpinBox, QDoubleSpinBox { min-height: 22px; }"
+        )
         outer.addWidget(panel, 0, Qt.AlignCenter)
-        layout = QGridLayout(panel)
+        frame = QVBoxLayout(panel)
+        frame.setContentsMargins(3, 3, 3, 3)
+        frame.setSpacing(0)
+        title = QLabel("  Advanced Light Options")
+        title.setStyleSheet("color: white; font-weight: bold; font-size: 13px; "
+                            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+                            "stop:0 #0d2865, stop:1 #abcff0);")
+        title.setFixedHeight(26)
+        close = QPushButton("×", title)
+        close.setAutoDefault(False)
+        close.setFixedSize(21, 20)
+        close.setToolTip("Close without applying changes")
+        close.setStyleSheet("padding: 0; min-width: 0; min-height: 0; font-weight: bold; font-size: 15px;"
+                            "color: black; background: #d4d0c8; border: 1px outset white;")
+        close.clicked.connect(self.reject)
+        title_row = QHBoxLayout(title)
+        title_row.setContentsMargins(0, 3, 3, 3)
+        title_row.addStretch()
+        title_row.addWidget(close)
+        frame.addWidget(title)
+        layout = QVBoxLayout()
+        frame.addLayout(layout)
+        layout.setContentsMargins(12, 16, 12, 12)
+        layout.setSpacing(14)
+
+        fields = QGridLayout()
+        fields.setVerticalSpacing(12)
+        fields.setHorizontalSpacing(16)
         self.algorithm = QComboBox()
-        self.algorithm.addItems([
-            "Puma Illumination Level Optimization",
-            "Legacy Light Training",
-        ])
+        self.algorithm.addItems(["Puma Illumination Level Optimization", "Legacy Light Training"])
         self.algorithm.setCurrentText(state["algorithm"])
         self.dynamic_range = QComboBox()
         self.dynamic_range.addItems(["Extended", "Exposure Control"])
         self.dynamic_range.setCurrentText(state["dynamic_range"])
-        self.endpoint_mode = QComboBox()
-        self.endpoint_mode.addItems(["Auto", "Manual"])
-        self.endpoint_mode.setCurrentText(state["endpoint_mode"])
+        fields.addWidget(QLabel("Setup Exposure Scheme:"), 0, 0)
+        fields.addWidget(self.algorithm, 0, 1)
+        fields.addWidget(QLabel("Dynamic Range:"), 1, 0)
+        fields.addWidget(self.dynamic_range, 1, 1)
+        fields.setColumnStretch(1, 1)
+        layout.addLayout(fields)
+
+        endpoint = QGroupBox("Endpoint Mode")
+        modes = QGridLayout(endpoint)
+        self.auto_radio = QRadioButton("Auto")
+        self.manual_radio = QRadioButton("Manual")
+        self.manual_radio.setChecked(state["endpoint_mode"] == "Manual")
+        self.auto_radio.setChecked(not self.manual_radio.isChecked())
         self.high_endpoint = QSpinBox()
         self.high_endpoint.setRange(1, 4095)
-        self.high_endpoint.setValue(int(state["high_endpoint"]))
+        self.high_endpoint.setFixedWidth(100)
+        self._manual_high = int(state["high_endpoint"])
+        self.high_endpoint.setValue(self._manual_high)
+        modes.addWidget(self.auto_radio, 0, 1, Qt.AlignLeft)
+        modes.addWidget(self.manual_radio, 1, 1, Qt.AlignLeft)
+        modes.addWidget(QLabel("High:"), 0, 3, 2, 1)
+        modes.addWidget(self.high_endpoint, 0, 4, 2, 1)
+        for column in (0, 2, 5):
+            modes.setColumnStretch(column, 1)
+        layout.addWidget(endpoint)
+        self.manual_radio.toggled.connect(self._sync_endpoint)
+        self.dynamic_range.currentTextChanged.connect(self._sync_endpoint)
+        self._sync_endpoint()
+
+        density_box = QGroupBox("Density")
+        density_row = QHBoxLayout(density_box)
         self.density = QDoubleSpinBox()
-        self.density.setRange(0.0001, 1.0)
         self.density.setDecimals(4)
+        self.density.setRange(0.0001, 1.0)
         self.density.setSingleStep(0.0001)
         self.density.setValue(float(state["density"]))
-        rows = [
-            ("Setup Exposure Scheme:", self.algorithm),
-            ("Dynamic Range:", self.dynamic_range),
-            ("Endpoint Mode:", self.endpoint_mode),
-            ("High Endpoint:", self.high_endpoint),
-            ("High Density:", self.density),
-        ]
-        for row, (label, control) in enumerate(rows):
-            layout.addWidget(QLabel(label), row, 0)
-            layout.addWidget(control, row, 1)
-        self.endpoint_mode.currentTextChanged.connect(
-            lambda value: self.high_endpoint.setEnabled(value == "Manual")
+        self.density.setFixedWidth(110)
+        density_row.addStretch(1)
+        density_row.addWidget(QLabel("High:"))
+        density_row.addWidget(self.density)
+        density_row.addStretch(4)
+        layout.addWidget(density_box)
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        for text, slot in (("OK", self._accept), ("Cancel", self.reject)):
+            button = QPushButton(text)
+            button.setFixedSize(108, 30)
+            button.setDefault(text == "OK")
+            button.clicked.connect(slot)
+            actions.addWidget(button)
+            actions.addStretch()
+        layout.addLayout(actions)
+
+    def _sync_endpoint(self):
+        manual = self.manual_radio.isChecked()
+        if self.high_endpoint.isEnabled():
+            self._manual_high = self.high_endpoint.value()
+        self.high_endpoint.setEnabled(manual)
+        self.high_endpoint.setValue(
+            self._manual_high if manual else auto_endpoint(self.dynamic_range.currentText())
         )
-        self.high_endpoint.setEnabled(self.endpoint_mode.currentText() == "Manual")
-        note = QLabel("Extended dynamic range is recommended for new array and logic recipes.")
-        note.setWordWrap(True)
-        layout.addWidget(note, 5, 0, 1, 2)
-        ok = QPushButton("OK")
-        ok.clicked.connect(self._accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        layout.addWidget(ok, 6, 0)
-        layout.addWidget(cancel, 6, 1)
 
     def _accept(self):
         self.result_options = {
             "algorithm": self.algorithm.currentText(),
             "dynamic_range": self.dynamic_range.currentText(),
-            "endpoint_mode": self.endpoint_mode.currentText(),
+            "endpoint_mode": "Manual" if self.manual_radio.isChecked() else "Auto",
             "high_endpoint": self.high_endpoint.value(),
             "density": self.density.value(),
         }
@@ -1761,402 +2033,216 @@ class LightHistogramDialog(_LightWorkspace):
         test_name="Test 1",
         sample_dies=None,
         parent=None,
+        *,
+        care_areas=None,
+        density=0.001,
+        sample_plan=None,
+        wafer_map=None,
     ):
         super().__init__(parent)
         self.result_channels = deepcopy(channels)
+        self.exposure_mode = dynamic_range == "Exposure Control"
+        self.pilo = algorithm.startswith("Puma")
         self.result_sample_dies = deepcopy(sample_dies or [[0, 0]])
+        self.result_sample_plan = deepcopy(sample_plan or {})
+        self.wafer_map = wafer_map or {}
+        self.care_areas = care_areas or {}
+        self.regions = _light_regions(self.care_areas)
+        if not self.regions and not self.care_areas.get("groups"):
+            names = [name for name, _ in regional_light_rows(channels, self.exposure_mode)]
+            self.regions = {name: [[0, 0, 1, 1]] for name in names or ["T1"]}
+        self.samples = None
+        self.density = density
+        self.pending_analysis = True
         self.setWindowTitle("Light Level Histogram")
         self.resize(1120, 700)
         self.test_name = test_name
-        layout = QVBoxLayout(self.main_page)
-        body = QHBoxLayout()
-
+        layout = QGridLayout(self.main_page)
+        layout.setContentsMargins(5, 4, 8, 6)
+        layout.setHorizontalSpacing(7)
+        layout.setVerticalSpacing(7)
+        layout.setColumnStretch(0, 1)
+        layout.setRowStretch(0, 1)
         self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabBar::tab { min-width: 78px; padding: 4px 9px; font-weight: bold; }"
+            "QTabBar::tab:selected { background: #d4d0c8; }"
+            "QTabWidget::pane { border: 1px solid #85817b; }"
+        )
         self.plots = []
         for channel in self.result_channels:
-            plot = HistogramPlot([channel])
+            plot = HistogramPlot(high_endpoint)
             self.plots.append(plot)
             self.tabs.addTab(plot, channel["name"])
         self.plot = self.plots[0]
-        body.addWidget(self.tabs, 1)
+        layout.addWidget(self.tabs, 0, 0)
 
         details = QFrame()
-        details.setFixedWidth(365)
+        details.setFixedWidth(326)
         details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.setSpacing(6)
         current_test = QLabel(f"Current Test: {test_name}")
-        current_test.setStyleSheet("font-size: 13px; font-weight: 700;")
+        current_test.setAlignment(Qt.AlignCenter)
+        current_test.setStyleSheet("font-size: 14px; font-weight: 700; border: 1px solid #aaa69d; padding: 5px;")
         details_layout.addWidget(current_test)
-        self.value_table = QTableWidget(3, len(self.result_channels))
-        self.value_table.setHorizontalHeaderLabels(
-            [item["name"] for item in self.result_channels]
-        )
-        self.value_table.setVerticalHeaderLabels(
-            ["Light Level", "Camera Gain", "PILO Noise"]
-        )
+        self.value_table = QTableWidget(0, len(self.result_channels))
+        self.value_table.setHorizontalHeaderLabels([item["name"] for item in self.result_channels])
         self.value_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.value_table.setFixedHeight(124)
+        self.value_table.horizontalHeader().setMinimumSectionSize(40)
+        self.value_table.verticalHeader().setFixedWidth(94)
+        self.value_table.setStyleSheet("QTableWidget { background: #d4d0c8; gridline-color: #a6a29c; }")
         details_layout.addWidget(self.value_table)
 
         controls = QGridLayout()
+        controls.setHorizontalSpacing(4)
+        controls.setVerticalSpacing(3)
+        controls.setColumnMinimumWidth(0, 90)
         self.levels = []
         self.exposures = []
-        for column, channel in enumerate(self.result_channels):
-            controls.addWidget(QLabel(channel["name"]), 0, column)
+        self.region = QComboBox(self.main_page)
+        controls.addWidget(QLabel("Light Level"), 0, 0)
+        if self.exposure_mode:
+            self.region.addItems(list(self.regions))
+            self.region.setFixedWidth(90)
+            self.region.setToolTip("Select the region to edit. Analyze always includes all regions.")
+            controls.addWidget(QLabel("Exposure Control by region (%)"), 1, 0, 1, 4)
+            controls.addWidget(self.region, 2, 0)
+        else:
+            self.region.hide()
+        for column, channel in enumerate(self.result_channels, 1):
             level = light_level_editor(channel["light_level"])
-            exposure = QDoubleSpinBox()
-            exposure.setRange(0.1, 16.0)
-            exposure.setValue(float(channel["exposure"]))
-            exposure.setVisible(dynamic_range != "Extended")
+            level.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            level.setAccessibleName(f'{channel["name"]} Light Level')
+            level.setToolTip(level.toolTip() or level.accessibleName())
+            level.valueChanged.connect(self._mark_pending)
             self.levels.append(level)
-            self.exposures.append(exposure)
-            controls.addWidget(level, 1, column)
-            controls.addWidget(exposure, 2, column)
-        details_layout.addWidget(QLabel("Light Level / Exposure Control"))
+            controls.addWidget(level, 0, column)
+            controls.setColumnStretch(column, 1)
+            if self.exposure_mode:
+                exposure = QDoubleSpinBox()
+                exposure.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                exposure.setRange(10, 1600)
+                exposure.setDecimals(1)
+                exposure.setSuffix(" %")
+                exposure.setAccessibleName(f'{channel["name"]} Exposure')
+                self.exposures.append(exposure)
+                controls.addWidget(exposure, 2, column)
+        if self.exposure_mode:
+            self._load_region()
+            self.region.currentTextChanged.connect(self._load_region)
+            for index, editor in enumerate(self.exposures):
+                editor.valueChanged.connect(lambda value, i=index: self._edit_exposure(i, value))
         details_layout.addLayout(controls)
-        algorithm_summary = QLabel(
-            f"Light Level Algorithm\nAlgorithm Type: {algorithm}\n"
-            f"Endpoint Mode: {endpoint_mode}\nEndpoints: High {high_endpoint}"
-        )
-        algorithm_summary.setFrameShape(QFrame.StyledPanel)
-        algorithm_summary.setWordWrap(True)
-        details_layout.addWidget(algorithm_summary)
-        instructions = QLabel(
-            "1. Change Light Level or Exposure Control values.\n"
-            "2. Click Analyze to redraw every channel histogram.\n"
-            "3. Finish saves the analyzed values; Cancel restores the originals."
-        )
-        instructions.setFrameShape(QFrame.StyledPanel)
-        instructions.setWordWrap(True)
-        details_layout.addWidget(instructions, 1)
-        body.addWidget(details)
-        layout.addLayout(body, 1)
+        details_layout.addStretch(1)
 
-        buttons = QHBoxLayout()
+        algorithm_summary = QGroupBox("Light Level Algorithm")
+        summary = QGridLayout(algorithm_summary)
+        summary.setContentsMargins(8, 10, 6, 6)
+        summary.setSpacing(3)
+        summary.setHorizontalSpacing(12)
+        for row, (key, value) in enumerate((
+            ("Algorithm Type", algorithm), ("Endpoint Mode", endpoint_mode),
+            ("High Endpoint", str(high_endpoint)), ("High Density", f"{density:.4f}"),
+        )):
+            summary.addWidget(QLabel(key), row, 0)
+            label = QLabel(value)
+            label.setWordWrap(True)
+            summary.addWidget(label, row, 1)
+        summary.setColumnStretch(1, 1)
+        details_layout.addWidget(algorithm_summary)
+        details_layout.addStretch(1)
+        self.instructions = QLabel()
+        self.instructions.setStyleSheet("background: white; border: 1px solid #aaa69d; padding: 5px;")
+        self.instructions.setWordWrap(True)
+        self.instructions.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.instructions.setMinimumHeight(86)
+        details_layout.addWidget(self.instructions)
+        layout.addWidget(details, 0, 1)
+
+        actions = QHBoxLayout()
         self.analyze_button = QPushButton("Analyze")
+        self.analyze_button.setFixedWidth(116)
         self.analyze_button.clicked.connect(self._analyze)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        sample_plan = QPushButton("Sample Plan")
-        sample_plan.clicked.connect(self._sample_plan)
-        buttons.addWidget(self.analyze_button)
-        buttons.addStretch(1)
-        buttons.addWidget(finish)
-        buttons.addWidget(cancel)
-        buttons.addWidget(sample_plan)
-        layout.addLayout(buttons)
+        layout.addWidget(self.analyze_button, 1, 0, Qt.AlignHCenter)
+        for text, slot in (("Finish", self._finish), ("Cancel", self.reject), ("Sample Plan", self._sample_plan)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            actions.addWidget(button)
+        layout.addLayout(actions, 1, 1)
+        self.tabs.currentChanged.connect(self._show_status)
         self._refresh_values()
+        self._show_status()
+
+    def _load_region(self):
+        name = self.region.currentText()
+        for channel, editor in zip(self.result_channels, self.exposures):
+            editor.blockSignals(True)
+            editor.setValue(100 * channel.get("region_exposures", {}).get(name, channel.get("exposure", 1)))
+            editor.blockSignals(False)
+
+    def _edit_exposure(self, index, value):
+        channel = self.result_channels[index]
+        for item in self.result_channels:
+            if "region_exposures" not in item:
+                item["region_exposures"] = dict.fromkeys(self.regions, item.get("exposure", 1))
+        channel["region_exposures"][self.region.currentText()] = round(value / 100, 3)
+        if self.region.currentIndex() == 0:
+            channel["exposure"] = round(value / 100, 3)
+        self._mark_pending()
+
+    def _mark_pending(self):
+        self.pending_analysis = True
+        self._show_status()
+
+    def _show_status(self):
+        self.plot = self.plots[self.tabs.currentIndex()]
+        if self.pending_analysis:
+            message = ("Settings changed. Click Analyze to update all channels."
+                       if self.plot.series else "Click Analyze to display all regions for every channel.")
+        else:
+            tails = self.plot.tails
+            measured = [(fraction, name) for name, fraction in tails.items() if fraction is not None]
+            message = "No inspected pixels in this channel."
+            if measured:
+                fraction, name = max(measured)
+                status = "Above limit" if fraction > self.density else "Within limit"
+                message = (f"{status} · {name} has the highest fraction above {self.plot.endpoint} "
+                           f"({fraction:.3%}, limit {self.density:.3%}).")
+                if len(measured) != len(tails):
+                    message += " Some regions have no inspected pixels."
+        self.instructions.setText(message + "\nFinish saves changes. Cancel restores the original values.")
 
     def _analyze(self):
-        for index, channel in enumerate(self.result_channels):
-            channel["light_level"] = self.levels[index].value()
-            channel["exposure"] = self.exposures[index].value()
-        for index, plot in enumerate(self.plots):
-            plot.channels = [self.result_channels[index]]
-            plot.update()
+        if self.samples is None:
+            images = [photo_die(self.care_areas, i+1) or simulated_die_image(i+1) for i in range(len(self.plots))]
+            self.samples = list(sample_regions(images, self.regions, self.care_areas))
+        responses = sample_responses(self.result_sample_dies, self.wafer_map)
+        for channel, level, plot, samples in zip(self.result_channels, self.levels, self.plots, self.samples):
+            channel["light_level"] = level.value()
+            plot.set_analysis(*analyze_regions(samples, channel, self.exposure_mode, responses, plot.endpoint))
+        self.pending_analysis = False
         self._refresh_values()
+        self._show_status()
 
     def _refresh_values(self):
-        for column, channel in enumerate(self.result_channels):
-            metrics = light_channel_metrics(channel)
-            for row, key in enumerate(("light_level", "camera_gain", "pilo_noise")):
-                item = QTableWidgetItem(metrics[key])
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.value_table.setItem(row, column, item)
+        _show_light_values(self.value_table, self.result_channels, self.exposure_mode, self.pilo, max_rows=7)
 
     def _sample_plan(self):
-        dialog = LightSamplePlanDialog(self.result_sample_dies, parent=self, test_name=self.test_name)
+        dialog = LightSamplePlanDialog(
+            self.result_sample_dies, parent=self, test_name=self.test_name,
+            settings=self.result_sample_plan, wafer_map=self.wafer_map,
+        )
 
         def apply(dialog):
-            self.result_sample_dies = dialog.result_dies
+            self.result_sample_plan = dialog.result_settings
+            if self.result_sample_dies != dialog.result_dies:
+                self.result_sample_dies = dialog.result_dies
+                self._mark_pending()
 
         self._open_page(dialog, apply)
 
     def _finish(self):
-        self._analyze()
+        if self.pending_analysis:
+            self._analyze()
         self.accept()
-
-
-class HistogramPlot(QWidget):
-    def __init__(self, channels, parent=None):
-        super().__init__(parent)
-        self.channels = channels
-        self.setMinimumHeight(330)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        try:
-            painter.fillRect(self.rect(), QColor("#f5f5f2"))
-            painter.setPen(QPen(QColor("#555555"), 1))
-            margin = 40
-            painter.drawLine(margin, self.height() - margin, self.width() - 20, self.height() - margin)
-            painter.drawLine(margin, 20, margin, self.height() - margin)
-            colors = ["#215fd5", "#d33131", "#159447"]
-            width = max(1, self.width() - margin - 24)
-            height = max(1, self.height() - 70)
-            for channel_index, channel in enumerate(self.channels):
-                scale = min(1.4, float(channel["light_level"]) / 8.0)
-                painter.setPen(QPen(QColor(colors[channel_index]), 2))
-                previous = None
-                for x in range(width):
-                    normalized = x / max(1, width - 1)
-                    peak = 0.28 + channel_index * 0.20
-                    value = exp(-((normalized - peak) ** 2) / 0.012) * scale
-                    point = (margin + x, self.height() - margin - int(value * height * 0.72))
-                    if previous:
-                        painter.drawLine(previous[0], previous[1], point[0], point[1])
-                    previous = point
-        finally:
-            painter.end()
-
-
-class LightSamplePlanDialog(QDialog):
-    def __init__(self, sample_dies, parent=None, test_name="Test 1"):
-        super().__init__(parent)
-        self.result_dies = deepcopy(sample_dies or [[0, 0]])
-        self.setWindowTitle("Light Level Sample Plan")
-        self.resize(1120, 740)
-        outer = QVBoxLayout(self)
-        root = QHBoxLayout()
-        self.canvas = LightDieCanvas(self.result_dies)
-        root.addWidget(self.canvas, 1)
-
-        controls_frame = QFrame()
-        controls_frame.setFixedWidth(330)
-        controls = QVBoxLayout(controls_frame)
-        current_test = QLabel(f"Current Test: {test_name}")
-        current_test.setStyleSheet("font-size: 13px; font-weight: 700;")
-        controls.addWidget(current_test)
-        controls.addWidget(QLabel("Selection Mode"))
-        for mode in ["Toggle", "Add", "Remove", "Set Reference Die"]:
-            button = QRadioButton(mode)
-            button.setChecked(mode == "Toggle")
-            button.toggled.connect(
-                lambda checked, value=mode: setattr(self.canvas, "mode", value)
-                if checked
-                else None
-            )
-            controls.addWidget(button)
-        all_die = QPushButton("Set All Die to Selection Mode")
-        all_die.clicked.connect(self.canvas.apply_all)
-        controls.addWidget(all_die)
-        controls.addSpacing(10)
-
-        self.edge_enabled = QCheckBox("Edge Exclusion")
-        self.edge_enabled.toggled.connect(self._edge_controls_changed)
-        controls.addWidget(self.edge_enabled)
-        self.edge_units = QComboBox()
-        self.edge_units.addItems(["In microns", "As % of radius"])
-        controls.addWidget(self.edge_units)
-        self.edge = QDoubleSpinBox()
-        self.edge.setRange(0.0, 150000.0)
-        self.edge.setValue(3000.0)
-        controls.addWidget(self.edge)
-        self.apply_edge_button = QPushButton("Apply")
-        self.apply_edge_button.clicked.connect(self._apply_edge_exclusion)
-        controls.addWidget(self.apply_edge_button)
-        outside = QPushButton("Set Outside Die to Selection Mode")
-        outside.clicked.connect(lambda: self.canvas.apply_edge(self._edge_percent(), True))
-        inside = QPushButton("Set Inside Die to Selection Mode")
-        inside.clicked.connect(lambda: self.canvas.apply_edge(self._edge_percent(), False))
-        controls.addWidget(outside)
-        controls.addWidget(inside)
-        legend = QLabel(
-            "Legend\nMagenta: Light Training Die\nCyan: Reference Die\n"
-            "Gray: Reticle\nDashed circle: Edge Exclusion Boundary"
-        )
-        legend.setFrameShape(QFrame.StyledPanel)
-        controls.addWidget(legend)
-        controls.addStretch(1)
-        self.instructions = QLabel()
-        self.instructions.setWordWrap(True)
-        controls.addWidget(self.instructions)
-        self.count = QLabel()
-        controls.addWidget(self.count)
-        root.addWidget(controls_frame)
-        outer.addLayout(root, 1)
-
-        self.canvas.on_change = self._refresh_count
-        buttons = QHBoxLayout()
-        self.undo_button = QPushButton("<< Undo")
-        self.undo_button.clicked.connect(self.canvas.undo)
-        self.redo_button = QPushButton("Redo >>")
-        self.redo_button.clicked.connect(self.canvas.redo)
-        finish = QPushButton("Finish")
-        finish.clicked.connect(self._finish)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(self.undo_button)
-        buttons.addWidget(self.redo_button)
-        buttons.addStretch(1)
-        buttons.addWidget(finish)
-        buttons.addWidget(cancel)
-        outer.addLayout(buttons)
-        self._edge_controls_changed(False)
-        self._refresh_count()
-
-    def _refresh_count(self):
-        self.count.setText(
-            f"Selected die for Light Training: {len(self.canvas.selected)}"
-        )
-        self.undo_button.setEnabled(bool(self.canvas.undo_stack))
-        self.redo_button.setEnabled(bool(self.canvas.redo_stack))
-
-    def _edge_controls_changed(self, enabled):
-        self.edge_units.setEnabled(enabled)
-        self.edge.setEnabled(enabled)
-        self.apply_edge_button.setEnabled(enabled)
-
-    def _edge_percent(self):
-        if self.edge_units.currentText() == "As % of radius":
-            return min(50.0, self.edge.value())
-        return min(50.0, self.edge.value() / 150000.0 * 100.0)
-
-    def _apply_edge_exclusion(self):
-        self.canvas.edge_exclusion_percent = self._edge_percent()
-        self.canvas.update()
-
-    def _finish(self):
-        if not self.canvas.selected:
-            self.instructions.setText("Select at least one training die.")
-            return
-        self.result_dies = [list(item) for item in sorted(self.canvas.selected)]
-        self.accept()
-
-
-class LightDieCanvas(QWidget):
-    GRID = 21
-
-    def __init__(self, selected, parent=None):
-        super().__init__(parent)
-        self.selected = {tuple(item) for item in selected}
-        self.mode = "Toggle"
-        self.reference_die = (0, 0)
-        self.edge_exclusion_percent = 0.0
-        self.undo_stack = []
-        self.redo_stack = []
-        self.on_change = lambda: None
-        self.setMinimumSize(480, 480)
-
-    def _snapshot(self):
-        return (set(self.selected), self.reference_die)
-
-    def _record_change(self):
-        self.undo_stack.append(self._snapshot())
-        self.redo_stack.clear()
-
-    def _restore(self, snapshot):
-        self.selected = set(snapshot[0])
-        self.reference_die = snapshot[1]
-        self.update()
-        self.on_change()
-
-    def _geometry(self):
-        side = min(self.width(), self.height()) - 24
-        return (self.width() - side) / 2, (self.height() - side) / 2, side, side / self.GRID
-
-    def _valid(self, col, row):
-        center = (self.GRID - 1) / 2
-        return hypot(col - center, row - center) <= center - 0.3
-
-    def _die(self, col, row):
-        center = self.GRID // 2
-        return col - center, row - center
-
-    def _apply(self, die):
-        if self.mode == "Toggle":
-            self.selected.remove(die) if die in self.selected else self.selected.add(die)
-        elif self.mode == "Add":
-            self.selected.add(die)
-        elif self.mode == "Remove":
-            self.selected.discard(die)
-        else:
-            self.reference_die = die
-            self.selected.add(die)
-
-    def mousePressEvent(self, event):
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        x0, y0, side, cell = self._geometry()
-        col = int((pos.x() - x0) / cell)
-        row = int((pos.y() - y0) / cell)
-        if 0 <= col < self.GRID and 0 <= row < self.GRID and self._valid(col, row):
-            self._record_change()
-            self._apply(self._die(col, row))
-            self.update()
-            self.on_change()
-
-    def apply_all(self):
-        self._record_change()
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                if self._valid(col, row):
-                    self._apply(self._die(col, row))
-        self.update()
-        self.on_change()
-
-    def apply_edge(self, exclusion_percent, outside):
-        self._record_change()
-        center = (self.GRID - 1) / 2
-        boundary = 1.0 - exclusion_percent / 100.0
-        for row in range(self.GRID):
-            for col in range(self.GRID):
-                if not self._valid(col, row):
-                    continue
-                is_outside = hypot(col - center, row - center) / center >= boundary
-                if is_outside == outside:
-                    self._apply(self._die(col, row))
-        self.update()
-        self.on_change()
-
-    def undo(self):
-        if not self.undo_stack:
-            return
-        self.redo_stack.append(self._snapshot())
-        self._restore(self.undo_stack.pop())
-
-    def redo(self):
-        if not self.redo_stack:
-            return
-        self.undo_stack.append(self._snapshot())
-        self._restore(self.redo_stack.pop())
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        try:
-            painter.fillRect(self.rect(), QColor("#7b7b7b"))
-            x0, y0, side, cell = self._geometry()
-            painter.setBrush(QColor("#f8f8f6"))
-            painter.setPen(QPen(QColor("#4f4f4f"), 1))
-            painter.drawEllipse(int(x0), int(y0), int(side), int(side))
-            for row in range(self.GRID):
-                for col in range(self.GRID):
-                    if not self._valid(col, row):
-                        continue
-                    die = self._die(col, row)
-                    if die == self.reference_die:
-                        color = QColor("#20d8de")
-                    elif die in self.selected:
-                        color = QColor("#d849e5")
-                    else:
-                        color = QColor("#eeeeee")
-                    painter.setBrush(color)
-                    painter.setPen(QPen(QColor("#b0b0b0"), 1))
-                    painter.drawRect(
-                        int(x0 + col * cell),
-                        int(y0 + row * cell),
-                        max(1, int(cell - 1)),
-                        max(1, int(cell - 1)),
-                    )
-            if self.edge_exclusion_percent > 0:
-                inset = side * self.edge_exclusion_percent / 100.0
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#252525"), 1, Qt.DashLine))
-                painter.drawEllipse(
-                    int(x0 + inset),
-                    int(y0 + inset),
-                    max(1, int(side - 2 * inset)),
-                    max(1, int(side - 2 * inset)),
-                )
-        finally:
-            painter.end()

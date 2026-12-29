@@ -236,14 +236,20 @@ def distribute_rds_recipe(state: dict, version_id: str, destinations: list[str])
 def flatten_recipe(recipe: dict) -> dict[str, object]:
     output = {}
 
-    def walk(value, path):
+    def walk(value, path, hide_exposure=False):
         if isinstance(value, dict):
+            if len(path) == 2 and path[0] == "tests":
+                training = value.get("light_training") or {}
+                hide_exposure = training.get("dynamic_range", "Extended") != "Exposure Control"
             for key in sorted(value):
+                if (hide_exposure and key in {"exposure", "region_exposures"}
+                        and path[2:-1] in (["channels"], ["light_training", "channels"])):
+                    continue
                 if key not in {"id", "path", "date_created", "last_modified", "dirty"}:
-                    walk(value[key], path + [str(key)])
+                    walk(value[key], path + [str(key)], hide_exposure)
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                walk(item, path + [str(index)])
+                walk(item, path + [str(index)], hide_exposure)
         elif isinstance(value, (str, int, float, bool)) or value is None:
             output[" / ".join(path)] = value
 

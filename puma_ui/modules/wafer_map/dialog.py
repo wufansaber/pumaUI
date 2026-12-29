@@ -1154,6 +1154,9 @@ class WaferMapSetupDialog(QDialog):
         self.wafer_canvas.set_adjust_die_corner_state(mode, die_corner)
 
     def _restore_state(self, state: dict):
+        self.photo_metadata = {k: state[k] for k in (
+            "photo_file", "photo_rect", "photo_diameter_px", "photo_center_px", "pitch_px", "diameter_um"
+        ) if k in state}
         self.edge_distance_um = state.get("edge_distance_um")
         if not state:
             return
@@ -1211,6 +1214,7 @@ class WaferMapSetupDialog(QDialog):
 
     def result_state(self) -> dict:
         return {
+            **self.photo_metadata,
             "die_pattern_defined": self.die_pattern_defined,
             "die_value_mode": self.die_value_mode,
             "die_pitch_width": self.die_pitch_width,

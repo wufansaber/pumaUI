@@ -7,6 +7,10 @@ from io import StringIO
 from math import isfinite
 from pathlib import Path
 
+from .segment_map import (
+    OWN, TYPES, SegmentMap, configure_sources, effective_channel, source_error, source_index,
+    validate_segmentation_regions,
+)
 from ...qt_compat import (
     QCheckBox,
     QColor,
@@ -1597,6 +1601,7 @@ class SensitivityDialog(QDialog):
         self.segmentation_type.currentTextChanged.connect(self._segmentation_type_changed)
         toolbar.addWidget(QLabel("Segmentation Type"))
         toolbar.addWidget(self.segmentation_type)
+        self.map_actions = []
         for label, handler in [
             ("Copy", self._copy_segmentation_map),
             ("Paste", self._paste_segmentation_map),
@@ -1607,6 +1612,7 @@ class SensitivityDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(handler)
             toolbar.addWidget(button)
+            self.map_actions.append(button)
         self.group_color_coding = QCheckBox("Group Color Coding")
         self.group_color_coding.setChecked(True)
         toolbar.addWidget(self.group_color_coding)
@@ -1629,6 +1635,7 @@ class SensitivityDialog(QDialog):
         self.segmentation_table.verticalHeader().setVisible(False)
         self.segmentation_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.segmentation_table.setMinimumHeight(250)
+        self.segmentation_table.currentCellChanged.connect(self._sync_map_actions)
         layout.addWidget(self.segmentation_table, 1)
         hint = QLabel(
             "Select a channel row, then insert, move, copy, paste, or delete Segment breaks. "
@@ -1644,6 +1651,13 @@ class SensitivityDialog(QDialog):
     def _selected_segmentation_channel(self):
         row = self.segmentation_table.currentRow()
         return max(0, min(2, row if row >= 0 else 0))
+
+    def _sync_map_actions(self):
+        channels = self._segmentation_region()["channels"]
+        index = self._selected_segmentation_channel()
+        editable = source_index(channels, index) == index
+        for button in self.map_actions:
+            button.setEnabled(editable)
 
     def _populate_segmentation_table(self):
         if not hasattr(self, "segmentation_table"):
@@ -1664,19 +1678,21 @@ class SensitivityDialog(QDialog):
             )
             self.segmentation_table.setCellWidget(row, 0, enabled)
             self.segmentation_table.setItem(row, 1, QTableWidgetItem(f"Channel {row + 1}"))
-            breaks = channel.get("breaks", [])
+            grid = effective_channel(region["channels"], row)
+            linked = grid is not channel
+            breaks = grid.get("breaks", [])
             summary = ", ".join(
-                f"{item.get('axis', 'X')} {float(item.get('position', 0.5)):.3f} / G{int(item.get('group', 0))}"
+                f"{item.get('axis', 'X')} {float(item.get('position', 0.5)):.3f}"
                 for item in breaks
             ) or "Seg0 only"
-            self.segmentation_table.setItem(row, 2, QTableWidgetItem(summary))
+            if breaks:
+                summary += " / " + ", ".join(f"G{g}" for g in SegmentMap(grid).groups)
+            item = QTableWidgetItem(summary)
+            item.setToolTip(summary)
+            self.segmentation_table.setItem(row, 2, item)
             source = QComboBox()
-            source.addItems(["Own Channel", "Channel 1", "Channel 2", "Channel 3"])
-            source.setCurrentText(channel.get("source", "Own Channel"))
-            cross_channel = channel.get("type") in {
-                "Projection Based Segmentation", "Median-Edge Based Segmentation"
-            }
-            source.setEnabled(cross_channel)
+            configure_sources(source, region["channels"], row)
+            cross_channel = channel.get("type") in TYPES[2:]
             source.currentTextChanged.connect(
                 lambda value, index=row: self._segmentation_source_changed(index, value)
             )
@@ -1691,16 +1707,18 @@ class SensitivityDialog(QDialog):
                 )
                 self.segmentation_table.setCellWidget(row, column, dilation)
             position = QDoubleSpinBox()
-            position.setRange(0.01, 0.99)
             position.setDecimals(3)
+            low, high = SegmentMap(grid).limits(len(breaks)-1) if breaks else (0, 1)
+            position.setRange(round(low, 3)+.001, round(high, 3)-.001)
             position.setSingleStep(0.01)
             position.setValue(float(breaks[-1].get("position", 0.5)) if breaks else 0.5)
-            position.setEnabled(bool(breaks))
+            position.setEnabled(bool(breaks) and not linked)
             position.valueChanged.connect(
                 lambda value, index=row: self._segmentation_position_changed(index, value)
             )
             self.segmentation_table.setCellWidget(row, 6, position)
         self.segmentation_table.selectRow(min(selected_row, 2))
+        self._sync_map_actions()
         self._loading = False
 
     def _segmentation_type_changed(self, value):
@@ -1709,7 +1727,7 @@ class SensitivityDialog(QDialog):
         for channel in self._segmentation_region()["channels"]:
             if channel.get("type", "Off") != "Off":
                 if channel["type"] != value:
-                    channel["breaks"] = []
+                    channel.update(breaks=[], segment_groups=[0], source=OWN)
                 channel["type"] = value
                 if value not in {"Projection Based Segmentation", "Median-Edge Based Segmentation"}:
                     channel["source"] = "Own Channel"
@@ -1727,15 +1745,18 @@ class SensitivityDialog(QDialog):
                 self.segmentation_type.setCurrentText(channel["type"])
         else:
             channel["type"] = "Off"
-            channel["breaks"] = []
+            channel.update(breaks=[], segment_groups=[0])
             channel["source"] = "Own Channel"
         self.changed = True
         self._populate_segmentation_table()
 
     def _segmentation_source_changed(self, index, value):
         if not self._loading:
-            self._segmentation_region()["channels"][index]["source"] = value
-            self.changed = True
+            channels = self._segmentation_region()["channels"]
+            if not source_error(channels, index, value):
+                channels[index]["source"] = value
+                self.changed = True
+            self._populate_segmentation_table()
 
     def _segmentation_dilation_changed(self, index, key, value):
         if not self._loading:
@@ -1761,13 +1782,8 @@ class SensitivityDialog(QDialog):
             return
         if channel["type"] == "Median Based Segmentation":
             axis = "Histogram"
-        channel["breaks"].append(
-            {
-                "axis": axis,
-                "position": min(0.9, 0.3 + len(channel["breaks"]) * 0.2),
-                "group": len(channel["breaks"]) + 1,
-            }
-        )
+        if not SegmentMap(channel).insert(axis):
+            return
         self.changed = True
         self._populate_segmentation_table()
 
@@ -1783,15 +1799,18 @@ class SensitivityDialog(QDialog):
         index = self._selected_segmentation_channel()
         copied = deepcopy(self.segmentation_clipboard)
         selected_type = self.segmentation_type.currentText()
-        if selected_type != "Off":
-            copied["type"] = selected_type
-        self._segmentation_region()["channels"][index] = copied
+        if selected_type != "Off" and copied["type"] != selected_type:
+            QMessageBox.warning(self, "Define Segmentation", "Choose a channel with the same Segmentation Type.")
+            return
+        target = self._segmentation_region()["channels"][index]
+        target.update(type=copied["type"], breaks=copied["breaks"],
+                      segment_groups=SegmentMap(copied).groups, source=OWN)
         self.changed = True
         self._populate_segmentation_table()
 
     def _clear_segmentation_map(self):
         channel = self._segmentation_region()["channels"][self._selected_segmentation_channel()]
-        channel["breaks"] = []
+        channel.update(breaks=[], segment_groups=[0])
         self.changed = True
         self._populate_segmentation_table()
 
@@ -2458,12 +2477,13 @@ class SensitivityDialog(QDialog):
 
     def _finish(self):
         errors = validate_sensitivity(self.state)
+        errors.extend(validate_segmentation_regions(self.segmentation_state["regions"]))
         if errors:
             QMessageBox.warning(self, "Sensitivity Parameters", "\n".join(errors))
             return
         self.result_state = deepcopy(self.state)
         self.segmentation_state["valid"] = any(
-            channel.get("type", "Off") != "Off"
+            channel.get("type", "Off") != "Off" and channel.get("breaks")
             for region in self.segmentation_state["regions"].values()
             for channel in region.get("channels", [])
         )

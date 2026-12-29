@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from ...photo_wafer import die_rect, photo_die
 from ...qt_compat import (
     QAbstractItemView,
     QBrush,
@@ -1477,6 +1478,8 @@ class NanoPointImageTemplatesDialog(QDialog):
                     if defect_die and paths and not path:
                         raise ValueError(f"Missing defect die image for {defect_die}.")
                     source = QImage(str(self._image_root() / path)) if path else die
+                    if not path and defect_die and self.state.get("photo_rect"):
+                        source = photo_die({"photo_rect": die_rect(*defect_die)})
                     if source.size() != die.size():
                         raise ValueError("Defect and reference die images must have the same size.")
                     patches[index] = (grab_die_patch(source, template), grab_die_patch(die, template))
@@ -1780,6 +1783,8 @@ class NanoPointImageTemplatesDialog(QDialog):
         return True
 
     def _read_reference_die(self):
+        if self.state.get("photo_rect"):
+            return photo_die({"photo_rect": die_rect(*self.state["reference_die"])})
         paths = self.state.get("die_image_paths") or {}
         if not isinstance(paths, dict) or not all(isinstance(p, str) and p for p in paths.values()):
             raise ValueError("Expected a map of die indices to image paths.")

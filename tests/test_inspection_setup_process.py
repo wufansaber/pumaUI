@@ -7,11 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from puma_ui import theme
-from puma_ui.demo_content import prepare_loaded_recipe
+from puma_ui.demo_content import demo_recipe, prepare_loaded_recipe
 from puma_ui.main_window import PumaMainWindow
 from puma_ui.modules.die_grid import wafer_coverage, wafer_layers_coverage
 from puma_ui.modules.image_display.dialog import AdvancedOpticsDialog
 from puma_ui.modules.inspection_tests.nef import NuisanceFilterSetupDialog
+from puma_ui.modules.inspection_tests.segmentation import SegmentationImageGrabDialog, SegmentationSetupDialog
+from puma_ui.qt_compat import QPointF
 from puma_ui.modules.inspection_tests.dialog import (
     CareAreasDialog, LightTrainingDialog, TestsSetupDialog, default_test, validate_test,
 )
@@ -25,7 +27,7 @@ from puma_ui.modules.run_control.models import (
 )
 from puma_ui.qt_compat import QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMenu, QMessageBox, QTreeWidget, Qt
 from puma_ui.recipe_store import RecipeStore
-from manual_ui_helpers import QTest, click, process_events, visible_button
+from manual_ui_helpers import QTest, click, process_events, visible_button, wait_for_image_grab
 
 
 class InspectionSetupProcessTests(unittest.TestCase):
@@ -72,6 +74,406 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.assertEqual(test["validation_errors"], [])
         self.assertEqual(test["status"], "Valid")
         return test
+
+    def test_retrain_requires_live_wafer_even_when_offline_setup_is_complete(self):
+        context = dict(wafer_loaded=True, wafer_aligned=True, stage_ready=False)
+        page = TestsSetupDialog([default_test(1)], wafer_context_provider=lambda: context)
+        self.addCleanup(page.deleteLater)
+        self.assertFalse(page.retrain_group.isEnabled())
+        self.assertTrue(page.test_filter.isEnabled())
+        context["stage_ready"] = True
+        page._refresh_external_wafer_context()
+        self.assertTrue(page.retrain_button.isEnabled())
+        before = deepcopy(page.tests)
+        context["wafer_loaded"] = False
+        page.retrain_button.click()
+        self.assertEqual(page.tests, before)
+        self.assertFalse(page.test_selection.isEnabled())
+        self.assertFalse(page.do_not_retrain_valid.isEnabled())
+        self.assertIn("Load and align", page.workflow_hint.text())
+
+    def test_one_click_retrain_scopes_and_light_validity_are_independent_of_test_status(self):
+        tests = [default_test(i) for i in range(1, 5)]
+        for test in tests:
+            test["care_areas"]["groups"] = [
+                dict(name="Array", kind="CA", enabled=True, areas=[[0, 0, 1, 1]])
+            ]
+            test["light_training"]["noise_box_group"] = "Array"
+        tests[0]["status"] = "Valid"  # Missing light values still require training.
+        tests[1]["mode"] = "No Test"
+        tests[3]["light_trained"] = tests[3]["light_training"]["trained"] = True
+        tests[3]["light_training"]["channels"][0]["light_level"] = 27
+        tests[3]["channels"][0]["light_level"] = 27
+        page = TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True)
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page.test_selection.currentText(), "Current Test")
+        self.assertTrue(page.do_not_retrain_valid.isChecked())
+        self.assertEqual(page.retrain_group.findChildren(QCheckBox), [page.do_not_retrain_valid])
+        page.test_filter.setCurrentText("Defined Tests Only")
+        page.result_test.setCurrentIndex(1)
+        self.assertEqual(page.current_test, 2)
+        before = deepcopy(page.tests)
+        page.retrain_button.click()
+        target = page.tests[2]
+        self.assertTrue(target["light_trained"] and target["light_training"]["trained"])
+        self.assertEqual(target["fourier"], before[2]["fourier"])
+        self.assertFalse(target["fourier_trained"])
+        self.assertEqual(page.channel_table.cellWidget(2, 1).value(), target["channels"][0]["light_level"])
+        for i in (0, 1, 3):
+            self.assertEqual(page.tests[i], before[i])
+        page.retrain_button.click()
+        self.assertIn("already trained", page.workflow_hint.text())
+        page.test_selection.setCurrentText("All Tests")
+        page.retrain_button.click()
+        self.assertTrue(page.tests[0]["light_trained"])
+        self.assertEqual(page.tests[3], before[3])
+        self.assertIn("Retrained 1 test", page.workflow_hint.text())
+        page.do_not_retrain_valid.setChecked(False)
+        page.retrain_button.click()
+        self.assertNotEqual(page.tests[3]["channels"][0]["light_level"], 27)
+        self.assertEqual(page.tests[1], before[1])
+        self.assertIn("Retrained 3 tests", page.workflow_hint.text())
+
+    def test_light_retrain_keeps_original_results_on_batch_error(self):
+        tests = [default_test(1), default_test(2)]
+        tests[0]["care_areas"]["groups"] = [dict(name="Array", kind="CA", areas=[[0, 0, 1, 1]])]
+        tests[1]["light_training"]["sample_dies"] = []
+        page = TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True)
+        self.addCleanup(page.deleteLater)
+        before = deepcopy(page.tests)
+        page.test_selection.setCurrentText("All Tests")
+        page.retrain_button.click()
+        self.assertIn("Test 2", page.workflow_hint.text())
+        self.assertEqual(page.tests, before)
+        self.assertFalse(page.changed)
+
+    def test_sensitivity_menu_keeps_the_matrix_and_checks_the_current_test(self):
+        tests = [default_test(1), default_test(2)]
+        tests[0]["care_areas"]["groups"] = [dict(name="Logic", kind="CA", areas=[[0, 0, 1, 1]])]
+        tests[0]["light_trained"] = True
+        page = TestsSetupDialog(tests, wafer_loaded=True, wafer_aligned=True, wafer_geometry_defined=False)
+        self.addCleanup(page.deleteLater)
+        page.module_buttons["Sensitivity\nSetup"].click()
+        self.assertIs(page.pages.currentWidget(), page.summary_page)
+        buttons = page.sensitivity_buttons
+        self.assertFalse(buttons["grab"].isEnabled())
+        self.assertIn("Wafer Map", buttons["grab"].toolTip())
+        page.update_wafer_context(wafer_loaded=True, wafer_aligned=True, wafer_geometry_defined=True)
+        self.assertTrue(buttons["grab"].isEnabled())
+        self.assertTrue(buttons["sdi"].isEnabled())
+        self.assertFalse(buttons["setup"].isEnabled())
+        page.result_test.setCurrentIndex(1)
+        self.assertIn("Care Areas", buttons["grab"].toolTip())
+        self.assertFalse(buttons["grab"].isEnabled())
+        self.assertTrue(buttons["sensitivity"].isEnabled())
+        page.result_test.setCurrentIndex(0)
+        page.tests[0]["channels"][0]["use_fourier_filter"] = True
+        page._refresh_module_buttons()
+        self.assertIn("Fourier Filter", buttons["grab"].toolTip())
+        page.tests[0]["channels"][0]["use_fourier_filter"] = False
+        page._invalidate_light(page.tests[0])
+        page._mark_incomplete(0)
+        self.assertIn("Light Training", buttons["grab"].toolTip())
+
+    def test_segmentation_grab_requires_patterned_wafer_and_die_values(self):
+        for wafer_type, size in (("Blank", None), ("Patterned", [0, 10000])):
+            test = default_test(1, wafer_type=wafer_type)
+            test["care_areas"]["groups"] = [dict(name="Logic", kind="CA", areas=[[0, 0, 1, 1]])]
+            test["light_trained"] = True
+            page = TestsSetupDialog([test], wafer_loaded=True, wafer_aligned=True,
+                                    wafer_type=wafer_type, die_size_um=size)
+            self.addCleanup(page.deleteLater)
+            page.module_buttons["Sensitivity\nSetup"].click()
+            grab = page.sensitivity_buttons["grab"]
+            self.assertFalse(grab.isEnabled())
+            self.assertIn("patterned wafer" if wafer_type == "Blank" else "die dimensions", grab.toolTip())
+
+    def test_segmentation_grab_map_controls_and_site_images(self):
+        state = {"groups": [dict(name="Logic", kind="CA", areas=[[.2, .2, .6, .5]])]}
+        grab = SegmentationImageGrabDialog([], care_state=state, die_size_um=[5000, 10000])
+        self.addCleanup(grab.deleteLater)
+        self.addCleanup(grab.hide)
+        grab.show()
+        process_events()
+        canvas = grab.canvas
+        self.assertEqual(canvas.stage_position, (0, 0))
+        self.assertFalse(grab.grab.isEnabled())
+        click(grab.zoom_in_button)
+        self.assertAlmostEqual(canvas.zoom, 1.25)
+        click(grab.fit_button)
+        self.assertEqual(canvas.zoom, 1)
+        click(grab.undo_button)
+        self.assertAlmostEqual(canvas.zoom, 1.25)
+        click(grab.redo_button)
+        self.assertEqual(canvas.zoom, 1)
+        grab.show_rulers_action.trigger()
+        grab.show_tooltips_action.trigger()
+        grab.show_info_action.trigger()
+        grab.show_image_action.trigger()
+        grab.opacity_sliders["care_area"].setValue(48)
+        self.assertTrue(canvas.show_rulers and canvas.show_image)
+        self.assertFalse(canvas.show_position_tooltips or grab.navigation_info.isVisible())
+        self.assertEqual(canvas.state["care_area_opacity"], 48)
+        grab.show_care_areas_action.trigger()
+        self.assertFalse(canvas.show_care_areas)
+        grab.show_care_areas_action.trigger()
+        grab.show_info_action.trigger()
+        click(grab.measure)
+        self.assertTrue(grab.tape_legend.isVisible())
+        for point in ((.2, .2), (.8, .2)):
+            pos = QPointF(*canvas._to_view(*point)).toPoint()
+            QTest.mouseClick(canvas, Qt.LeftButton, Qt.ControlModifier, pos)
+        self.assertAlmostEqual(canvas.tape_reading.distance, 3000)
+        click(grab.measure)
+        canvas.set_stage_position(.2, .2)
+        click(grab.mark)
+        self.assertEqual(grab.table.item(0, 1).text(), "(1000.00, 8000.00)")
+        canvas.set_stage_position(.7, .5)
+        click(grab.mark)
+        click(grab.grab)
+        wait_for_image_grab(grab)
+        second = grab.preview.pixmap().toImage()
+        click(grab.previous)
+        self.assertEqual(canvas.stage_position, (.2, .2))
+        self.assertNotEqual(second, grab.preview.pixmap().toImage())
+        grab.image_zoom.setValue(200)
+        self.assertEqual(grab.preview.pixmap().width(), second.width() * 2)
+        grab._nudge(1, 0)
+        click(grab.modify)
+        self.assertEqual(grab.table.item(0, 1).text(), "(1002.00, 8000.00)")
+        self.assertFalse(grab.result_sites[0]["grabbed"])
+        self.assertTrue(grab.result_sites[1]["grabbed"])
+        grab.grab_options.menu().actions()[1].trigger()
+        wait_for_image_grab(grab)
+        self.assertTrue(all(s["grabbed"] for s in grab.result_sites))
+        click(grab.delete_all)
+        self.assertEqual(grab.table.rowCount(), 0)
+        self.assertFalse(grab.grab.isEnabled())
+
+    def test_segmentation_abort_missing_and_regrab(self):
+        dialog = SegmentationImageGrabDialog([])
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.hide)
+        dialog.show()
+        process_events()
+        for x, y in ((.3, .4), (.6, .7)):
+            pos = QPointF(*dialog.canvas._to_view(x, y)).toPoint()
+            QTest.mouseClick(dialog.canvas, Qt.LeftButton, Qt.ShiftModifier, pos)
+            click(dialog.mark)
+        self.assertEqual(dialog.preview.accessibleDescription(), "Unavailable")
+        first, second = dialog.previews
+        self.assertFalse(first.geometry().intersects(second.geometry()))
+        self.assertTrue(dialog.image_scroll.widget().rect().contains(second.geometry()))
+        click(dialog.grab)
+        self.assertTrue(dialog.progress.isVisible() and dialog.abort.isVisible())
+        self.assertFalse(dialog.grab.isEnabled() or dialog.finish.isEnabled())
+        # Step through one whole site and the first channel of the next.
+        dialog.capture_timer.stop()
+        for _ in range(4):
+            dialog._capture_channel()
+        self.assertEqual(dialog.progress.value(), 66)
+        click(dialog.abort)
+        self.assertFalse(dialog.abort.isVisible())
+        self.assertEqual([s["grabbed"] for s in dialog.result_sites], [True, False])
+        click(dialog.previews[0])
+        self.assertEqual(dialog.table.currentRow(), 0)
+        self.assertAlmostEqual(dialog.canvas.stage_position[0], .3, places=2)
+        click(dialog.grab)
+        self.assertEqual(dialog.targets, [1])
+        wait_for_image_grab(dialog)
+        before = deepcopy(dialog.result_sites)
+        dialog.grab_options.menu().actions()[1].trigger()
+        self.assertEqual(dialog.targets, [0, 1])
+        click(dialog.abort)
+        self.assertEqual(dialog.result_sites, before)
+        self.assertFalse(self.store.images_root.exists())
+
+    def test_segmentation_snapshots_saved_only_with_recipe(self):
+        dialog = SegmentationImageGrabDialog([])
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        click(dialog.mark)
+        click(dialog.grab)
+        wait_for_image_grab(dialog)
+        click(dialog.finish)
+        self.assertFalse(self.store.images_root.exists())
+        recipe = self.store.new_recipe()
+        recipe["tests"] = [dict(segmentation=dict(sites=dialog.result_sites))]
+        saved = self.store.save_recipe(recipe)
+        site = saved["tests"][0]["segmentation"]["sites"][0]
+        folder = self.store.images_root / site["image_set"]
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["Ch1.png", "Ch2.png", "Ch3.png"])
+        for path in (self.path, Path(saved["path"]) / "recipe.json"):
+            self.assertNotIn("pending_images", path.read_text(encoding="utf8"))
+        reopened = RecipeStore(self.path).get_recipe(saved["id"])
+        sites = reopened["tests"][0]["segmentation"]["sites"]
+        with patch("puma_ui.modules.inspection_tests.segmentation_grab.site_image", side_effect=AssertionError):
+            restored = SegmentationImageGrabDialog(sites, images_root=self.store.images_root)
+            self.addCleanup(restored.deleteLater)
+            self.assertEqual(restored.patches, dialog.patches)
+            missing = SegmentationImageGrabDialog(sites, images_root=self.path.parent / "Other")
+            self.addCleanup(missing.deleteLater)
+            self.assertFalse(missing.result_sites[0]["grabbed"])
+            self.assertEqual(missing.preview.accessibleDescription(), "Unavailable")
+
+    def test_sensitivity_setup_enters_cross_channel_workspace_from_tests_and_overview(self):
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.hide)
+        window._set_current_recipe(self.store.save_recipe(demo_recipe()))
+        window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True)
+        window.resize(1180, 720)
+        window.show()
+        page = window._navigate_to("tests")
+        original = deepcopy(page.tests)
+        click(page.module_buttons["Sensitivity\nSetup"])
+        editor = page.sensitivity_editor
+        self.assertIsInstance(editor, SegmentationSetupDialog)
+        self.assertIs(editor.window(), window)
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.assertEqual(window.current_view_label.text(), "Sensitivity Setup")
+        self.assertFalse(window.left_navigation.isVisible())
+        self.assertFalse(page.matrix.isVisible())
+        self.assertTrue(page.test_menus.isVisible())
+        self.assertTrue(page.sensitivity_buttons["setup"].isChecked())
+        self.assertTrue(all(b.isVisible() for b in page.sensitivity_buttons.values()))
+        self.assertLess(page.test_menus.mapTo(window, page.test_menus.rect().topRight()).x(),
+                        editor.mapTo(window, editor.rect().topLeft()).x())
+        window.setMinimumSize(1040, 700)
+        for width in (1040, 1440, 1180):
+            window.resize(width, 720)
+            process_events()
+            self.assertEqual(window.width(), width)
+            tabs = editor.channel
+            for index in range(3):
+                tabs.setCurrentIndex(index)
+                rect = tabs.tabRect(index)
+                self.assertTrue(tabs.rect().contains(rect))
+                self.assertGreaterEqual(rect.width(), tabs.fontMetrics().horizontalAdvance(tabs.tabText(index)) + 16)
+                if index:
+                    self.assertLess(tabs.tabRect(index-1).right(), rect.left())
+        self.assertEqual(editor.current_region, "R2")
+        self.assertIsNotNone(editor.image_view.rendered)
+        for control in (editor.region_list, editor.site_selector, editor.channel, editor.plot,
+                        editor.source, editor.dilation_x, editor.dilation_y):
+            self.assertTrue(control.isVisible())
+        self.assertEqual(page.pages.currentWidget().horizontalScrollBar().maximum(), 0)
+        editor.channel.setCurrentIndex(1)
+        editor.source.setCurrentText("Channel 3")
+        editor.dilation_y.setValue(-1)
+        click(page.sensitivity_buttons["grab"])
+        self.assertIs(page.sensitivity_editor, editor)
+        self.assertTrue(page.sensitivity_notice.isVisible())
+        self.assertTrue(page.sensitivity_buttons["setup"].isChecked())
+        click(visible_button(editor, "Cancel"))
+        self.assertEqual(page.tests, original)
+        self.assertTrue(page.sensitivity_buttons["grab"].isVisible())
+        click(window.back_button)
+        self.assertIs(window._navigate_to("test_sensitivity"), page)
+        editor = page.sensitivity_editor
+        self.assertIsInstance(editor, SegmentationSetupDialog)
+        self.assertIs(editor.window(), window)
+        editor.channel.setCurrentIndex(1)
+        editor.source.setCurrentText("Channel 3")
+        editor.dilation_y.setValue(-1)
+        click(visible_button(editor, "Finish"))
+        self.assertIs(window.open_tests_setup(initial_module="sensitivity", initial_test_index=0), page)
+        editor = page.sensitivity_editor
+        self.assertEqual(editor.channel.currentIndex(), 1)
+        self.assertEqual(editor.source.currentText(), "Channel 3")
+        self.assertEqual(editor.dilation_y.value(), -1)
+        self.assertTrue(editor.plot.read_only)
+        self.assertNotIn("test_sensitivity", window.workspace_pages)
+        for key in ("grab", "setup", "sdi", "sensitivity", "setup"):
+            click(page.sensitivity_buttons[key])
+            self.assertTrue(page.sensitivity_buttons[key].isChecked())
+            self.assertIs(page.sensitivity_editor.window(), window)
+            self.assertTrue(page.test_menus.isVisible())
+        click(visible_button(page.test_menus, "End"))
+        self.assertIsNone(page.sensitivity_editor)
+        self.assertTrue(page.matrix.isVisible())
+        self.assertFalse(page.sensitivity_menu_active)
+
+    def test_segmentation_capture_setup_and_sensitivity_share_the_inline_workspace(self):
+        with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
+            window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.hide)
+        test = default_test(1)
+        test["care_areas"]["groups"] = [dict(name="Logic", kind="CA", areas=[[0, 0, 1, 1]])]
+        test["light_training"]["trained"] = test["light_trained"] = True
+        window._set_current_recipe(dict(
+            self.store.new_recipe(), tests=[test], wafer_properties={"type": "Patterned"},
+            alignment={"sites_defined": True}, wafer_map={"die_pattern_defined": True},
+        ))
+        window.wafer_runtime_state.update(wafer_loaded=True, wafer_aligned=True)
+        window.resize(1180, 720)
+        window.show()
+        page = window._navigate_to("tests")
+        click(page.module_buttons["Sensitivity\nSetup"])
+        self.assertEqual(window.current_view_label.text(), "Sensitivity Setup")
+        self.assertTrue(page.matrix.isVisible())
+        self.assertFalse(window.left_navigation.isVisible())
+        buttons = page.sensitivity_buttons
+        click(buttons["grab"])
+        grab = page.sensitivity_editor
+        self.assertIs(grab.window(), window)
+        self.assertEqual(page.pages.currentWidget().horizontalScrollBar().maximum(), 0)
+        self.assertEqual(grab.state["groups"][0]["name"], "Logic")
+        click(visible_button(grab, "Mark New Site"))
+        page.update_wafer_context(wafer_loaded=True, wafer_aligned=False, wafer_geometry_defined=True)
+        self.assertFalse(grab.grab.isEnabled())
+        page.update_wafer_context(wafer_loaded=True, wafer_aligned=True, wafer_geometry_defined=True)
+        self.assertTrue(grab.grab.isEnabled())
+        grab._position_changed((.24, .27))
+        click(visible_button(grab, "Mark New Site"))
+        click(visible_button(grab, "Grab Images"))
+        wait_for_image_grab(grab)
+        self.assertFalse(grab.preview.pixmap().isNull())
+        click(visible_button(grab, "Finish"))
+        click(buttons["setup"])
+        setup = page.sensitivity_editor
+        self.assertIs(setup.window(), window)
+        self.assertEqual(setup.site_selector.count(), 2)
+        first = setup.plot.histogram
+        setup.site_selector.setCurrentIndex(1)
+        self.assertNotEqual(first, setup.plot.histogram)
+        setup.segmentation_type.setCurrentText("Median Based Segmentation")
+        click(setup.break_buttons["Cut Histogram"])
+        self.assertEqual(setup.plot.breaks[0]["axis"], "Histogram")
+        for algorithm in ("Median-Edge Based Segmentation", "Projection Based Segmentation"):
+            setup.segmentation_type.setCurrentText(algorithm)
+            if algorithm.startswith("Median-Edge"):
+                self.assertFalse(setup.break_buttons["Auto Breaks"].isEnabled())
+                click(setup.break_buttons["Cut X Projection"])
+                click(setup.break_buttons["Cut Y Projection"])
+            else:
+                click(setup.break_buttons["Auto Breaks"])
+            self.assertEqual([b["axis"] for b in setup.plot.breaks], ["X", "Y"])
+        click(visible_button(setup, "Finish"))
+        saved = deepcopy(page.tests[0]["segmentation"])
+        self.assertTrue(saved["valid"])
+        click(buttons["grab"])
+        click(page.sensitivity_editor.finish)
+        self.assertEqual(page.tests[0]["segmentation"], saved)
+        click(buttons["sensitivity"])
+        sensitivity = page.sensitivity_editor
+        self.assertIs(sensitivity.window(), window)
+        self.assertEqual(sensitivity.segmentation_type.currentText(), "Projection Based Segmentation")
+        click(visible_button(sensitivity, "Cancel"))
+        click(buttons["sdi"])
+        self.assertIs(page.sensitivity_editor.window(), window)
+        click(window.back_button)
+        self.assertIsNone(page.sensitivity_editor)
+        self.assertTrue(page.sensitivity_menu_active)
+        click(buttons["grab"])
+        click(visible_button(page.sensitivity_editor, "Delete"))
+        click(visible_button(page.sensitivity_editor, "Cancel"))
+        self.assertEqual(page.tests[0]["segmentation"], saved)
+        click(window.back_button)
+        self.assertFalse(page.sensitivity_menu_active)
+        self.assertTrue(window.left_navigation.isVisible())
 
     def test_light_training_overview_route_and_back_use_existing_tests_workspace(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
@@ -219,7 +621,7 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.addCleanup(page.deleteLater)
         test = self.complete_test(page)
         self.assertFalse(page.wafer_aligned)
-        self.assertTrue(page.retrain_button.isEnabled())
+        self.assertFalse(page.retrain_button.isEnabled())
         self.assertEqual(test["care_areas"]["die_size_um"], [200000, 200000])
         self.assertEqual(test["care_areas"]["groups"][0]["name"], "Entire Wafer")
         self.assertEqual(page._test_info_value(test, "care_area_cm2"), "314.1593")
@@ -295,7 +697,7 @@ class InspectionSetupProcessTests(unittest.TestCase):
         page._matrix_cell_clicked(2, 3)
         self.assertEqual(page.current_test, 1)
         page._select_test(2)
-        page.defined_only.setChecked(True)
+        page.test_filter.setCurrentText("Defined Tests Only")
         self.assertEqual(page.current_test, 0)
         page.result_test.setCurrentIndex(1)
         self.assertEqual(page.current_test, 1)
@@ -312,7 +714,7 @@ class InspectionSetupProcessTests(unittest.TestCase):
             self.assertFalse(cell.isEnabled())
             self.assertEqual(cell.text(), "")
         self.assertEqual(page.channel_table.rowCount(), 0)
-        page.defined_only.click()
+        page.test_filter.setCurrentText("Defined Tests Only")
         self.assertEqual(page.matrix.columnCount(), 1)
         self.assertEqual(page.result_test.count(), 0)
         page.add_test_button.click()

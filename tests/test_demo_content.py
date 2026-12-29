@@ -126,6 +126,59 @@ class DemoContentTests(unittest.TestCase):
         self.assertEqual(validate_wpp(recipe["wafer_post_processing"], 2), [])
         self.assertEqual(validate_run_setup(recipe["run_setup"], recipe), [])
 
+    def test_photo_demo_uses_the_same_cells_in_editor_inspection_and_review(self):
+        from puma_ui.modules.die_grid import InspectionGrid
+        from puma_ui.modules.run_control import generate_inspection_result
+        from puma_ui.modules.wafer_map.dialog import WaferMapSetupDialog
+        from puma_ui.photo_wafer import die_rect, matching_cells
+        from puma_ui.modules.image_display.wafer_field import stage_on_photo
+
+        recipe = demo_recipe()
+        layout = recipe["wafer_map"]
+        editor = WaferMapSetupDialog(state=layout)
+        grid = InspectionGrid({}, editor.result_state())
+        self.assertEqual(editor.wafer_canvas.count_valid_die(), 433)
+        self.assertEqual(editor.result_state()["photo_rect"], [850, 831, 58, 66])
+        self.assertTrue(set(grid.cells()).issubset(matching_cells()))
+        self.assertFalse(grid.eligible(16, 12))  # Central dark structure.
+        self.assertTrue(grid.eligible(*grid.origin))
+        for cell in grid.cells():
+            position = stage_on_photo(*grid.corner(*cell), 1732, 1750, layout)
+            self.assertEqual(list(position), die_rect(*grid.indices(*cell))[:2])
+        result = generate_inspection_result(recipe, recipe["run_setup"])
+        self.assertEqual(result["inspected_die_count"], layout["die_count"])
+        self.assertTrue(all(result["test_defects"]))
+        for d in result["defects"]:
+            col, row, u, v = grid.locate(d["x"], d["y"])
+            self.assertEqual(d["photo_rect"], die_rect(*grid.indices(col, row)))
+            self.assertEqual(d["photo_uv"], [u, v])
+
+    def test_photo_demo_reopens_trained_with_external_images(self):
+        from puma_ui.modules.inspection_tests.dialog import normalize_test
+        from puma_ui.modules.inspection_tests.segmentation_grab import load_site_images, site_image
+
+        self.store.save_recipe(demo_recipe())
+        recipe = RecipeStore(self.store.path).get_recipe(DEMO_RECIPE_ID)
+        for number, stored in enumerate(recipe["tests"], 1):
+            test = normalize_test(stored, number, "Patterned", "Down (180 deg.)")
+            self.assertEqual(validate_test(test), [])
+            self.assertEqual(test["sample_plan"]["selected_count"], recipe["wafer_map"]["die_count"])
+            light = test["light_training"]
+            self.assertEqual(len(light["focus_sweep"]), 9)
+            self.assertTrue(all(t <= light["density"] for ch in light["histogram_tails"] for t in ch.values()))
+            for report in test["cag_report"]:
+                if report["status"] != "Excluded":
+                    self.assertGreater(report["inspected_um2"], 0, report["name"])
+            sites = test["segmentation"]["sites"]
+            self.assertEqual(len(sites), 3)
+            for site in sites:
+                self.assertIn("image_set", site)
+                images = load_site_images(site, self.store.images_root)
+                self.assertEqual(len(images), 3)
+                for channel, image in enumerate(images, 1):
+                    original = site_image(site, channel)
+                    self.assertEqual(image.convertToFormat(original.format()), original)
+
     def test_validation_demo_recipe_is_installed_once_without_replacing_edits(self):
         first = ensure_demo_recipe(self.store)
         first["comments"] = "operator edit"

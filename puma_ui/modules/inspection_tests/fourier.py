@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ...photo_wafer import die_rect, photo_die
 
 from copy import deepcopy
 from math import exp, floor, isfinite, sin
@@ -353,6 +354,8 @@ def normalize_fourier_state(state):
     result = default_fourier_state()
     if not isinstance(state, dict):
         return result
+    if state.get("photo_rect"):
+        result["photo_rect"] = list(state["photo_rect"])
     die = state.get("training_die")
     if isinstance(die, (list, tuple)) and len(die) == 2:
         result["training_die"] = [int(die[0]), int(die[1])]
@@ -432,6 +435,10 @@ def train_fourier_state(state, *, test_optics=None, grid=None):
     if result["trained"]:
         options = result["options"]
         optics = deepcopy(test_optics or {}) if options["use_test_optics"] else {}
+        if result.get("photo_rect"):
+            result["photo_rect"] = die_rect(*effective_training_die(result, grid))
+            for box in result["boxes"]:
+                box["photo_rect"] = result["photo_rect"]
         result["training_inputs"] = {
             "die": effective_training_die(result, grid),
             "optics": optics,
@@ -1400,6 +1407,9 @@ class FourierPreview(QWidget):
             painter.translate(die.topLeft())
             w, h = die.width(), die.height()
             painter.setClipRect(QRectF(0, 0, w, h))
+            if self.state.get("photo_rect"):
+                image = photo_die({"photo_rect": die_rect(*effective_training_die(self.state))})
+                painter.drawImage(QRectF(0, 0, w, h), image)
             colors = FourierFilterTrainingDialog.BOX_COLORS
             for index, box in enumerate(self.state["boxes"]):
                 try:
@@ -2319,6 +2329,9 @@ class FourierImagesDialog(QDialog):
             images.setRowStretch(row, 1)
             for channel in range(1, 4):
                 preview = FourierPatternPreview(filtered, channel)
+                die = photo_die(box, channel)
+                if die is not None:
+                    preview.crop = die.copy(*(round(512 * box[k]) for k in ("x", "y", "width", "height")))
                 preview.phase = phase
                 preview.suppression = self.scores[channel - 1]
                 self.previews.append(preview)
@@ -2501,6 +2514,7 @@ class FourierPatternPreview(QWidget):
         self.channel = channel
         self.phase = 0
         self.suppression = 100.0
+        self.crop = None
         self.lut_low = 0
         self.lut_high = 4095
         self.palette = "Spectrum"
@@ -2530,15 +2544,17 @@ class FourierPatternPreview(QWidget):
             # across both rows and attenuate only the repeated signal after FF.
             if self.suppression is not None:
                 gain = 1 - self.suppression / 100 if self.filtered else 1.0
-                for y in range(self.height()):
-                    phase = y * (1.2 + self.channel * 0.14) + self.phase * 3
-                    signal = (0.60 + 0.24 * sin(phase) + 0.13 * sin(phase * 2.2))
-                    value = signal * (2600, 1450, 1850)[self.channel - 1] * gain
-                    level = max(0.0, min(1.0, (value - self.lut_low) / max(1, self.lut_high - self.lut_low)))
-                    color = (QColor.fromRgbF(level, level, level) if grayscale else
-                             QColor.fromHsvF((1 - level) * 5 / 6, 1.0, 1.0))
-                    painter.setPen(color)
-                    painter.drawLine(0, y, self.width(), y)
+                if self.crop is not None:
+                    mapped = self.crop.copy()
+                    for y in range(mapped.height()):
+                        for x in range(mapped.width()):
+                            value = (mapped.pixel(x, y) & 255) * 16 * gain
+                            level = max(0., min(1., (value-self.lut_low) / max(1, self.lut_high-self.lut_low)))
+                            mapped.setPixelColor(x, y, QColor.fromRgbF(level, level, level) if grayscale
+                                                 else QColor.fromHsvF((1-level)*5/6, 1., 1.))
+                    painter.drawImage(self.rect(), mapped)
+                else:
+                    self._draw_pattern(painter, gain, grayscale)
             else:
                 painter.setPen(QColor("white"))
                 painter.drawText(self.rect(), Qt.AlignCenter, "Channel not assigned to this box")
@@ -2561,3 +2577,14 @@ class FourierPatternPreview(QWidget):
             )
         finally:
             painter.end()
+
+    def _draw_pattern(self, painter, gain, grayscale):
+        for y in range(self.height()):
+            phase = y * (1.2 + self.channel * 0.14) + self.phase * 3
+            signal = (0.60 + 0.24 * sin(phase) + 0.13 * sin(phase * 2.2))
+            value = signal * (2600, 1450, 1850)[self.channel - 1] * gain
+            level = max(0.0, min(1.0, (value - self.lut_low) / max(1, self.lut_high - self.lut_low)))
+            color = (QColor.fromRgbF(level, level, level) if grayscale else
+                     QColor.fromHsvF((1 - level) * 5 / 6, 1.0, 1.0))
+            painter.setPen(color)
+            painter.drawLine(0, y, self.width(), y)

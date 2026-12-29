@@ -1867,11 +1867,21 @@ class ImageViewport(QWidget):
         finally:
             painter.end()
 
+    def _photo_layout(self):
+        owner = self.parentWidget()
+        while owner is not None and not hasattr(owner, "current_recipe"):
+            owner = owner.parentWidget()
+        layout = (getattr(owner, "current_recipe", None) or {}).get("wafer_map") or {}
+        if (layout.get("photo_file") == "silicon_wafer.jpg" and layout.get("die_corner_stage")
+                and layout.get("die_pitch_width") and layout.get("die_pitch_height")):
+            return layout
+        return None
+
     def _draw_scribe_marks(self, painter, rect, field, left, top, width, height):
         painter.save()
         painter.setClipRect(rect)
         for label, point in zip(("1st scribe site", "2nd scribe site"), self.scribe_marks):
-            photo_x, photo_y = stage_on_photo(*point, field.width(), field.height())
+            photo_x, photo_y = stage_on_photo(*point, field.width(), field.height(), self._photo_layout())
             x = round(rect.left() + (photo_x - left) * rect.width() / width)
             y = round(rect.top() + (photo_y - top) * rect.height() / height)
             if not rect.contains(x, y):
@@ -1937,7 +1947,7 @@ class ImageViewport(QWidget):
         if rect.width() < 2 or rect.height() < 2:
             return None
         stage_x, stage_y = self._view_stage()
-        photo_x, photo_y = stage_on_photo(stage_x, stage_y, field_width, field_height)
+        photo_x, photo_y = stage_on_photo(stage_x, stage_y, field_width, field_height, self._photo_layout())
         left, top, source_width, source_height = field_crop(
             stage_x,
             stage_y,
@@ -1946,6 +1956,7 @@ class ImageViewport(QWidget):
             rect.width(),
             rect.height(),
             self._optical_zoom(),
+            layout=self._photo_layout(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
         if source_width <= 0 or source_height <= 0:
@@ -1973,13 +1984,15 @@ class ImageViewport(QWidget):
             rect.width(),
             rect.height(),
             self._optical_zoom(),
+            layout=self._photo_layout(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
         if source_width <= 0 or source_height <= 0:
             return None
+        cx, cy = stage_on_photo(0, 0, field_width, field_height, self._photo_layout())
         return (
-            rect.left() + (field_width / 2.0 - left) / source_width * rect.width(),
-            rect.top() + (field_height / 2.0 - top) / source_height * rect.height(),
+            rect.left() + (cx - left) / source_width * rect.width(),
+            rect.top() + (cy - top) / source_height * rect.height(),
         )
 
     def _view_stage(self) -> tuple[float, float]:
@@ -2003,6 +2016,7 @@ class ImageViewport(QWidget):
             rect.width(),
             rect.height(),
             self._optical_zoom(),
+            layout=self._photo_layout(),
             high_mag=self.alignment_mode == "BF" and self.bf_magnification == "High Mag",
         )
         offset = abs(self.toolbar_optics.get("focus_offset", 0))
@@ -2025,7 +2039,7 @@ class ImageViewport(QWidget):
             )
         if self.scribe_view and self.scribe_marks:
             self._draw_scribe_marks(painter, rect, field, left, top, source_width, source_height)
-        return wafer_microns_per_pixel(field.width(), field.height()) * source_width / rect.width()
+        return wafer_microns_per_pixel(field.width(), field.height(), self._photo_layout()) * source_width / rect.width()
 
     def _paint_simulated_photo(self, painter: QPainter, rect):
         scaled = self.simulated_pixmap.scaled(

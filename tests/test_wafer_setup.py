@@ -1373,6 +1373,7 @@ class WaferSetupTests(unittest.TestCase):
         test["sample_plan"]["inspection_type"] = "Partial Die"
         test["focus_offset"] = 1.25
         test["dbb_classifier"] = {"name": "DBB-Layer1"}
+        test["light_training"]["dynamic_range"] = "Exposure Control"
         test["light_training"]["channels"] = [
             {"name": "1 (Left)", "light_level": 8.6, "edr": 15.5, "exposure": 0.92, "pilo_noise": 24.1},
             {"name": "2 (Right)", "light_level": 7.4, "edr": 16.3, "exposure": 1.03, "pilo_noise": 23.1},
@@ -3440,10 +3441,7 @@ class WaferSetupTests(unittest.TestCase):
         test["light_training"]["algorithm"] = "Manual"
         setup = TestsSetupDialog([test], wafer_loaded=True, wafer_aligned=True)
         self.addCleanup(setup.deleteLater)
-        setup.retrain_fourier.setChecked(True)
-        setup.retrain_light.setChecked(True)
-        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
-            setup._retrain()
+        setup._retrain_batch(run_light=True, run_ff=True)
         result = setup.tests[0]
         self.assertTrue(result["light_trained"] and result["light_training"]["trained"])
         self.assertTrue(result["fourier_trained"] and result["fourier"]["trained"])
@@ -3464,15 +3462,13 @@ class WaferSetupTests(unittest.TestCase):
         setup = TestsSetupDialog([natural, first, invalid], wafer_loaded=True, wafer_aligned=True)
         self.addCleanup(setup.deleteLater)
         setup.test_selection.setCurrentText("All Tests")
-        setup.retrain_fourier.setChecked(True)
         with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.warning") as warning:
-            setup._retrain()
+            setup._retrain_batch(run_light=False, run_ff=True)
         warning.assert_not_called()
         self.assertIn("Test 3", setup.workflow_hint.text())
         self.assertFalse(setup.tests[1]["fourier_trained"])
         setup.tests[2]["fourier"]["boxes"] = first["fourier"]["boxes"]
-        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
-            setup._retrain()
+        setup._retrain_batch(run_light=False, run_ff=True)
         self.assertTrue(setup.tests[0]["light_trained"])
         self.assertFalse(setup.tests[0]["fourier_trained"])
         self.assertTrue(setup.tests[1]["fourier_trained"])
@@ -5828,7 +5824,8 @@ EndOfFile;
             wafer_aligned=True,
         )
         self.assertTrue(ready.retrain_button.isEnabled())
-        self.assertTrue(ready.retrain_light.isEnabled())
+        self.assertTrue(ready.test_selection.isEnabled())
+        self.assertTrue(ready.do_not_retrain_valid.isEnabled())
 
     def test_mode_no_test_permanently_clears_the_previous_test_setup(self):
         test = default_test(1)
@@ -5989,21 +5986,18 @@ EndOfFile;
         self.assertEqual(trained["training_inputs"]["optics"]["numerical_aperture"], .75)
         # DECK 1 is preferred for positive positions. The negative trough is below its lower limit.
         self.assertEqual([r["deck"] for r in trained["rods"] if r["enabled"]], [1, 2] * 3)
-        page.retrain_fourier.setChecked(True)
-        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
-            page._retrain()
+        page.do_not_retrain_valid.setChecked(False)
+        page._retrain_batch(run_light=False, run_ff=True)
         self.assertEqual(page.tests[0]["fourier"], trained)
         page._set_value(0, "numerical_aperture", .8)
         self.assertFalse(page.tests[0]["fourier_trained"])
         self.assertFalse(page.channel_table.cellWidget(5, 1).isEnabled())
-        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
-            page._retrain()
+        page._retrain_batch(run_light=False, run_ff=True)
         self.assertTrue(page.tests[0]["fourier_trained"])
         page._set_value(0, "aperture", 50)
         self.assertFalse(page.tests[0]["fourier"]["trained"])
         page.tests[0]["fourier"]["options"].update(user_plan=False, use_test_optics=False)
-        with patch("puma_ui.modules.inspection_tests.dialog.QMessageBox.information"):
-            page._retrain()
+        page._retrain_batch(run_light=False, run_ff=True)
         default = page.tests[0]["fourier"]
         self.assertEqual(default["training_inputs"], {"die": [0, 0], "optics": {}})
         self.assertEqual(default["training_die"], [1, -1])
