@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+import json
 from pathlib import Path
 import shutil
 import time
@@ -9,6 +10,7 @@ from typing import List, Tuple
 
 from .machine_profile import DEFAULT_SCAN_LINE, UI_VERSION
 from .config import MAIN_WINDOW_FRACTION
+from .display_colors import display_colors, initial_display_scheme
 from .demo_content import (
     ensure_demo_recipe,
     ensure_demo_review_results,
@@ -144,7 +146,7 @@ from .modules.xp_offline import (
     apply_component_to_recipe,
     normalized_xp_state,
 )
-from .recipe_store import RecipeStore, recipe_folder_for, recipe_key
+from .recipe_store import RecipeStore, klarf_directory, recipe_folder_for, recipe_key
 from .qt_compat import (
     QAction,
     QApplication,
@@ -469,7 +471,7 @@ class SamplePlanPreview(QWidget):
             painter.setClipPath(clip)
             painter.fillRect(int(x), int(y), side, side, QColor("#e6e9f0"))
             if self.grid:
-                paint_sample_grid(painter, self.grid, x, y, side)
+                paint_sample_grid(painter, self.grid, x, y, side, palette=display_colors(self, "Setup"))
             painter.setClipping(False)
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor("#d5d5d5"), 3))
@@ -630,6 +632,7 @@ class PumaMainWindow(QMainWindow):
         self._resize_for_screen(default_width=1600, default_height=900, minimum_width=1180, minimum_height=720)
         self.visible_recipe_parameters = dict(DEFAULT_VISIBLE_RECIPE_PARAMETERS)
         self.recipe_store = RecipeStore(default_recipes=OpenInspectionRecipeDialog.RECIPES)
+        self.display_color_scheme = initial_display_scheme(self.recipe_store)
         self.recipe_store.purge_jobs()
         ensure_demo_recipe(self.recipe_store, persist=False)
         ensure_virtual_figure_recipe(self.recipe_store, persist=False)
@@ -4560,7 +4563,10 @@ class PumaMainWindow(QMainWindow):
         if chosen != QDialog.Accepted or not chooser.selected:
             return
         source = chooser.selected
-        if source["kind"] == "brightfield":
+        if source["kind"] == "simulator":
+            if not self._import_simulator_recipe(Path(source["path"])):
+                return
+        elif source["kind"] == "brightfield":
             dialog = RecipeImportDialog(
                 self,
                 device=source["device"],
@@ -4605,6 +4611,35 @@ class PumaMainWindow(QMainWindow):
                 "The recipe was created on another tool and has been translated to work on this machine.",
             )
         self._navigate_to("setup")
+
+    def _import_simulator_recipe(self, path):
+        """Bring across the test settings and portable image IDs, never the source path or ID."""
+        try:
+            recipe = json.loads(path.read_text(encoding="utf-8-sig"))
+            if (not isinstance(recipe, dict)
+                    or not all(isinstance(recipe.get(k), str) and recipe[k].strip()
+                               for k in ("device", "step", "inspection"))
+                    or not isinstance(recipe.get("tests"), list)
+                    or not all(isinstance(test, dict) for test in recipe["tests"])):
+                raise ValueError("Select recipe.json from a simulator recipe folder.")
+            recipe.pop("id", None)
+            recipe.pop("path", None)
+            recipe = prepare_loaded_recipe(recipe)
+            confirmed, existing_id = self._confirm_recipe_destination(recipe)
+            if not confirmed:
+                return False
+            if existing_id:
+                recipe["id"] = existing_id
+            saved = self.recipe_store.save_recipe(recipe, event="Import Recipe")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+            QMessageBox.warning(self, "Import Recipe", f"Could not import simulator recipe.\n{error}")
+            return False
+        self._discard_geometry_pages(include_map=True)
+        self._recipe_loaded_from_library = True
+        self._reset_wafer_alignment(saved)
+        self._reset_toolbar_optics(saved)
+        self._set_current_recipe(saved, message=f"Imported recipe {saved['inspection']}")
+        return True
 
     def _save_imported_recipe(self, values):
         selected = values.get("components") or {}
@@ -5117,7 +5152,9 @@ class PumaMainWindow(QMainWindow):
         development_wafer_ready = development_context["wafer_aligned"]
         dialog = TestsSetupDialog(
             self.current_recipe.get("tests", []),
+            master_sample_plan=self.current_recipe.get("master_sample_plan"),
             images_root=self.recipe_store.images_root,
+            klarf_dir=klarf_directory(self.recipe_store),
             npca_files=self.current_recipe.get("npca_files"),
             recipe_device=self.current_recipe.get("device", ""),
             design_registration=self.current_recipe.get("dbb"),
@@ -5173,12 +5210,14 @@ class PumaMainWindow(QMainWindow):
     def _copy_active_sample_plan(self):
         page = self.workspace_pages.get("tests")
         if isinstance(page, TestsSetupDialog) and page.copy_current_sample_plan():
-            self.statusBar().showMessage("Current sample plan copied", 3000)
+            self.statusBar().showMessage(
+                f"Sample plan copied from Test {page.current_test + 1}. Select the target test and press Ctrl+Shift+V.", 5000
+            )
 
     def _paste_active_sample_plan(self):
         page = self.workspace_pages.get("tests")
         if isinstance(page, TestsSetupDialog) and page.paste_current_sample_plan():
-            self.statusBar().showMessage("Copied sample plan pasted", 3000)
+            self.statusBar().showMessage(f"Sample plan pasted into Test {page.current_test + 1}.", 3000)
 
     def _apply_tests_setup(self, dialog):
         self.selected_test_index = dialog.current_test
@@ -5188,6 +5227,8 @@ class PumaMainWindow(QMainWindow):
         if dialog.result_tests is not None:
             previous_tests = self.current_recipe.get("tests", [])
             self.current_recipe["tests"] = dialog.result_tests
+            if getattr(dialog, "master_sample_plan", None):
+                self.current_recipe["master_sample_plan"] = deepcopy(dialog.master_sample_plan)
             if getattr(dialog, "has_npca_catalog", False):
                 self.current_recipe["npca_files"] = deepcopy(dialog.npca_files)
             self._sync_poi_attachment(self.current_recipe, previous_tests, dialog.current_test)
@@ -5444,6 +5485,7 @@ class PumaMainWindow(QMainWindow):
             self._recipe_wafer_fiducial(recipe),
             summary.get("scan_test"),
             bool(getattr(active, "paused", False)) if running else False,
+            bool(getattr(active, "pending_abort", False)) if running else False,
             swath,
             id(plan) if isinstance(plan, dict) else 0,
             summary.get("progress_message"),
@@ -5471,7 +5513,8 @@ class PumaMainWindow(QMainWindow):
         page.canvas.set_sample_plan(plan)
         page.canvas.set_wafer_fiducial(*self._recipe_wafer_fiducial(recipe))
         if running:
-            page.canvas.set_scan(swath, self._active_scan_defects(active))
+            page.canvas.set_scan(swath, self._active_scan_defects(active),
+                                 aborting=bool(getattr(active, "pending_abort", False)))
         else:
             page.canvas.set_scan(0, [])
         status = getattr(self, "setup_run_status_window", None)
@@ -7466,12 +7509,20 @@ class PumaMainWindow(QMainWindow):
             self.statusBar().showMessage("Print on Run preferences updated", 5000)
 
     def open_display_colors(self):
-        settings = self.recipe_store.get_preferences().get("display_colors")
-        dialog = SamplePlanColorsDialog(settings, self)
-        result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-        if result == QDialog.Accepted and dialog.result_scheme is not None:
-            self.recipe_store.update_preferences({"display_colors": dialog.result_scheme})
-            self.statusBar().showMessage("Display color preferences updated", 5000)
+        dialog = SamplePlanColorsDialog(self.display_color_scheme, self)
+        dialog.on_apply = self.apply_display_colors
+        dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        dialog.deleteLater()
+
+    def apply_display_colors(self, scheme):
+        from .modules.inspection_tests.sample_plan import SamplePlanDialog
+
+        self.recipe_store.update_preferences({"display_colors": scheme})
+        self.display_color_scheme = deepcopy(scheme)
+        for plan in self.findChildren(SamplePlanDialog):
+            plan._sync_colors()
+        self.update()
+        self.statusBar().showMessage("Display color preferences updated", 5000)
 
     def _sync_live_wafer_handling(self):
         dialog = getattr(self, "_wafer_handling_dialog", None)

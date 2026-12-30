@@ -738,8 +738,8 @@ class InspectionTestDefaultsTests(unittest.TestCase):
         state["regions"]["R1"]["algorithms"]["GAP Max Threshold"]["run"] = True
         state["regions"]["R1"]["algorithms"]["GAP Local Noise Filter"]["run"] = True
         errors = validate_sensitivity(state)
-        self.assertIn("GAP Max Threshold requires HLAT, FAST, or ArrayMode", errors)
-        self.assertIn("GAP Local Noise Filter requires HLAT or FAST", errors)
+        self.assertIn("GAP Max Threshold requires HLAT, FAST, ArrayMode, or Wafer Scale Profile", errors)
+        self.assertIn("GAP Local Noise Filter requires HLAT, FAST, or CF2", errors)
 
     def test_channel_fusion_requires_a_flavor(self):
         state = default_sensitivity_state(["R1"])

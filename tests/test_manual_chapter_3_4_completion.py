@@ -1334,7 +1334,7 @@ class ManualChapterThreeFourCompletionTests(unittest.TestCase):
             self.assertTrue(editor.enable_remap.isChecked())
             self.assertTrue(editor.segmentation_table.cellWidget(1, 0).isChecked())
             editor._select_region("Default")
-            self.assertEqual(editor.algorithm_matrix.item(0, 4).text(), "45")
+            self.assertEqual(editor.algorithm_matrix.item(0, 4).text(), "6")
             self.assertFalse(editor.enable_remap.isChecked())
             editor.algorithm_matrix.item(0, 4).setText("99")
             editor.reject()

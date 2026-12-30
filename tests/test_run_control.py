@@ -29,6 +29,37 @@ def _recipe():
 
 
 class RunControlTests(unittest.TestCase):
+    def test_six_swaths_alternate_by_die_or_reticle(self):
+        odd, even = [1, 3, 5], [2, 4, 6]
+        for basis, expected in (("Die Based", [odd, even, odd, even]),
+                                ("Reticle Based", [odd, odd, even, even])):
+            plan = {"coverage": 50, "coverage_basis": basis}
+            defects = [dict(die_y=row, swath=i) for row in range(1, 5) for i in range(1, 7)]
+            kept, report = apply_sample_plans(defects, [{"sample_plan": plan}], {"reticle_height": 2})
+            self.assertEqual([[d["swath"] for d in kept if d["die_y"] == row]
+                              for row in range(1, 5)], expected)
+            self.assertEqual(report["Test 1"]["outside_swath_coverage"], 12)
+
+    def test_swath_cycles_do_not_depend_on_missing_defects_or_string_sort_order(self):
+        for percent, period in ((100, 1), (50, 2), (25, 4), (12, 8), (12.5, 8)):
+            defects = [dict(die_y=row, swath=str(i)) for row in range(1, period + 2)
+                       for i in (1, 3, 8, 10, 11, 16)]
+            kept, _ = apply_sample_plans(defects, [{"sample_plan": {"coverage": percent}}])
+            self.assertEqual(kept, [d for d in defects if (int(d["swath"]) - d["die_y"]) % period == 0])
+
+    def test_positioned_swaths_follow_sampled_rows_and_reticle_reference(self):
+        # Six full rows on the center line. The first two share a reticle.
+        layout = dict(die_pitch_width=10000, die_pitch_height=37500, reference_die=[15, 2],
+                      reticle_height=2, swaths_per_die=6)
+        defects = [dict(x=x, y=1 - (row + (swath - .5) / 6) / 4, band=swath, row=row)
+                   for row in range(1, 7) for swath in range(1, 7) for x in (-.01, .01)]
+        plan = dict(coverage=50, coverage_basis="Reticle Based")
+        kept, _ = apply_sample_plans(defects, [{"sample_plan": plan}], layout)
+        self.assertEqual(kept, [d for d in defects if (d["band"] - 1) % 2 == ((d["row"] - 1) // 2) % 2])
+        # Even with no detections in earlier rows, the scan phase stays fixed.
+        sparse, _ = apply_sample_plans([d for d in defects if d["row"] == 3], [{"sample_plan": plan}], layout)
+        self.assertEqual([d["band"] for d in sparse], [2, 2, 4, 4, 6, 6])
+
     def test_image_transfer_requires_manual_recipe_prerequisites(self):
         recipe = _recipe()
         setup = default_run_setup(recipe)
@@ -126,7 +157,8 @@ class RunControlTests(unittest.TestCase):
     def test_sensitivity_execution_records_algorithms_and_filters_noise(self):
         defects = [
             {"id": 1, "test": "Test 1", "region_id": "R1", "channel": 1, "signal": 25.0},
-            {"id": 2, "test": "Test 1", "region_id": "R1", "channel": 2, "signal": 125.0},
+            {"id": 2, "test": "Test 1", "region_id": "R1", "channel": 2, "signal": 125.0,
+             "raw_mean_intensity": 1200, "raw_intensity": 2600},
         ]
         test = {
             "name": "Test 1",
@@ -138,7 +170,8 @@ class RunControlTests(unittest.TestCase):
                         "enable_remap": True,
                         "algorithms": {
                             "HLAT": {"run": True},
-                            "Wafer Scale Profile": {"run": True},
+                            "Wafer Scale Profile": {"run": True, "channels": [
+                                {}, {"Mean Threshold": 1000, "Max Threshold": 2500}]},
                         },
                     }
                 },
@@ -159,6 +192,20 @@ class RunControlTests(unittest.TestCase):
         self.assertTrue(kept[0]["projection_remap"])
         self.assertEqual(report["Test 1"]["filtered_defects"], 1)
         self.assertEqual(report["Test 1"]["autosens_mode"], "Engineering")
+
+    def test_wsp_samples_the_unprocessed_simulator_image(self):
+        recipe = _recipe()
+        wsp = {"run": True, "channels": [{"Mean Threshold": 0, "Max Threshold": 0}]}
+        recipe["tests"][0]["sensitivity"] = {"regions": {"R1": {"algorithms": {"Wafer Scale Profile": wsp}}}}
+        setup = {"lot_id": "WSP", "selected_tests": ["Test 1"]}
+        rows = generate_inspection_result(recipe, setup)["defects"]
+        self.assertTrue(rows)
+        self.assertEqual({row["channel"] for row in rows}, {1})
+        self.assertEqual(len({row["raw_mean_intensity"] for row in rows}), 1)
+        self.assertGreater(len({row["raw_intensity"] for row in rows}), 1)
+        self.assertTrue(all(0 < row["raw_intensity"] <= 4095 for row in rows))
+        wsp["channels"][0]["Mean Threshold"] = rows[0]["raw_mean_intensity"]
+        self.assertEqual(generate_inspection_result(recipe, setup)["defects"], [])
 
     def test_decoupled_channel_fusion_attributes_reach_results(self):
         defect = {"id": 1, "test": "Test 1", "region_id": "R1", "channel": 2, "signal": 100}

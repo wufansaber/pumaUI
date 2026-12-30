@@ -9,7 +9,7 @@ from ...qt_compat import (
     QPushButton, QScrollArea, QSize, QSizePolicy, QSlider, QSplitter, QTableWidget,
     QTableWidgetItem, QTimer, Qt, QToolButton, QVBoxLayout, QWidget,
 )
-from ...recipe_store import default_recipes_root, segmentation_paths
+from ...recipe_store import capture_paths, default_recipes_root
 from ...simulation_imaging import simulated_die_image
 from ...photo_wafer import photo_die
 from ..wafer_alignment.dialogs import alignment_stage_step, install_alignment_move_pad
@@ -38,21 +38,30 @@ def _encode_image(image):
     buffer = QBuffer()
     buffer.open(QIODevice.WriteOnly)
     if not image.save(buffer, "PNG"):
-        raise ValueError("Could not capture the segmentation image.")
+        raise ValueError("Could not encode the channel image.")
     return base64.b64encode(buffer.data()).decode("ascii")
+
+
+def load_capture(record, images_root):
+    if "image_set" in record:
+        paths = capture_paths(images_root or default_recipes_root().parent / "Images", record["image_set"])
+        images = tuple(QImage(str(path), "PNG") for path in paths)
+    else:
+        try:
+            images = tuple(QImage.fromData(base64.b64decode(data, validate=True), "PNG")
+                           for data in record.get("pending_images", ()))
+        except (ValueError, TypeError):
+            return ()
+    if len(images) != 3 or any(im.isNull() or im.size() != images[0].size() for im in images):
+        return ()
+    return images
 
 
 def load_site_images(site, images_root):
     if not site.get("grabbed"):
         return ()
-    if "image_set" in site:
-        paths = segmentation_paths(images_root or default_recipes_root().parent / "Images", site["image_set"])
-        images = tuple(QImage(str(path), "PNG") for path in paths)
-    elif "pending_images" in site:
-        try:
-            images = tuple(QImage.fromData(base64.b64decode(data)) for data in site["pending_images"])
-        except (ValueError, TypeError):
-            return ()
+    if "image_set" in site or "pending_images" in site:
+        images = load_capture(site, images_root)
     else:
         # Older simulator recipes only stored coordinates.
         images = tuple(site_image(site, channel) for channel in (1, 2, 3))

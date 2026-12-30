@@ -114,13 +114,15 @@ class InspectionSetupProcessTests(unittest.TestCase):
         recipe["tests"] = page.result_tests
         saved = self.store.save_recipe(recipe)
         restored = RecipeStore(self.path).get_recipe(saved["id"])
+        stored_sdi = restored["tests"][2]["segmentation"]["sdi"]
+        self.assertEqual(stored_sdi["groups"]["Array"]["feature_scores"], measured["groups"]["Array"]["feature_scores"])
         again = TestsSetupDialog(restored["tests"])
         self.addCleanup(again.deleteLater)
         box = again.matrix.cellWidget(row, 3).findChild(QCheckBox)
         self.assertTrue(box.isChecked())
         box.click()
         self.assertFalse(again.tests[2]["run_single_die"])
-        self.assertEqual(again.tests[2]["segmentation"]["sdi"], measured)
+        self.assertEqual(again.tests[2]["segmentation"]["sdi"], stored_sdi)
         self.assertEqual(again.tests[2]["sensitivity"], settings)
 
     def test_summary_warns_if_sdi_is_enabled_before_measurement(self):
@@ -422,6 +424,24 @@ class InspectionSetupProcessTests(unittest.TestCase):
         editor.channel.setCurrentIndex(1)
         editor.source.setCurrentText("Channel 3")
         editor.dilation_y.setValue(-1)
+        view = page.pages.currentWidget()
+        click(page.sensitivity_buttons["sensitivity"])
+        popup = page.sensitivity_popup
+        self.assertTrue(popup.isVisible())
+        self.assertIsNone(self.app.activeModalWidget())
+        self.assertIs(page.sensitivity_editor, editor)
+        self.assertIs(page.pages.currentWidget(), view)
+        self.assertTrue(page.sensitivity_buttons["setup"].isChecked())
+        self.assertFalse(page.sensitivity_notice.isVisible())
+        self.assertEqual(editor.dilation_y.value(), -1)
+        click(page.sensitivity_buttons["sensitivity"])
+        self.assertIs(page.sensitivity_popup, popup)
+        click(editor.dilation_y)
+        QTest.keyClick(editor.dilation_y, Qt.Key_Down)
+        self.assertEqual(editor.dilation_y.value(), -2)
+        click(visible_button(popup, "Cancel"))
+        self.assertIs(page.sensitivity_editor, editor)
+        self.assertEqual(editor.dilation_y.value(), -2)
         click(page.sensitivity_buttons["grab"])
         self.assertIs(page.sensitivity_editor, editor)
         self.assertTrue(page.sensitivity_notice.isVisible())
@@ -447,15 +467,85 @@ class InspectionSetupProcessTests(unittest.TestCase):
         self.assertNotIn("test_sensitivity", window.workspace_pages)
         for key in ("grab", "setup", "sdi", "sensitivity", "setup"):
             click(page.sensitivity_buttons[key])
-            self.assertTrue(page.sensitivity_buttons[key].isChecked())
-            self.assertIs(page.sensitivity_editor.window(), window)
+            if key == "sensitivity":
+                self.assertIsNone(self.app.activeModalWidget())
+                self.assertTrue(page.sensitivity_buttons["sdi"].isChecked())
+                click(visible_button(page.sensitivity_popup, "Cancel"))
+            else:
+                self.assertTrue(page.sensitivity_buttons[key].isChecked())
+                self.assertIs(page.sensitivity_editor.window(), window)
             self.assertTrue(page.test_menus.isVisible())
         click(visible_button(page.test_menus, "End"))
         self.assertIsNone(page.sensitivity_editor)
         self.assertTrue(page.matrix.isVisible())
         self.assertFalse(page.sensitivity_menu_active)
 
-    def test_segmentation_capture_setup_and_sensitivity_share_the_inline_workspace(self):
+    def test_sensitivity_popup_applies_only_on_ok_and_keeps_tests_page(self):
+        page = TestsSetupDialog([default_test(1), default_test(2)], initial_test_index=1)
+        self.addCleanup(page.deleteLater)
+        page.show()
+        click(page.module_buttons["Sensitivity\nSetup"])
+        original = deepcopy(page.tests)
+        count = page.pages.count()
+        for action in ("Cancel", "close", "escape", "OK"):
+            click(page.sensitivity_buttons["sensitivity"])
+            dialog = page.sensitivity_popup
+            self.assertIsNone(self.app.activeModalWidget())
+            self.assertTrue(dialog.isWindow())
+            self.assertFalse(dialog.isModal())
+            self.assertIn("Sensitivity Parameters", dialog.windowTitle())
+            self.assertIn(page.tests[1]["name"], dialog.windowTitle())
+            self.assertIs(dialog.overview.edit.window(), dialog)
+            self.assertIs(page.pages.currentWidget(), page.summary_page)
+            self.assertEqual(page.pages.count(), count)
+            dialog.overview.grid.item(0, 1).setText("82.5")
+            self.assertEqual(page.tests, original)
+            if action == "close":
+                dialog.close()
+            elif action == "escape":
+                QTest.keyClick(dialog, Qt.Key_Escape)
+            else:
+                click(visible_button(dialog, action))
+            process_events()
+            self.assertIsNone(page.sensitivity_popup)
+            self.assertTrue(page.sensitivity_menu_active)
+            self.assertFalse(page.sensitivity_buttons["sensitivity"].isChecked())
+            self.assertEqual(page.current_test, 1)
+            if action != "OK":
+                self.assertEqual(page.tests, original)
+        self.assertEqual(page.tests[0], original[0])
+        click(page.sensitivity_buttons["sensitivity"])
+        self.assertEqual(page.sensitivity_popup.overview.grid.item(0, 1).text(), "82.5")
+        click(visible_button(page.sensitivity_popup, "Cancel"))
+
+    def test_modeless_sensitivity_tracks_original_test_and_preserves_new_images(self):
+        page = TestsSetupDialog([default_test(1), default_test(2)])
+        self.addCleanup(page.deleteLater)
+        page.show()
+        click(page.module_buttons["Sensitivity\nSetup"])
+        click(page.sensitivity_buttons["sensitivity"])
+        first = page.sensitivity_popup
+        first.overview.grid.item(0, 1).setText("57")
+        page.tests[0]["segmentation"]["sites"] = [{"name": "New capture"}]
+        page.result_test.setCurrentIndex(1)
+        self.assertEqual(page.current_test, 1)
+        other = deepcopy(page.tests[1])
+        click(page.sensitivity_buttons["sensitivity"])
+        second = page.sensitivity_popup
+        self.assertIsNot(second, first)
+        self.assertTrue(first.isVisible())
+        click(visible_button(first, "OK"))
+        self.assertIs(page.sensitivity_popup, second)
+        self.assertEqual(page.current_test, 1)
+        self.assertEqual(page.tests[1], other)
+        self.assertEqual(page.tests[0]["segmentation"]["sites"], [{"name": "New capture"}])
+        region = next(iter(page.tests[0]["sensitivity"]["regions"].values()))
+        self.assertEqual(region["algorithms"]["HLAT"]["channels"][0]["Threshold"], 57)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            page._delete_test()
+        self.assertFalse(page._sensitivity_popups)
+
+    def test_segmentation_capture_setup_and_sensitivity_popup_share_parameters(self):
         with patch("puma_ui.main_window.RecipeStore", return_value=self.store):
             window = PumaMainWindow()
         self.addCleanup(window.deleteLater)
@@ -518,8 +608,9 @@ class InspectionSetupProcessTests(unittest.TestCase):
         click(page.sensitivity_editor.finish)
         self.assertEqual(page.tests[0]["segmentation"], saved)
         click(buttons["sensitivity"])
-        sensitivity = page.sensitivity_editor
-        self.assertIs(sensitivity.window(), window)
+        sensitivity = page.sensitivity_popup
+        self.assertIs(sensitivity.window(), sensitivity)
+        self.assertIsNone(self.app.activeModalWidget())
         self.assertEqual(sensitivity.segmentation_type.currentText(), "Projection Based Segmentation")
         click(visible_button(sensitivity, "Cancel"))
         click(buttons["sdi"])

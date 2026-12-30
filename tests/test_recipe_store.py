@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 from puma_ui.recipe_store import RecipeStore, SCHEMA_VERSION
 
@@ -31,6 +32,20 @@ class RecipeStoreTests(unittest.TestCase):
         self.assertEqual(recipes[0]["inspection"], "Base")
         self.assertTrue(recipes[0]["id"])
         self.assertFalse(self.store_path.exists())
+
+    def test_master_plan_is_saved_once_and_is_recipe_specific(self):
+        store = RecipeStore(self.store_path, self.defaults)
+        master = {"coverage": 25, "overrides": {"1,0": "Secondary Threshold"}}
+        tests = [{"sample_plan": {"coverage": coverage}} for coverage in (50, 100)]
+        saved = store.save_recipe(dict(store.list_recipes()[0], tests=tests, master_sample_plan=master))
+        other = store.save_recipe(dict(self.defaults[0], inspection="Other", tests=tests))
+        reopened = RecipeStore(self.store_path)
+        self.assertEqual(reopened.get_recipe(saved["id"])["master_sample_plan"], master)
+        self.assertEqual(reopened.get_recipe(saved["id"])["tests"], tests)
+        self.assertNotIn("master_sample_plan", reopened.get_recipe(other["id"]))
+        for recipe, expected in ((saved, master), (other, None)):
+            xml = ElementTree.parse(Path(recipe["path"]) / "MasterSamplePlan.xml")
+            self.assertEqual(json.loads(xml.getroot().text), expected)
 
     def test_save_and_reload_recipe(self):
         store = RecipeStore(self.store_path, self.defaults)

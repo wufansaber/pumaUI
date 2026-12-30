@@ -3,6 +3,8 @@ from __future__ import annotations
 try:
     from PySide6.QtCore import (
         QBuffer,
+        QFile,
+        QFileInfo,
         QIODevice,
         QEasingCurve,
         QEvent,
@@ -35,6 +37,7 @@ try:
         QGroupBox,
         QHBoxLayout,
         QHeaderView,
+        QInputDialog,
         QLabel,
         QLayout,
         QLineEdit,
@@ -78,6 +81,8 @@ except ImportError as pyside_error:
     try:
         from PyQt5.QtCore import (
             QBuffer,
+            QFile,
+            QFileInfo,
             QIODevice,
             QEasingCurve,
             QEvent,
@@ -111,6 +116,7 @@ except ImportError as pyside_error:
             QGroupBox,
             QHBoxLayout,
             QHeaderView,
+            QInputDialog,
             QLabel,
             QLayout,
             QLineEdit,

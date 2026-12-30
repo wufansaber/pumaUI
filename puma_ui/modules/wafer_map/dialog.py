@@ -12,6 +12,7 @@ from .geometry import adjusted_tests
 
 from ...theme import CONTROL_HEIGHT, FONT_STACK, PALETTE, TYPE
 from ...widgets import paint_wafer_notch
+from ...display_colors import display_colors
 from ...qt_compat import (
     QCheckBox,
     QColor,
@@ -1901,13 +1902,13 @@ class WaferMapSiteSelectionDialog(QDialog):
         return {1: "first", 2: "second", 3: "third"}.get(value, str(value))
 
 
-def paint_shared_stage(painter: QPainter, center_x: float, center_y: float, radius_px: float):
+def paint_shared_stage(painter: QPainter, center_x: float, center_y: float, radius_px: float, color="#d00000"):
     """Red cross at the shared stage point. The same microns as Camera Image."""
     from ..stage_link import current_stage, screen_from_stage
 
     stage_x, stage_y = current_stage()
     px, py = screen_from_stage(stage_x, stage_y, center_x, center_y, radius_px)
-    painter.setPen(QPen(QColor("#d00000"), 2))
+    painter.setPen(QPen(QColor(color), 2))
     painter.drawLine(int(px) - 14, int(py), int(px) + 14, int(py))
     painter.drawLine(int(px), int(py) - 14, int(px), int(py) + 14)
 
@@ -2835,15 +2836,15 @@ class EditMapCanvas(QWidget):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing)
-            painter.fillRect(self.rect(), QColor("#808080"))
+            painter.fillRect(self.rect(), QColor(display_colors(self, "Setup").get("Wafer Exterior", "#808080")))
             x, y, side = self._wafer_geometry()
-            painter.setBrush(QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#555555"), 1))
+            painter.setBrush(QColor(display_colors(self, "Setup").get("Wafer Interior", "#ffffff")))
+            painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Wafer Border", "#555555")), 1))
             painter.drawEllipse(x, y, side, side)
             self._draw_die_grid(painter, x, y, side)
             if self.show_edge_boundary:
                 painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(QColor("#333333"), 2, Qt.DotLine))
+                painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Edge Exclusion", "#333333")), 2, Qt.DotLine))
                 inset = round(side * (0.5 - self.edge_radius / self.diameter))
                 painter.drawEllipse(x + inset, y + inset, side - inset * 2, side - inset * 2)
             self._draw_drag_rect(painter)
@@ -2900,13 +2901,15 @@ class EditMapCanvas(QWidget):
 
     def _draw_die_grid(self, painter: QPainter, x: int, y: int, side: int):
         grid_x, grid_y, cell_w, cell_h = self._grid_geometry(x, y, side)
+        colors = display_colors(self, "Setup")
         painter.save()
         painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
         for row in range(self.rows):
             for col in range(self.columns):
                 if not self._die_in_wafer(col, row, x, y, side):
                     continue
-                color = QColor("#ffffff") if (col, row) in self.invalid_die else QColor("#c0c0c0")
+                color = (QColor(colors.get("Invalid Die", "#ffffff")) if (col, row) in self.invalid_die
+                         else QColor(colors.get("Valid Die", "#c0c0c0")))
                 painter.fillRect(
                     int(grid_x + col * cell_w),
                     int(grid_y + row * cell_h),
@@ -2916,7 +2919,7 @@ class EditMapCanvas(QWidget):
                 )
         col, row = self.origin_die
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#303030"), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor(colors.get("Origin Die", "#303030")), 1, Qt.DashLine))
         painter.drawRect(round(grid_x + col * cell_w), round(grid_y + row * cell_h),
                          max(2, int(cell_w)-1), max(2, int(cell_h)-1))
         painter.restore()
@@ -3534,7 +3537,7 @@ class ReticleSizeDialog(QDialog):
             super().reject()
 
 
-def _paint_reticle_fields(painter, wafer, grid, dimensions, reference, width, height):
+def _paint_reticle_fields(painter, wafer, grid, dimensions, reference, width, height, color="#165f65"):
     x, y, side = wafer
     gx, gy, w, h = grid
     columns, rows = dimensions
@@ -3542,7 +3545,7 @@ def _paint_reticle_fields(painter, wafer, grid, dimensions, reference, width, he
     painter.save()
     painter.setClipRegion(QRegion(x, y, side, side, QRegion.Ellipse))
     painter.setRenderHint(QPainter.Antialiasing, False)
-    painter.setPen(QPen(QColor("#165f65"), 0))
+    painter.setPen(QPen(QColor(color), 0))
     for col in vertical:
         px = round(gx + col * w)
         painter.drawLine(px, round(gy), px, round(gy + rows * h))
@@ -3642,11 +3645,12 @@ class ReticleSizeCanvas(QWidget):
                     painter.fillRect(left, top, max(1, right-left-1), max(1, bottom-top-1), valid)
             if self.reticle_enabled:
                 _paint_reticle_fields(painter, wafer, grid, (self.columns, self.rows),
-                                       self.reference_die, self.reticle_width, self.reticle_height)
-            _paint_die_outline(painter, grid, self.origin_die, "#222222")
+                                       self.reference_die, self.reticle_width, self.reticle_height,
+                                       display_colors(self, "Setup").get("Reticle", "#165f65"))
+            _paint_die_outline(painter, grid, self.origin_die, display_colors(self, "Setup").get("Origin Die", "#222222"))
             if self.reticle_enabled:
                 inset = 2 if self.reference_die == self.origin_die else 1
-                _paint_die_outline(painter, grid, self.reference_die, "#e00000", inset)
+                _paint_die_outline(painter, grid, self.reference_die, display_colors(self, "Setup").get("Reference die for reticles", "#e00000"), inset)
             painter.restore()
             paint_shared_stage(painter, x + side/2, y + side/2, side/2)
             # Only mark the rim, so the fiducial does not cover the partial fields.
@@ -3878,7 +3882,7 @@ class WaferMapCanvas(QWidget):
             side = min(frame.width(), frame.height())
             x = frame.center().x() - side // 2
             y = frame.center().y() - side // 2
-            painter.fillRect(x, y, side, side, QColor("#858583"))
+            painter.fillRect(x, y, side, side, QColor(display_colors(self, "Setup").get("Wafer Exterior", "#858583")))
             painter.setPen(QPen(QColor("#4f4f4f"), 1))
             painter.drawRect(x, y, side, side)
 
@@ -3887,8 +3891,8 @@ class WaferMapCanvas(QWidget):
             wafer_y = y + (side - wafer_side) // 2
             if y + side - (wafer_y + wafer_side) > 4:
                 wafer_y += 4
-            painter.setBrush(QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#5e5e5e"), 1))
+            painter.setBrush(QColor(display_colors(self, "Setup").get("Wafer Interior", "#ffffff")))
+            painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Wafer Border", "#5e5e5e")), 1))
             painter.drawEllipse(wafer_x, wafer_y, wafer_side, wafer_side)
             if self.grid_defined:
                 self._draw_die_grid(painter, wafer_x, wafer_y, wafer_side)
@@ -3908,6 +3912,7 @@ class WaferMapCanvas(QWidget):
                     wafer_x + wafer_side / 2.0,
                     wafer_y + wafer_side / 2.0,
                     wafer_side / 2.0,
+                    display_colors(self, "Setup").get("Stage Mark", "#d00000"),
                 )
                 if self.scribe_mode:
                     self._draw_scribe_marks(painter)
@@ -3984,14 +3989,14 @@ class WaferMapCanvas(QWidget):
     def _draw_marked_sites(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
         if self.show_partial_die_grid and len(self.site_marks) >= 2:
             self._draw_live_die_grid(painter, wafer_x, wafer_y, wafer_side)
-        painter.setPen(QPen(QColor("#111111"), 1))
+        painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Marked Site", "#111111")), 1))
         for index, point in enumerate(self.site_marks, start=1):
             px, py = self._screen_from_stage(*point)
             painter.drawLine(int(px) - 7, int(py), int(px) + 7, int(py))
             painter.drawLine(int(px), int(py) - 7, int(px), int(py) + 7)
             painter.drawText(int(px) + 8, int(py) - 4, str(index))
         px, py = self._screen_from_stage(*self.stage_position)
-        painter.setPen(QPen(QColor("#d00000"), 2))
+        painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Stage Mark", "#d00000")), 2))
         painter.drawLine(int(px) - 14, int(py), int(px) + 14, int(py))
         painter.drawLine(int(px), int(py) - 14, int(px), int(py) + 14)
 
@@ -4007,7 +4012,7 @@ class WaferMapCanvas(QWidget):
         center_y = wafer_y + radius
         painter.save()
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
-        painter.setPen(QPen(QColor("#8a8a8a"), 1, Qt.DotLine))
+        painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Die Definition Grid", "#8a8a8a")), 1, Qt.DotLine))
         steps = 40
         for column in range(-steps, steps + 1):
             x = x1 + column * cell_w
@@ -4051,7 +4056,7 @@ class WaferMapCanvas(QWidget):
         path.closeSubpath()
         painter.save()
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#858583"))
+        painter.setBrush(QColor(display_colors(self, "Setup").get("Wafer Exterior", "#858583")))
         painter.drawPath(path)
         painter.restore()
 
@@ -4067,7 +4072,7 @@ class WaferMapCanvas(QWidget):
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
         # Adjacent cells share one grid edge, without a white gutter.
         painter.setRenderHint(QPainter.Antialiasing, False)
-        painter.setPen(QPen(QColor("#aaaaaa"), 0))
+        painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Die Definition Grid", "#aaaaaa")), 0))
         painter.setBrush(QColor("#eeeeee"))
         inside = (EditMapCanvas._rect_intersects_circle if self.allow_partial_die
                   else EditMapCanvas._rect_inside_circle)
@@ -4091,10 +4096,10 @@ class WaferMapCanvas(QWidget):
         grid = (grid_x, grid_y, cell_w, cell_h)
         painter.save()
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
-        _paint_die_outline(painter, grid, self.origin_die, "#222222")
+        _paint_die_outline(painter, grid, self.origin_die, display_colors(self, "Setup").get("Origin Die", "#222222"))
         if self.reticle_enabled:
             inset = 2 if self.reference_die == self.origin_die else 1
-            _paint_die_outline(painter, grid, self.reference_die, "#e00000", inset)
+            _paint_die_outline(painter, grid, self.reference_die, display_colors(self, "Setup").get("Reference die for reticles", "#e00000"), inset)
         painter.restore()
 
     def _draw_scribe_lines(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
@@ -4106,12 +4111,12 @@ class WaferMapCanvas(QWidget):
         painter.setClipRegion(QRegion(wafer_x, wafer_y, wafer_side, wafer_side, QRegion.Ellipse))
         # Center each street on the shared die edge, even with an offset Mark Site.
         if self.scribe_x > 0:
-            painter.setPen(QPen(QColor("#ffffff"), max(2, round(self.scribe_x * scale))))
+            painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Street", "#ffffff")), max(2, round(self.scribe_x * scale))))
             for col in range(1, columns):
                 x = round(grid_x + col * cell_w)
                 painter.drawLine(x, round(grid_y), x, round(grid_y + rows * cell_h))
         if self.scribe_y > 0:
-            painter.setPen(QPen(QColor("#ffffff"), max(2, round(self.scribe_y * scale))))
+            painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Street", "#ffffff")), max(2, round(self.scribe_y * scale))))
             for row in range(1, rows):
                 y = round(grid_y + row * cell_h)
                 painter.drawLine(round(grid_x), y, round(grid_x + columns * cell_w), y)
@@ -4125,6 +4130,7 @@ class WaferMapCanvas(QWidget):
         _paint_reticle_fields(
             painter, (wafer_x, wafer_y, wafer_side), (grid_x, grid_y, cell_w, cell_h),
             (columns, rows), self.reference_die, self.reticle_width, self.reticle_height,
+            display_colors(self, "Setup").get("Reticle", "#165f65"),
         )
 
     def _draw_adjusted_die_corner(self, painter: QPainter, wafer_x: int, wafer_y: int, wafer_side: int):
@@ -4139,7 +4145,7 @@ class WaferMapCanvas(QWidget):
             col, row = self.adjusted_die_corner
             px = round(grid_x + col * cell_w)
             py = round(grid_y + row * cell_h)
-        painter.setPen(QPen(QColor("#31c96b"), 2))
+        painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Actual Die Corner", "#31c96b")), 2))
         painter.drawLine(px - 12, py, px + 12, py)
         painter.drawLine(px, py - 12, px, py + 12)
         painter.setBrush(Qt.NoBrush)

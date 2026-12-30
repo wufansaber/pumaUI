@@ -3,6 +3,7 @@
 from math import asin, ceil, floor, hypot, sqrt
 
 from ..machine_profile import MIN_EDGE_UM
+from .reticle import reticle_dimensions
 
 WAFER_DIAMETER_UM = 300000.0
 PARTIAL_LIMIT_UM = 148500
@@ -257,6 +258,8 @@ class InspectionGrid:
             w, h, layout.get("die_corner_stage"), self.origin,
         )
         self.invalid = {tuple(cell) for cell in layout.get("invalid_die") or []}
+        self.reticle = reticle_dimensions(layout)
+        self.reference = layout.get("reference_die") or self.origin
         self.allowed = bool(layout.get("allow_partial_die", True))
         self.inner_columns = int(layout.get("inner_die_columns", 1))
         self.inner_rows = int(layout.get("inner_die_rows", 1))
@@ -273,7 +276,7 @@ class InspectionGrid:
 
     @property
     def boundary_um(self):
-        return float(self.plan.get(self.boundary_key, 0 if self.inner else 3000))
+        return float(self.plan.get(self.boundary_key, 0 if self.inner else MIN_EDGE_UM))
 
     @property
     def inner_width(self):
@@ -290,6 +293,12 @@ class InspectionGrid:
     @property
     def limit(self):
         return min(PARTIAL_LIMIT_UM, self.radius)
+
+    @property
+    def annular_radius(self):
+        """Reference circle for assigning modes. It never clips the inspection area."""
+        distance = float(self.plan.get("annular_distance_um", self.radius * 0.03))
+        return max(0.0, min(self.radius, self.radius - distance))
 
     @property
     def inspection_radius(self):
@@ -379,6 +388,50 @@ class InspectionGrid:
             for col in range(self.columns):
                 if self.eligible(col, row) and (not inspected or self.mode(col, row) != "Do Not Inspect"):
                     yield col, row
+
+    def edge_cells(self):
+        """Return the wafer edge for the active geometry, independent of assigned modes."""
+        if self.partial or self.inner:
+            radius = self.inspection_radius
+            for cell in self.cells():
+                near, far = self.distances(*cell)
+                if near < radius < far:
+                    yield cell
+            return
+
+        # Full Die has no clipped cells. Gaps inside a row do not create extra edges.
+        for row in range(self.rows):
+            for first in range(self.columns):
+                if self.eligible(first, row):
+                    yield first, row
+                    break
+            else:
+                continue
+            for last in range(self.columns - 1, first, -1):
+                if self.eligible(last, row):
+                    yield last, row
+                    break
+
+    def random_row_issues(self):
+        """Longest consecutive scan in each occupied row, including unreported reference dies."""
+        longest = {}
+        previous = None
+        length = 0
+        for col, row in self.cells(inspected=True):
+            length = length + 1 if previous == (col - 1, row) else 1
+            longest[row + 1] = max(longest.get(row + 1, 0), length)
+            previous = (col, row)
+        if not longest:
+            return "Random mode requires at least two adjacent die in a row.", ""
+        short = [str(row) for row, count in longest.items() if count < 2]
+        pairs = [str(row) for row, count in longest.items() if count == 2]
+        def describe(rows):
+            return ", ".join(rows[:8]) + (" ..." if len(rows) > 8 else ".")
+
+        error = ("Random mode requires two adjacent die in each inspected row. Check row(s) "
+                 + describe(short)) if short else ""
+        tip = ("Three adjacent die are recommended in row(s) " + describe(pairs)) if pairs else ""
+        return error, tip
 
     def recipe_position(self, x, y):
         """Convert normalized, Y-up defect coordinates into a map cell and die fractions."""
@@ -520,6 +573,7 @@ def inspection_geometry(layout, tests):
               "klarf_use_pitch", "klarf_pitch_width", "klarf_pitch_height", "klarf_scale_defect_coordinates",
               "klarf_use_sample_center", "klarf_center_x", "klarf_center_y")
     keys = ("inspection_type", "partial_die_edge_exclusion_um", "inner_die_edge_exclusion_um",
+            "annular_distance_um",
             "edge_exclusion_enabled",
             "edge_exclusion_method", "edge_exclusion_value", "stage_radius_fraction",
             "edge_exclusion_configured", "overrides")

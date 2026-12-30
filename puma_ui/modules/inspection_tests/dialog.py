@@ -14,6 +14,7 @@ from ..iris import IRIS_RETRAIN, set_iris_choices
 from ..optics_files import default_inspection_optics_files
 from ...qt_compat import (
     QAbstractItemView,
+    QAction,
     QCheckBox,
     QColor,
     QComboBox,
@@ -88,14 +89,16 @@ from .nanopoint import (
     normalize_nanopoint_state,
     validate_nanopoint_state,
 )
-from .sample_plan import SamplePlanDialog, default_sample_plan, normalized_sample_plan
+from .sample_plan import SamplePlanDialog, default_sample_plan, inspectable_die_count, normalized_sample_plan
+from ..master_sample_plan import MASTER_NAME, TEST_LOCAL_PLANS, recipe_master, sample_plan_snapshot, stored_master
+from ..swath_coverage import COVERAGE_BASES, COVERAGE_CHOICES, coverage_fraction, coverage_setting
 from .segmentation_grab import load_site_images
 from .segmentation import (
     SegmentationDialog, SegmentationImageGrabDialog, SegmentationSetupDialog,
     SingleDieInspectionDialog, default_segmentation_state, normalized_segmentation_state,
     validate_segmentation_regions,
 )
-from ..die_grid import WAFER_DIAMETER_UM, care_rectangles, die_coverage, excluded_group, wafer_coverage
+from ..die_grid import InspectionGrid, WAFER_DIAMETER_UM, care_rectangles, die_coverage, excluded_group, region_type, wafer_coverage
 from .sensitivity import (
     SensitivityDialog,
     default_sensitivity_state,
@@ -273,6 +276,10 @@ def normalize_test(test: dict, number: int, wafer_type: str, orientation: str) -
     for key, value in test.items():
         if key not in {"inspection_optics", "channels", "nef", "fourier", "nano_point_templates", "ido_classifier", "dbb_classifier"}:
             result[key] = deepcopy(value)
+    plan = result["sample_plan"] = result.get("sample_plan") or {}
+    result["coverage"] = plan["coverage"] = coverage_setting(
+        (test.get("sample_plan") or {}).get("coverage", test.get("coverage", 100))
+    )
     if test.get("orientation") not in (None, ""):
         result["orientation"] = canonical_orientation(str(test["orientation"]))
     else:
@@ -427,7 +434,8 @@ def validate_test(test: dict, *, maximum_classifiers=5) -> list[str]:
             )
         )
     errors.extend(validate_segmentation_regions((test.get("segmentation") or {}).get("regions")))
-    errors.extend(validate_sensitivity(test.get("sensitivity") or default_sensitivity_state()))
+    errors.extend(validate_sensitivity(test.get("sensitivity") or default_sensitivity_state(),
+                                       {t["name"]: region_type(t) for t in care_state["thresholds"]}))
     if test.get("run_single_die") and not _sdi_measured(test):
         errors.append("Single Die Inspection cell size is not measured")
     if test.get("run_nef"):
@@ -553,10 +561,12 @@ class TestsSetupDialog(QDialog):
         rotate_stage=None,
         initial_module: Optional[str] = None,
         initial_test_index: int = 0,
+        master_sample_plan=None,
         npca_files=None,
         recipe_device="",
         design_registration=None,
         images_root=None,
+        klarf_dir=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -567,6 +577,7 @@ class TestsSetupDialog(QDialog):
         self.on_edit_state_changed = None
         self.wafer_type = wafer_type
         self.images_root = images_root
+        self.klarf_dir = klarf_dir
         self.wafer_orientation = canonical_orientation(str(wafer_orientation))
         self.inner_die_defined = bool(inner_die_defined)
         self.wafer_loaded = bool(wafer_loaded)
@@ -584,6 +595,10 @@ class TestsSetupDialog(QDialog):
             normalize_test(item, index + 1, wafer_type, wafer_orientation)
             for index, item in enumerate(tests or [])
         ]
+        self.master_sample_plan = recipe_master(self.tests, master_sample_plan)
+        for test in self.tests:
+            if (test.get("sample_plan") or {}).get("master_plans"):
+                test["sample_plan"].pop("master_plans", None)
         # Lot Plan uses names, so retain the source identity even across renames and deletions.
         self.original_names = [test["name"] if test.get("mode") != "No Test" else None for test in self.tests]
         self.result_tests = None
@@ -606,6 +621,8 @@ class TestsSetupDialog(QDialog):
         self.light_training_page = None
         self.sensitivity_editor = None
         self._sensitivity_action = None
+        self._sensitivity_popups = {}
+        self.finished.connect(self._close_sensitivity_popups)
         self.stage_orientation = (
             self.wafer_orientation if stage_orientation is None else canonical_orientation(str(stage_orientation))
         )
@@ -849,7 +866,7 @@ class TestsSetupDialog(QDialog):
         ):
             button = ClassicButton(label)
             button.setMinimumHeight(48)
-            button.setCheckable(True)
+            button.setCheckable(name != "sensitivity")
             button.clicked.connect(lambda checked=False, action=name: self._switch_sensitivity_editor(action))
             layout.addWidget(button)
             self.sensitivity_buttons[name] = button
@@ -873,6 +890,9 @@ class TestsSetupDialog(QDialog):
         self._open_sensitivity_editor("setup")
 
     def _switch_sensitivity_editor(self, action):
+        if action == "sensitivity":
+            self._show_sensitivity_popup()
+            return
         for name, button in self.sensitivity_buttons.items():
             button.setChecked(name == self._sensitivity_action)
         if self.sensitivity_editor is not None:
@@ -946,7 +966,7 @@ class TestsSetupDialog(QDialog):
         layout.addWidget(self.result_test)
         layout.addSpacing(4)
         hint = QLabel(
-            "Select a test heading, then use Edit > Copy Test or Paste Test. "
+            "Select a test heading. Use Edit to copy or paste a test or its sample plan. "
             "To delete a test, select No Test in its Mode cell."
         )
         hint.setWordWrap(True)
@@ -983,6 +1003,11 @@ class TestsSetupDialog(QDialog):
                     test["care_areas"] = care
 
     def _rebuild_matrix(self):
+        # Removed or replaced tests must not leave a writable draft behind.
+        live = {id(test) for test in self.tests}
+        for key, popup in list(self._sensitivity_popups.items()):
+            if key not in live:
+                popup.reject()
         self._sync_blank_dimensions()
         self.add_test_button.setEnabled(self._can_add_test())
         self.add_test_button.setToolTip(f"Maximum tests per recipe: {self.maximum_tests}")
@@ -1241,12 +1266,25 @@ class TestsSetupDialog(QDialog):
             spin.valueChanged.connect(lambda number, index=test_index, field=key: self._set_value(index, field, number))
             return spin
         if kind == "coverage":
-            spin = QSpinBox()
-            spin.setRange(1, 100)
-            spin.setSuffix(" %")
-            spin.setValue(int(value or 100))
-            spin.valueChanged.connect(lambda number, index=test_index, field=key: self._set_value(index, field, number))
-            return spin
+            combo = QComboBox()
+            combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
+            combo.setAccessibleName(f"Test {test_index + 1} Coverage %")
+            for percent in COVERAGE_CHOICES:
+                combo.addItem(str(percent), percent)
+            combo.setItemData(combo.findText("12"), "12.5% (one swath in eight)", Qt.ToolTipRole)
+            combo.setContextMenuPolicy(Qt.ActionsContextMenu)
+            for basis in COVERAGE_BASES:
+                action = QAction(basis, combo)
+                action.setCheckable(True)
+                action.triggered.connect(
+                    lambda checked, name=basis: self._set_coverage_basis(test_index, name, combo)
+                )
+                combo.addAction(action)
+            self._sync_coverage(combo, test)
+            combo.currentIndexChanged.connect(
+                lambda i: self._set_value(test_index, "coverage", combo.itemData(i)) if i >= 0 else None
+            )
+            return combo
         if kind == "group_count":
             spin = QSpinBox()
             spin.setRange(2, 32)
@@ -1262,6 +1300,32 @@ class TestsSetupDialog(QDialog):
             spin.valueChanged.connect(lambda number, index=test_index, field=key: self._set_value(index, field, number))
             return spin
         return QLabel(str(value or ""))
+
+    @staticmethod
+    def _sync_coverage(combo, test):
+        plan = test.get("sample_plan") or {}
+        basis = plan.get("coverage_basis", "Die Based")
+        percent = coverage_setting(plan.get("coverage", test.get("coverage", 100)))
+        blocked = combo.blockSignals(True)
+        combo.setPlaceholderText(f"{percent:g} (legacy)")
+        combo.setCurrentIndex(combo.findText(f"{percent:g}"))
+        combo.blockSignals(blocked)
+        for action in combo.actions():
+            action.setChecked(action.text() == basis)
+        rows = coverage_fraction(percent).denominator
+        unit = "reticle" if basis == "Reticle Based" else "die"
+        tip = f"{basis}. Right-click to change the coverage basis."
+        if rows > 1:
+            tip += f"\nAllow {rows} {unit} rows for a complete cycle."
+        combo.setToolTip(tip)
+
+    def _set_coverage_basis(self, index, basis, combo):
+        test = self.tests[index]
+        plan = test["sample_plan"]
+        if plan.get("coverage_basis", "Die Based") != basis:
+            plan["coverage_basis"] = basis
+            self._mark_incomplete(index)
+        self._sync_coverage(combo, test)
 
     def _test_info_value(self, test: dict, key: str) -> str:
         rectangles, excluded = care_rectangles(test)
@@ -1282,7 +1346,7 @@ class TestsSetupDialog(QDialog):
             die_count = 0
         estimated_seconds = 0
         if test.get("status") == "Valid":
-            coverage = float(sample_plan.get("coverage", test.get("coverage", 100))) / 100
+            coverage = float(coverage_fraction(sample_plan.get("coverage", test.get("coverage", 100))))
             estimated_seconds = max(0, round(area_cm2 * max(1, die_count) * coverage * 3.0))
         values = {
             "care_area_count": str(len(rectangles)),
@@ -1423,6 +1487,10 @@ class TestsSetupDialog(QDialog):
             self.tests[index]["inspection_optics"]["focus_offset"] = value
         if key == "coverage":
             self.tests[index].setdefault("sample_plan", {})["coverage"] = value
+            if index in self.visible_indexes:
+                row = next(i for i, (_, field, _) in enumerate(self.PARAMETER_ROWS) if field == key)
+                combo = self.matrix.cellWidget(row, self.visible_indexes.index(index) + 1)
+                self._sync_coverage(combo, self.tests[index])
         if key in {"run_ido", "run_unsupervised_grouping"} and value:
             self.tests[index]["save_feature_vectors"] = True
         elif (
@@ -1985,7 +2053,6 @@ class TestsSetupDialog(QDialog):
     def _new_test(self, index):
         test = default_test(index + 1, self.wafer_type, self.wafer_orientation)
         test["name"] = self._target_name(index)
-        test["sample_plan"]["master_plans"] = self._shared_master_plans()
         return test
 
     def _add_test(self):
@@ -2076,36 +2143,50 @@ class TestsSetupDialog(QDialog):
         name = self._target_name(self.current_test)
         self.tests[self.current_test] = deepcopy(self.test_clipboard)
         self.tests[self.current_test]["name"] = name
+        plan = self.tests[self.current_test].get("sample_plan")
+        if plan:
+            plan.pop("loaded_from_master", None)
         self.changed = True
         self._rebuild_matrix()
         return True
 
     def copy_current_sample_plan(self):
-        if self.tests[self.current_test].get("mode") == "No Test":
+        source = self.tests[self.current_test]
+        if source.get("mode") == "No Test":
             return False
-        self.sample_plan_clipboard = deepcopy(
-            self.tests[self.current_test].get("sample_plan") or default_sample_plan()
-        )
+        self.sample_plan_clipboard = sample_plan_snapshot(source.get("sample_plan") or {})
+        self.sample_plan_clipboard.setdefault("coverage", source.get("coverage", 100))
         if self.on_edit_state_changed:
             self.on_edit_state_changed()
         return True
 
     def paste_current_sample_plan(self):
-        if self.tests[self.current_test].get("mode") == "No Test":
+        target = self.tests[self.current_test]
+        if target.get("mode") == "No Test":
             return False
         if self.sample_plan_clipboard is None:
             QMessageBox.information(
                 self, "Paste Sample Plan", "Copy a sample plan before pasting."
             )
             return False
-        masters = self._shared_master_plans()
         plan = normalized_sample_plan(self.sample_plan_clipboard)
-        plan["master_plans"] = masters
-        self.tests[self.current_test]["sample_plan"] = plan
-        self.tests[self.current_test]["coverage"] = plan.get("coverage", 100)
-        self.tests[self.current_test]["status"] = "Incomplete"
-        self.changed = True
-        self._rebuild_matrix()
+        previous = target.get("sample_plan") or {}
+        for key in TEST_LOCAL_PLANS:
+            if key in previous:
+                plan[key] = deepcopy(previous[key])
+        layout = self.orientation_maps.get(target["orientation"], self.wafer_map)
+        plan["selected_count"] = inspectable_die_count(plan, layout)
+        target["sample_plan"] = plan
+        target["coverage"] = plan["coverage"]
+        self._mark_incomplete(self.current_test)
+        # Keep the selected header and scroll position, even for a wide matrix.
+        if self.current_test in self.visible_indexes:
+            column = self.visible_indexes.index(self.current_test) + 1
+            for row, (_, key, _) in enumerate(self.PARAMETER_ROWS):
+                if key == "coverage":
+                    self._sync_coverage(self.matrix.cellWidget(row, column), target)
+                elif key == "die_count":
+                    self.matrix.cellWidget(row, column).setText(self._test_info_value(target, key))
         return True
 
     def _delete_test(self):
@@ -2372,11 +2453,14 @@ class TestsSetupDialog(QDialog):
             QMessageBox.warning(self, "Sample Plan", "Define the current test before editing its sample plan.")
             return
         plan = normalized_sample_plan(test.get("sample_plan"))
-        plan["master_plans"] = self._shared_master_plans()
+        if self.master_sample_plan:
+            plan["master_plans"] = {MASTER_NAME: self.master_sample_plan}
         layout = self.orientation_maps.get(test["orientation"], self.wafer_map)
         dialog = SamplePlanDialog(
             plan,
             wafer_map=layout,
+            klarf_dir=self.klarf_dir,
+            random_mode=test["mode"] == "Random" and self.wafer_type != "Blank",
             inner_die_defined=self.inner_die_defined if layout is self.wafer_map else False,
             parent=self.pages,
             embedded=True,
@@ -2394,11 +2478,7 @@ class TestsSetupDialog(QDialog):
         if result == QDialog.Accepted and dialog.result_state is not None:
             test = self.tests[self.current_test]
             test["sample_plan"] = deepcopy(dialog.result_state)
-            masters = deepcopy(dialog.result_state.get("master_plans", {}))
-            for other in self.tests:
-                other_plan = normalized_sample_plan(other.get("sample_plan"))
-                other_plan["master_plans"] = deepcopy(masters)
-                other["sample_plan"] = other_plan
+            self.master_sample_plan = stored_master(test["sample_plan"].pop("master_plans", None))
             test["coverage"] = dialog.result_state.get("coverage", test.get("coverage", 100))
             test["status"] = "Incomplete"
             self.changed = True
@@ -2408,13 +2488,6 @@ class TestsSetupDialog(QDialog):
         self.pages.removeWidget(dialog)
         dialog.deleteLater()
         self.module_buttons["Sample Plan"].setFocus()
-
-    def _shared_master_plans(self):
-        for test in self.tests:
-            plans = (test.get("sample_plan") or {}).get("master_plans")
-            if plans:
-                return deepcopy(plans)
-        return {}
 
     def _care_area_overwrite_targets(self):
         source = self.tests[self.current_test]
@@ -2665,7 +2738,65 @@ class TestsSetupDialog(QDialog):
             issue = stage or missing
         self.workflow_hint.setText(issue or "Use Segmentation Setup to review the images and set segment breaks.")
 
+    @property
+    def sensitivity_popup(self):
+        return self._sensitivity_popups.get(id(self.tests[self.current_test]))
+
+    def _close_sensitivity_popups(self):
+        for popup in list(self._sensitivity_popups.values()):
+            popup.reject()
+
+    def _show_sensitivity_popup(self):
+        """Keep the channel editor independent of the inline wafer workspace."""
+        test = self.tests[self.current_test]
+        if test.get("mode") == "No Test":
+            return
+        popup = self.sensitivity_popup
+        if popup is not None:
+            if popup.isMinimized():
+                popup.showNormal()
+            popup.raise_()
+            popup.activateWindow()
+            return
+
+        popup = self._sensitivity_dialog(test, overview=True)
+        popup.setWindowTitle(f"Sensitivity Parameters — {test['name']}")
+        popup.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+        popup.setWindowModality(Qt.NonModal)
+        setup = self.sensitivity_buttons["setup"]
+        if not setup.isEnabled():
+            popup.tabs.setTabEnabled(0, False)
+            popup.tabs.setTabToolTip(0, setup.toolTip())
+            popup.tabs.setCurrentIndex(1)
+
+        initial_regions = deepcopy(popup.segmentation_state["regions"])
+        self._sensitivity_popups[id(test)] = popup
+
+        def finished(result):
+            self._sensitivity_popups.pop(id(test), None)
+            popup.deleteLater()
+            if result != QDialog.Accepted or popup.result_state is None:
+                return
+            index = next((i for i, current in enumerate(self.tests) if current is test), None)
+            if index is None:
+                return
+            # A grab, SDI measurement or segmentation edit may have finished while
+            # the popup was open. Only commit region maps edited in this draft.
+            updates = {name: region for name, region in popup.result_segmentation_state["regions"].items()
+                       if region != initial_regions.get(name)}
+            if updates:
+                segmentation = normalized_segmentation_state(test.get("segmentation"))
+                segmentation["regions"].update(deepcopy(updates))
+                self._save_segmentation_regions(test, segmentation)
+            self._apply_sensitivity(test, popup, popup_index=index)
+
+        popup.finished.connect(finished)
+        popup.show()
+
     def _open_sensitivity_editor(self, action):
+        if action == "sensitivity":
+            self._show_sensitivity_popup()
+            return
         if self.sensitivity_editor is not None:
             return
         self._refresh_external_wafer_context()
@@ -2674,35 +2805,28 @@ class TestsSetupDialog(QDialog):
             self.workflow_hint.setText(self.sensitivity_buttons[action].toolTip())
             return
         test = self.tests[self.current_test]
-        if action == "sensitivity":
-            editor = self._sensitivity_dialog(test)
-            if not self.sensitivity_buttons["setup"].isEnabled():
-                editor.tabs.setTabEnabled(0, False)
-                editor.tabs.setTabToolTip(0, self.sensitivity_buttons["setup"].toolTip())
-                editor.tabs.setCurrentIndex(1)
+        state = normalized_segmentation_state(test.get("segmentation"))
+        if action == "grab":
+            editor = SegmentationImageGrabDialog(
+                state["sites"], self.pages, care_state=training_care_state(test),
+                die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
+                images_root=self.images_root,
+            )
+        elif action == "setup":
+            # A sensitivity region can be shared by multiple Care Area groups.
+            care = training_care_state(test)
+            editor = SegmentationSetupDialog(
+                state["regions"], care["thresholds"], self.pages, sites=state["sites"],
+                images_root=self.images_root, care_state=care,
+            )
+            editor.select_projection_channel()
         else:
-            state = normalized_segmentation_state(test.get("segmentation"))
-            if action == "grab":
-                editor = SegmentationImageGrabDialog(
-                    state["sites"], self.pages, care_state=training_care_state(test),
-                    die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
-                    images_root=self.images_root,
-                )
-            elif action == "setup":
-                # A sensitivity region can be shared by multiple Care Area groups.
-                care = training_care_state(test)
-                editor = SegmentationSetupDialog(
-                    state["regions"], care["thresholds"], self.pages, sites=state["sites"],
-                    images_root=self.images_root, care_state=care,
-                )
-                editor.select_projection_channel()
-            else:
-                editor = SingleDieInspectionDialog(
-                    state["sdi"], self._segmentation_groups(test), self.pages,
-                    care_state=training_care_state(test), regions=state["regions"],
-                    die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
-                    test_number=self.current_test+1,
-                )
+            editor = SingleDieInspectionDialog(
+                state["sdi"], self._segmentation_groups(test), self.pages,
+                care_state=training_care_state(test), regions=state["regions"],
+                die_size_um=self.die_size_um, wafer_map=self._fourier_layout(test),
+                test_number=self.current_test+1, images_root=self.images_root,
+            )
 
         def finish(result):
             self.sensitivity_editor = None
@@ -2715,22 +2839,19 @@ class TestsSetupDialog(QDialog):
             view.deleteLater()
             unchanged = action == "grab" and not editor.captured and editor.result_sites == state["sites"]
             if result == QDialog.Accepted and not unchanged:
-                if action == "sensitivity":
-                    self._apply_sensitivity(test, editor)
+                current = normalized_segmentation_state(test.get("segmentation"))
+                if action == "setup":
+                    current["regions"].update({name: region for name, region in editor.result_regions.items()
+                                               if region != initial.get(name)})
+                    self._save_segmentation_regions(test, current)
                 else:
                     if action == "grab":
-                        state["sites"] = editor.result_sites
-                        state["valid"] = False
-                    elif action == "setup":
-                        state["regions"] = editor.result_regions
-                        state["valid"] = any(
-                            channel.get("type", "Off") != "Off" and channel.get("breaks")
-                            for region in state["regions"].values() for channel in region.get("channels", [])
-                        )
+                        current["sites"] = editor.result_sites
+                        current["valid"] = False
                     else:
-                        state["sdi"] = editor.result_state
-                    self._set_segmentation(test, state)
-                    self._mark_incomplete(self.current_test)
+                        current["sdi"] = editor.result_state
+                    self._set_segmentation(test, current)
+                self._mark_incomplete(self.current_test)
             self._refresh_sensitivity_buttons()
             if action == "sdi" and result == QDialog.Accepted and self.current_test in self.visible_indexes:
                 # Measurement and recipe enablement are separate operator decisions.
@@ -2746,12 +2867,11 @@ class TestsSetupDialog(QDialog):
         self.sensitivity_editor = editor
         self._sensitivity_action = action
         self.sensitivity_buttons[action].setChecked(True)
+        editor.finished.connect(finish)
         if action == "grab":
             self._sensitivity_dirty = lambda: (
                 editor.capture_timer.isActive() or editor.captured or editor.result_sites != state["sites"]
             )
-        elif action == "sensitivity":
-            self._sensitivity_dirty = lambda: editor.changed
         else:
             data = editor.result_regions if action == "setup" else editor.result_state
             initial = deepcopy(data)
@@ -2762,7 +2882,6 @@ class TestsSetupDialog(QDialog):
         view.setFrameShape(QFrame.NoFrame)
         view.setWidgetResizable(True)
         view.setWidget(editor)
-        editor.finished.connect(finish)
         self.pages.addWidget(view)
         self.pages.setCurrentWidget(view)
 
@@ -2787,13 +2906,15 @@ class TestsSetupDialog(QDialog):
         self.changed = True
         self._rebuild_matrix()
 
-    def _sensitivity_dialog(self, test):
+    def _sensitivity_dialog(self, test, *, overview=False):
         care_state = training_care_state(test)
         region_names = [item["name"] for item in care_state["thresholds"]]
         return SensitivityDialog(
             test.get("sensitivity"),
             region_names,
             self,
+            overview=overview,
+            region_types={t["name"]: region_type(t) for t in care_state["thresholds"]},
             feature_vector_version=test.get("feature_vector_version", "3.0A"),
             segmentation_state=test.get("segmentation"),
         )
@@ -2806,12 +2927,26 @@ class TestsSetupDialog(QDialog):
             return
         self._apply_sensitivity(test, dialog)
 
-    def _apply_sensitivity(self, test, dialog):
+    @staticmethod
+    def _save_segmentation_regions(test, state):
+        state["valid"] = any(
+            channel.get("type", "Off") != "Off" and channel.get("breaks")
+            for region in state["regions"].values() for channel in region.get("channels", [])
+        )
+        test["segmentation"] = deepcopy(state)
+
+    def _apply_sensitivity(self, test, dialog, *, popup_index=None):
         test["sensitivity"] = deepcopy(dialog.result_state)
         self._sync_tbi_settings(test)
-        if dialog.result_segmentation_state is not None:
+        if popup_index is None and dialog.result_segmentation_state is not None:
             self._set_segmentation(test, dialog.result_segmentation_state)
         test["feature_vector_version"] = dialog.result_feature_vector_version
+        if popup_index is not None:
+            self._mark_incomplete(popup_index)
+            if popup_index in self.visible_indexes:
+                row = next(i for i, (_, field, _) in enumerate(self.PARAMETER_ROWS) if field == "feature_vector_version")
+                self.matrix.cellWidget(row, self.visible_indexes.index(popup_index) + 1).setText(test["feature_vector_version"])
+            return
         test["status"] = "Incomplete"
         self.changed = True
         self._rebuild_matrix()
@@ -2839,6 +2974,11 @@ class TestsSetupDialog(QDialog):
                 continue
             self._sync_tbi_settings(test)
             errors = validate_test(test, maximum_classifiers=self.maximum_classifiers)
+            if test["mode"] == "Random" and self.wafer_type != "Blank":
+                layout = self.orientation_maps.get(test["orientation"], self.wafer_map)
+                issue, _ = InspectionGrid(test.get("sample_plan") or {}, layout).random_row_issues()
+                if issue:
+                    errors.append(issue)
             if test.get("mode") == "Test" and self.wafer_type != "Blank":
                 errors.append("Test mode requires a Blank wafer. Select Random or Mixed for a patterned wafer.")
             care = test.get("care_areas") or {}

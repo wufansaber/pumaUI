@@ -19,6 +19,7 @@ from puma_ui.qt_compat import (
     QLabel,
     QMenuBar,
     QMessageBox,
+    QPointF,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -1196,22 +1197,75 @@ class WaferSetupTests(unittest.TestCase):
     def test_sample_plan_copy_paste_and_manual_shortcuts(self):
         first = default_test(1)
         second = default_test(2)
+        first["coverage"] = 25
         first["sample_plan"]["coverage"] = 25.0
         first["sample_plan"]["overrides"]["0,0"] = "Secondary Threshold"
-        dialog = TestsSetupDialog([first, second])
-        dialog.current_test = 0
-        self.assertTrue(dialog.copy_current_sample_plan())
-        dialog.current_test = 1
-        self.assertTrue(dialog.paste_current_sample_plan())
-        self.assertEqual(dialog.tests[1]["sample_plan"]["coverage"], 25.0)
-        self.assertEqual(
-            dialog.tests[1]["sample_plan"]["overrides"]["0,0"],
-            "Secondary Threshold",
-        )
-
+        first["sample_plan"]["vi_sample_plan"] = {"coverage": 25}
+        first["sample_plan"]["selected_count"] = 999
+        second["sample_plan"]["vi_sample_plan"] = {"coverage": 12}
+        second["focus_offset"] = 1.25
         window = PumaMainWindow()
+        self.addCleanup(window.deleteLater)
+        recipe = window.recipe_store.new_recipe()
+        recipe["tests"] = [first, second]
+        recipe["alignment"] = {"sites_defined": True}
+        recipe["wafer_map"] = {"die_pattern_defined": True, "die_pitch_width": 30000, "die_pitch_height": 37500}
+        recipe["master_sample_plan"] = {"coverage": 75}
+        window._set_current_recipe(recipe)
+        window.resize(1180, 760)
+        window.show()
+        dialog = window._navigate_to("tests")
+        window.activateWindow()
+        QApplication.processEvents()
+        matrix = dialog.matrix
+        header = matrix.horizontalHeader()
+
+        def select_heading(section):
+            point = QPointF(header.sectionViewportPosition(section) + header.sectionSize(section) / 2,
+                            header.height() / 2).toPoint()
+            QTest.mouseClick(header.viewport(), Qt.LeftButton, Qt.NoModifier, point)
+            self.assertEqual(header.selected_section, section)
+            self.assertEqual(dialog.current_test, section - 1)
+
+        select_heading(1)
         self.assertEqual(window.copy_sample_plan_action.shortcut().toString(), "Ctrl+Shift+C")
         self.assertEqual(window.paste_sample_plan_action.shortcut().toString(), "Ctrl+Shift+V")
+        self.assertFalse(window.paste_sample_plan_action.isEnabled())
+        original = deepcopy(dialog.tests[0])
+        target = deepcopy(dialog.tests[1])
+        window.copy_sample_plan_action.trigger()
+        select_heading(2)
+        self.assertTrue(window.paste_sample_plan_action.isEnabled())
+        window.paste_sample_plan_action.trigger()
+        self.assertEqual(dialog.tests[0], original)
+        pasted = dialog.tests[1]["sample_plan"]
+        self.assertEqual(pasted["coverage"], 25)
+        self.assertEqual(pasted["overrides"], original["sample_plan"]["overrides"])
+        self.assertEqual(pasted["vi_sample_plan"], {"coverage": 12})
+        self.assertEqual(dialog.master_sample_plan, {"coverage": 75})
+        self.assertEqual(dialog.tests[1], dict(target, sample_plan=pasted, coverage=25, status="Incomplete"))
+        rows = {key: row for row, (_, key, _) in enumerate(dialog.PARAMETER_ROWS)}
+        coverage = matrix.cellWidget(rows["coverage"], 2)
+        self.assertEqual(coverage.currentText(), "25")
+        self.assertNotEqual(pasted["selected_count"], 999)
+        self.assertEqual(matrix.cellWidget(rows["die_count"], 2).text(), str(pasted["selected_count"]))
+        self.assertEqual(header.selected_section, 2)
+
+        coverage.setCurrentText("50")
+        modifiers = Qt.ControlModifier | Qt.ShiftModifier
+        QTest.keyClick(matrix, Qt.Key_C, modifiers)
+        coverage.setCurrentText("12")
+        select_heading(1)
+        QTest.keyClick(matrix, Qt.Key_V, modifiers)
+        self.assertEqual(dialog.tests[0]["sample_plan"]["coverage"], 50)
+        self.assertEqual(dialog.tests[1]["sample_plan"]["coverage"], 12)
+        self.assertEqual(dialog.tests[0]["sample_plan"]["vi_sample_plan"], {"coverage": 25})
+        self.assertEqual(header.selected_section, 1)
+        dialog.module_buttons["Sample Plan"].click()
+        self.assertFalse(window.copy_sample_plan_action.isEnabled())
+        self.assertFalse(window.paste_sample_plan_action.isEnabled())
+        dialog.sample_plan_page.reject()
+        self.assertTrue(window.paste_sample_plan_action.isEnabled())
 
     def test_sensitivity_region_navigation_and_copy_paste(self):
         dialog = SensitivityDialog(region_names=["Array", "Logic"])
@@ -3490,8 +3544,11 @@ class WaferSetupTests(unittest.TestCase):
 
     def test_sample_plan_screen_buttons_change_state_and_report_actions(self):
         # Choose a band containing complete dies inside the hardware exclusion.
-        dialog = SamplePlanDialog({"edge_exclusion_value": 10000})
-        self.assertTrue(all(button.isEnabled() for button in dialog.command_buttons.values()))
+        dialog = SamplePlanDialog({"annular_distance_um": 10000})
+        self.assertEqual(
+            {name for name, button in dialog.command_buttons.items() if not button.isEnabled()},
+            {"Load Master Plan", "Storage Sample Plan"},
+        )
 
         secondary = next(
             button for button in dialog.mode_buttons
@@ -3513,9 +3570,9 @@ class WaferSetupTests(unittest.TestCase):
             if button.text() == "Do Not Inspect"
         )
         do_not_inspect.click()
-        self.assertFalse(dialog.edge_enabled.isChecked())
+        self.assertFalse(dialog.state["edge_exclusion_enabled"])
         dialog.command_buttons["Select Outside"].click()
-        self.assertTrue(dialog.edge_enabled.isChecked())
+        self.assertFalse(dialog.state["edge_exclusion_enabled"])
         self.assertIn("Outside Die: applied Do Not Inspect", dialog.status.text())
         self.assertTrue(any(value == "Do Not Inspect" for value in dialog.state["overrides"].values()))
 
@@ -3523,6 +3580,7 @@ class WaferSetupTests(unittest.TestCase):
         dialog.command_buttons["Select Edge"].click()
         self.assertIn("Edge Die: applied Secondary Threshold", dialog.status.text())
         dialog.command_buttons["Select Inside"].click()
+        secondary.click()
         self.assertIn("Inside Die: applied Secondary Threshold", dialog.status.text())
 
         do_not_report = next(
@@ -3530,14 +3588,15 @@ class WaferSetupTests(unittest.TestCase):
             if button.text() == "Do Not Report"
         )
         do_not_report.click()
-        dialog.apply_edge_button.click()
-        self.assertIn("Edge Exclusion: applied Do Not Inspect", dialog.status.text())
+        dialog.command_buttons["Apply Test Plan to Storage"].click()
+        self.assertIn("Applied test plan to storage", dialog.status.text())
         self.assertEqual(dialog.state["selection_mode"], "Do Not Report")
 
         dialog.grid_shift_right.click()
         self.assertEqual(dialog.grid_pitch.value(), 1)
         self.assertEqual(dialog.state["grid_offset"], 0)
-        self.assertIn("cannot shift while Grid Pitch is 1", dialog.status.text())
+        self.assertFalse(dialog.grid_shift_left.isEnabled())
+        self.assertFalse(dialog.grid_shift_right.isEnabled())
 
         dialog.grid_pitch.setValue(3)
         dialog.grid_shift_right.click()
@@ -3547,11 +3606,11 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(dialog.state["grid_offset"], 0)
         self.assertIn("shifted left; phase 1 of 3", dialog.status.text())
 
-        with patch("puma_ui.modules.inspection_tests.sample_plan.QMessageBox.information"):
-            dialog.command_buttons["Store as Master Plan"].click()
-        dialog.coverage.setCurrentText("50%")
+        dialog.command_buttons["Store as Master Plan"].click()
+        self.assertTrue(dialog.command_buttons["Load Master Plan"].isEnabled())
+        dialog.grid_pitch.setValue(2)
         dialog.command_buttons["Load Master Plan"].click()
-        self.assertEqual(dialog.coverage.currentText(), "100%")
+        self.assertEqual(dialog.grid_pitch.value(), 3)
 
         dialog.row_start.setValue(3)
         dialog.row_count_control.setValue(2)
@@ -3562,12 +3621,14 @@ class WaferSetupTests(unittest.TestCase):
         self.assertEqual(dialog.state["row_interval"], 5)
         self.assertIn("Row Pattern: applied", dialog.status.text())
 
-        with patch(
-            "puma_ui.modules.inspection_tests.sample_plan.MasterSamplePlanDialog"
-        ) as more_dialog:
-            more_dialog.return_value.exec.return_value = QDialog.Rejected
-            dialog.command_buttons["More..."].click()
-        more_dialog.assert_called_once()
+        dialog.command_buttons["More..."].click()
+        self.assertTrue(dialog.more_menu.isVisible())
+        self.assertEqual(
+            [None if a.isSeparator() else a.text() for a in dialog.more_menu.actions()],
+            ["Die Inspection Pattern", None, "Toggle Legend", "Customize Colors", None,
+             "Import KLARF Sample Plan"],
+        )
+        dialog.more_menu.close()
 
         dialog._finish()
         self.assertEqual(dialog.result(), QDialog.Accepted)

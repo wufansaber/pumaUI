@@ -168,7 +168,8 @@ class SegmentationDialog(QDialog):
                 "Load and align the patterned wafer in the test orientation before SDI setup.",
             )
             return
-        dialog = SingleDieInspectionDialog(self.state["sdi"], self.care_groups, self, regions=self.state["regions"])
+        dialog = SingleDieInspectionDialog(self.state["sdi"], self.care_groups, self,
+                                           regions=self.state["regions"], images_root=self.images_root)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
             self.state["sdi"] = dialog.result_state

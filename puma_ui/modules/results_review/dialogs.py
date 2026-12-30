@@ -14,6 +14,7 @@ from ..reticle import reticle_indices
 from ..optics_files import OpticsFiles, validate_name
 from ..optics import OpticsControls, PIXEL_SIZES, draw_sizing_ruler, magnification, shade_preview
 from ... import theme
+from ...display_colors import display_colors
 from ...qt_compat import (
     QAbstractButton,
     QAbstractItemView,
@@ -111,6 +112,13 @@ from .models import (
     review_summary,
     select_wafer_transfer_defects,
 )
+
+
+HLAT_CF_COLUMNS = ["HLATCFAbsmin"] + [
+    f"HLATCF_CH{channel}_{field}"
+    for channel in (1, 2)
+    for field in ("Noise", "Absmin", "Gradient", "Color")
+]
 
 
 def _defect_grid_columns():
@@ -217,15 +225,7 @@ def _defect_grid_columns():
         ("sensitivity_region", "Sensitivity Region"),
         ("detection_algorithms", "Detection Algorithms"),
         ("threshold_mode", "Threshold Mode"),
-        ("HLATCFAbsmin", "HLAT CF Absmin"),
-        ("HLATCF_CH1_Noise", "HLAT CF CH1 Noise"),
-        ("HLATCF_CH1_Absmin", "HLAT CF CH1 Absmin"),
-        ("HLATCF_CH1_Gradient", "HLAT CF CH1 Gradient"),
-        ("HLATCF_CH1_Color", "HLAT CF CH1 Color"),
-        ("HLATCF_CH2_Noise", "HLAT CF CH2 Noise"),
-        ("HLATCF_CH2_Absmin", "HLAT CF CH2 Absmin"),
-        ("HLATCF_CH2_Gradient", "HLAT CF CH2 Gradient"),
-        ("HLATCF_CH2_Color", "HLAT CF CH2 Color"),
+        *((key, key) for key in HLAT_CF_COLUMNS),
     ]
     channel_fields = [
         ("hlat_absmin", "HLAT Absmin"),
@@ -324,7 +324,9 @@ def _initial_review_grid_columns(result, available):
             continue
         if any(key in defect for defect in defects):
             present.append(key)
-    return fixed + present
+    return fixed + [key for key in HLAT_CF_COLUMNS if key in present] + [
+        key for key in present if key not in HLAT_CF_COLUMNS
+    ]
 
 LOT_RESULT_COLUMNS = [
     ("lot_id", "Lot ID"),
@@ -590,6 +592,7 @@ class WaferDefectMap(QWidget):
                 while offset < side:
                     painter.drawLine(int(x0), int(y0 + offset), int(x0 + side), int(y0 + offset))
                     offset += int(cell_y)
+        colors = display_colors(self, "Review")
         for defect in ([] if not self.show_defects else self._marks()):
             px = x0 + side / 2 + float(defect.get("x", 0.0)) * side / 2
             py = y0 + side / 2 - float(defect.get("y", 0.0)) * side / 2
@@ -598,9 +601,17 @@ class WaferDefectMap(QWidget):
             secondary = (int(defect.get("die_x", 0)), int(defect.get("die_y", 0))) in self.secondary_dies
             color, shape = self._defect_style(defect)
             painter.setPen(QPen(QColor("#202020"), max(1, int(mark * 0.25))))
-            painter.setBrush(
-                QColor("#ffe13d") if selected else QColor("#15a85d") if marked else QColor("#4c7fd4") if secondary else QColor(color)
-            )
+            if selected:
+                color = colors.get("Selected Defect", "#ffe13d")
+            elif marked:
+                color = colors.get("Marked Defect", "#15a85d")
+            elif defect.get("nuisance") or defect.get("binner_filtered"):
+                color = colors.get("Filtered Defect", "#4c7fd4" if secondary else color)
+            elif secondary:
+                color = "#4c7fd4"
+            elif color == "#d62d2d":
+                color = colors.get("Defect", color)
+            painter.setBrush(QColor(color))
             radius = mark * (1.7 if selected else 1.0)
             if (physical_map and self.show_care_areas and not selected and not marked
                     and defect.get("test") in self.inspection_layers and color == "#d62d2d"):
@@ -14384,6 +14395,10 @@ class ReviewWorkspace(QDialog):
         self._moving_sections = True
         self.grid.setColumnCount(len(self.grid_columns))
         self.grid.setHorizontalHeaderLabels([labels[key] for key in self.grid_columns])
+        for column, key in enumerate(self.grid_columns):
+            if key in HLAT_CF_COLUMNS:
+                self.grid.horizontalHeaderItem(column).setToolTip(key)
+                self.grid.setColumnWidth(column, self.grid.fontMetrics().horizontalAdvance(key) + 32)
         self.grid.horizontalHeader().setSectionsMovable(True)
         self._moving_sections = False
         header = self.grid.horizontalHeader()
@@ -14649,6 +14664,8 @@ class ReviewWorkspace(QDialog):
         return defect.get(key, "")
 
     def _grid_text(self, key, value):
+        if key in HLAT_CF_COLUMNS and isinstance(value, float):
+            return f"{value:.9g}"
         if isinstance(value, bool):
             return "Yes" if value else "No"
         if isinstance(value, float):

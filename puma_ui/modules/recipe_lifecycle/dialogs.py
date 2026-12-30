@@ -14,6 +14,7 @@ from ...qt_compat import (
     QColor,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -508,6 +509,9 @@ class ImportRecipeSourceDialog(QDialog):
         self.table.selectRow(0)
         layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
+        browse = QPushButton("Browse recipe.json...")
+        browse.clicked.connect(self._browse_recipe)
+        buttons.addWidget(browse)
         buttons.addStretch(1)
         open_button = QPushButton("Open")
         open_button.clicked.connect(self._accept)
@@ -516,6 +520,12 @@ class ImportRecipeSourceDialog(QDialog):
         buttons.addWidget(open_button)
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
+
+    def _browse_recipe(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import Simulator Recipe", "", "Simulator recipe (recipe.json)")
+        if path:
+            self.selected = {"kind": "simulator", "path": path}
+            self.accept()
 
     def _accept(self):
         row = self.table.currentRow()

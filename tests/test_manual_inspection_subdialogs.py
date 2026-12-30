@@ -48,7 +48,7 @@ from puma_ui.modules.inspection_tests.light_training import (
 from puma_ui.modules.inspection_tests.nanopoint import ReferenceDieDialog, SemFovDialog
 from puma_ui.modules.inspection_tests.nef import IdoClassifierDialog, NuisanceFilterSetupDialog
 from puma_ui.modules.inspection_tests.sample_plan import (
-    DieInspectionPatternDialog,
+    SamplePlanDialog,
     MasterSamplePlanDialog,
     SamplePlanColorsDialog,
     SamplePlanLegendDialog,
@@ -1105,21 +1105,29 @@ class ManualInspectionSubdialogTests(unittest.TestCase):
         self.assertIn("Manual QA", master.result_state["master_plans"])
         click(visible_button(master, "OK"))
 
-        pattern = self.show_dialog(DieInspectionPatternDialog())
+        sample = self.show_dialog(SamplePlanDialog(state))
+        sample.pattern_action.trigger()
+        process_events()
+        pattern = sample.pattern_panel
         click(visible_button(pattern, "Clear"))
-        self.assertFalse(any(any(row) for row in pattern._cells()))
+        self.assertFalse(any(any(row) for row in pattern.grid.cells))
         click(visible_button(pattern, "Invert"))
-        self.assertTrue(all(all(row) for row in pattern._cells()))
+        self.assertTrue(all(all(row) for row in pattern.grid.cells))
         click(visible_button(pattern, "Apply Pattern"))
+        self.assertEqual(sample.state["inspection_pattern"], pattern.pattern())
+        click(sample.finish_button)
 
         legend = self.show_dialog(SamplePlanLegendDialog())
-        click(visible_button(legend, "Close"))
+        click(legend.close_button)
+        self.assertFalse(legend.isVisible())
 
         colors = self.show_dialog(SamplePlanColorsDialog())
-        replace_text(colors.scheme_name, "Manual QA Colors")
+        colors.category.setCurrentText("Alignment")
+        self.assertEqual(colors.table.item(0, 1).text(), "Alignment")
         click(visible_button(colors, "Apply"))
+        self.assertTrue(colors.isVisible())
         click(visible_button(colors, "OK"))
-        self.assertEqual(colors.result_scheme["name"], "Manual QA Colors")
+        self.assertEqual(colors.result_scheme, colors.scheme)
 
     def test_nef_add_save_delete_and_ido_missing_classifier_gate(self):
         nef = self.show_dialog(NuisanceFilterSetupDialog())

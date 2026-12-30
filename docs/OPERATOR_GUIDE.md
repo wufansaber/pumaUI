@@ -43,6 +43,146 @@ Names beginning with an underscore are reserved for defaults. The Save window om
 
 Open `Set Up > Tests`. Add, copy, delete, rename, and orient tests in the test matrix. Configure Inspection Optics, Collection Optics, Fourier Filter, Care Areas, Light Training, Segmentation, Sample Plan, Sensitivity, Defect Filters, iDO/NEF classifiers, and Single Die Inspection from each test row. A test must pass validation before it can be assigned to a Lot Plan.
 
+### Swath coverage
+
+In **Setup > Tests**, open **Coverage %** in the desired test column. The choices are **100** (default), **50**, **25** and **12**. The last choice means one swath in eight, or 12.5%. Coverage selects swaths within inspection areas and keeps the die selection unchanged.
+
+Right-click the percentage to select **Die Based** (default) or **Reticle Based**. Hover over the field to see the current basis and cycle length. For six swaths at 50%, Die Based scans 1, 3 and 5 on the first inspected die row, then 2, 4 and 6 on the next. Reticle Based keeps the same selection throughout each reticle row before switching. With two die rows per reticle, the sequence is odd, odd, even, even.
+
+Use Reticle Based when the plan has enough reticle rows for a full cycle. Allow two rows at 50%, four at 25% or eight at 12%. For simulated sites without instrument swath IDs, the simulator uses the vertical position within the die and defaults to eight equal bands per die.
+
+### Inspection Sample Plan
+
+1. In **Setup > Tests**, select a test and open **Sample Plan**. **Full Die** uses complete valid dies. **Partial Die** requires **Allow Partial Die** in Edit Map and defaults to a 2,000 µm exclusion boundary. **Inner Die** requires subdivisions defined in Wafer Map. Only complete subdivisions are scanned.
+2. Choose **Primary Threshold** (violet) or **Secondary Threshold** (yellow) to use the corresponding algorithm settings. **Do Not Inspect** skips the die. **Do Not Report** scans it for reference but omits its results and area from reporting.
+3. The four **Apply Mode to Annular** icons preview the selected mode color. To change the map, click a die, drag across a rectangle or click an annular button. **Entire Wafer** applies the mode to all eligible dies, including those previously skipped. Choose **Primary Threshold > Entire Wafer** to restore primary inspection across the wafer. **Edge Dies** selects each full row's two ends or the dies intersecting the Partial or Inner boundary. **Inside Dies** selects dies entirely within the distance boundary. **Outside Dies** selects the remaining eligible dies. The distance and percentage fields stay synchronized.
+4. To inspect alternate rows, choose **Primary Threshold**. Under **Apply Mode to Die Rows**, set **Starting at row** to **1**, choose **50% of rows** or enter **1 out of 2**, then click **Apply**. Check the highlighted rows and the inspectable die count below the map.
+5. The **VI** section appears after **Load Master Plan** on the current test. **VI Sample Plan** and **Apply Test Sample Plan to VI** are read-only labels. Click **Finish** to retain this test's plan or **Cancel** to discard changes. Save the inspection to persist the recipe.
+
+#### Apply mode to die rows
+
+Row numbers start at 1 on the wafer map. Starting at row 3 with **2 out of 5** selects rows 3, 4, 8, 9 and so on. The percentage presets set the two row counts. You can edit them to group consecutive rows, for example **2 out of 4**. Changes take effect when you click **Apply**. The percentage of dies inspected can differ from the row percentage because the rows vary in length.
+
+**Primary Threshold** and **Secondary Threshold** inspect only the matching rows. The plan skips rows before the starting row and all gaps in the pattern. **Do Not Inspect** and **Do Not Report** change only the matching rows and preserve the other assignments. In Random mode each scanned row needs at least two adjacent dies. Three are recommended. Unreported dies count toward this requirement.
+
+#### Storage
+
+Under **Apply Mode to Die Rows**, click **Apply Test Plan to Storage** to copy the current plan to this test’s storage settings. The separate **Storage Sample Plan** editor is disabled. Later edits to the inspection plan, loading a master, or pasting a different plan leave the stored copy unchanged. Apply again to update the copy. Click **Finish** to keep changes or **Cancel** to discard them.
+
+#### More sample plan options
+
+Open **MORE** in the upper-right corner of **Choose Sample Options**.
+
+- **Die Inspection Pattern** shows or hides the pattern beneath **Apply Mode to Die Rows**. The top slider sets columns and the left slider sets rows. Dark cells are selected. Click a cell to toggle it, or use **Fill**, **Clear** or **Invert** for the entire tile. The arrows shift the tile by one die with wraparound. **Delete** restores the default tile. **MyPattern** recalls the last applied tile.
+  Select **Apply Pattern** to repeat the tile over the current wafer map. Primary and Secondary skip unmarked die. Do Not Inspect and Do Not Report affect only marked die. **Undo** and **Redo** restore both the tile and the wafer selection.
+- **Toggle Legend** opens a movable **Legend** window. It shows the current threshold colors, skipped die, origin die, edge exclusion boundary, reticle and the VI storage label. The crosshatch appears when **Do Not Report** is selected or used on the map. Drag the title bar to move the window. Select **Toggle Legend** again or use the close button to hide it.
+- **Customize Colors** opens **Color Preferences - Display**.
+- **Import KLARF Sample Plan** opens the file picker in **KlarfDir**.
+
+#### Import a KLARF sample plan
+
+1. Choose **MORE > Import KLARF Sample Plan**. The **Open** dialog initially shows **KLARF Files (*.001)**. Browse to a local folder or network share, select the file and click **Open**.
+2. Check the wafer map and imported die count. The simulator reads the first **SampleTestPlan** record and matches die coordinates relative to the current map origin. It skips unavailable die. An invalid count, malformed coordinates, no matching die or a storage error leaves the plan unchanged.
+3. Use **Undo** to return to the previous selection or **Finish** to keep the imported plan. The imported file remains in **KlarfDir**. Identical files with the same name are reused. Different files with the same name get a numbered suffix.
+
+The simulator uses `%LOCALAPPDATA%\Puma9980UI\KlarfDir` by default. To use a tool share such as `\\KTInsptr1234\Usr\KlarfDir`, set `PUMA_KLARF_DIR` or the `klarf_dir` preference to the actual directory. The environment variable takes precedence.
+
+#### Customize display colors
+
+1. Choose **MORE > Customize Colors**. Select **Setup**, **Run**, **Review** or **Alignment** from **Category** on the right.
+2. Double-click the item icon, choose a color and click **OK** in the color picker. **App Value** indicates a built-in value. A custom color shows its hexadecimal code. You can change categories without losing edits.
+3. Click **Apply** to update the display and keep the window open. **OK** applies and closes. **Cancel** discards edits made since the last application. Display preferences apply across the application. Finish the sample plan to keep its Setup colors with the test.
+4. **Save All** exports every category to a simulator `.cps` file. To reopen it, choose **Load .cps…** at the bottom of **Category**. **New Category…** copies the current category under a new name for editing and export.
+
+**Restore Category** resets just the current category. **Restore Defaults** returns all categories to the built-in scheme. **Restore All** returns to the scheme present when the dialog opened. Use **Apply** or **OK** to confirm a restore.
+
+To load a scheme at startup, set `COLOR_PREF_FILE_DISPLAY` in `config.xml` to the file path. A valid configured file takes precedence over saved display preferences. Saving a scheme leaves the XML unchanged.
+
+#### Copy a sample plan between tests
+
+1. In **Setup > Tests**, click the source test's column heading. The selected heading turns magenta.
+2. Choose **Edit > Copy Sample Plan** or press **Ctrl+Shift+C**.
+3. Click the target test's heading and choose **Edit > Paste Sample Plan** or press **Ctrl+Shift+V**. To reuse the same copy, select another target and paste again.
+
+The target keeps its name, optics and existing VI data. Its coverage and die count update in the matrix. Pasting leaves the recipe master unchanged. Select **End** and save the inspection to keep the changes.
+
+#### Master Sample Plan
+
+Each recipe has one master. Open the source test's **Sample Plan**, click **Store as Master Plan**, then **Finish**. Storing again replaces the master. Existing test plans stay independent.
+
+Open another test in the same recipe and click **Load Master Plan**. Review the wafer map and click **Finish** to keep the copy or **Cancel** to discard the changes. **Load Master Plan** is disabled until a master exists. The target test keeps its existing VI data. Save the inspection to retain the master across sessions.
+
+#### Inspection Grid
+
+For reticle-to-reticle inspection, typically select all die first. Under **Master Sample Plan** at the lower right, set **Grid Pitch** to the number of die columns in each reticle. The default of **1** uses die-to-die spacing and disables both shift buttons.
+
+At a pitch of **3**, for example, dashed lines mark every third die column. Click **Left** or **Right** to move the boundaries one column at a time. Three shifts in the same direction return to the original position. Grid changes preserve die selections and thresholds. Use **Undo** or **Redo** to review changes, then click **Finish** to keep the grid with the plan.
+
+#### Secondary threshold at the wafer edge
+
+In **Full Die**, select **Secondary Threshold**, then click **Edge Dies**. The first and last valid die of each row turn yellow with the default colors. A row with one valid die is counted once. Gaps within a row do not create more edges. Existing interior assignments stay unchanged. Selecting **Primary Threshold** again changes the button previews only. Click **Edge Dies** again to apply Primary to the edges, or **Undo** to restore the previous assignments.
+
+#### Inside and outside dies
+
+Set **Distance from edge** in microns or as a percentage of the wafer radius. On a 300 mm wafer, 3% equals 4,500 µm. The dotted circle moves to the specified distance from the rim. Adjusting this reference leaves the current assignments and inspection area unchanged.
+
+Choose **Secondary Threshold** and then **Outside Dies** to mark the outer band yellow. Choose **Primary Threshold** and then **Inside Dies** for the center. A die fully within the circle counts as inside, including a die just touching the line from within. A die extending across the line counts as outside.
+
+With the same mode selected, switch between **Entire Wafer**, **Edge Dies**, **Outside Dies**, **Inside Dies** and **Apply Mode to Die Rows** to replace the current selection. A blue outline shows the new selection even when the threshold color stays the same. Switching back to an annular option restores earlier settings outside its selection. Changing mode or editing individual dies keeps the current assignments and starts a separate edit. Use **Undo** and **Redo** to step through the changes.
+
+Set the wafer exclusion boundary in **Wafer Map > Edit Map**. For Partial or Inner Die, adjust **Die edge exclusion boundary** at the top of Sample Plan. Set **Coverage %** in the Tests grid.
+
+### Algorithm parameters and sensitivity
+
+Click **Setup > Tests > Sensitivity Setup > Sensitivity** to open **Sensitivity Parameters**. The main window stays on the current page with your edits intact. Move or minimize the dialog to continue working in the main window. Clicking **Sensitivity** again for the same test brings its dialog back to the front.
+
+Each dialog edits the test named in its title, even if you select another test in the main window. Click **OK** to apply the changes to that test. **Cancel**, **Esc**, or closing the dialog discards the draft, including changes saved in child dialogs. Files saved separately are unaffected.
+
+1. Select **1 (Left)**, **2 (Right)** or **3 (Center)**. Choose an algorithm in **Algo**. In **Region Data**, change the numeric values and check **Run Algo** for each region to inspect. **Run Algorithm** sets all regions on the current channel. A partial check indicates different settings across regions.
+2. Select a region in the grid and click **Edit Parameters**. In **Algo Parameters**, switch regions using the top buttons. Set **Seg0** and **Seg1** values for each channel, toggle **RunAlgo**, and adjust **GAP** per channel. Expand or collapse a group by clicking its heading. The **SDI / Filters** tab provides the other algorithms and filter settings.
+3. Select **CF2** or click **...** next to it. In **ChannelFusion2**, check the combinations to run, edit the thresholds for CF2_12, CF2_13, CF2_23 and CF2_123, and set each channel's Seg0 noise. **Save** applies these settings to the selected region. **Channel Fusion** on the main screen shows thresholds by region.
+4. Click **Save** in Algo Parameters and **OK** in Sensitivity Parameters to apply the test changes. **Cancel** discards changes in the current dialog. Use **Load Parameters**, **Save Parameters** or **Delete Parameters** for a separate `.sens` file containing the sensitivity and filter settings.
+
+Advanced setup requires PUMA Applications training. Fully re-optimize detection after changing preprocessing. **Histogram Remap** starts enabled for the whole wafer. **Projection Remap** is available for Logic regions in the main dialog and under **Advanced Algorithm Parameters**. Each channel starts with L₀ of 1450, K of 1 and Preconvolver set to None. Variable Noise Control starts disabled.
+
+**HLAT** starts enabled. In **Region Data**, double-click a value in the row for the desired region. Each channel has its own **Threshold**, **Noise**, **Absmin**, **Gradient** and **Color**. New HLAT and Secondary HLAT settings start at 6.0, 1.0, 80, 0.2 and 0.2 respectively. Existing recipes retain their saved values. Enter finite, nonnegative numbers or use the spinner arrows. For segmented detections, use **Edit Parameters** to adjust the separate **Seg0** and **Seg1** values.
+
+**FAST** has one editable parameter per region on the selected channel. Select **FAST** in **Algo** and double-click **Threshold** to enter a value. New FAST and Secondary FAST thresholds start at 6.0. **PostFilter** is disabled while viewing FAST and retains its saved setting. Check **Run Algo** for individual regions or **Run Algorithm** for every region on the current channel. Repeat for the other channels you want to inspect, then click **OK**.
+
+**AutoSens** is intended for quiet layers. It has no user-adjustable threshold and can give poor results on noisy layers or layers with nuisance defects. Choose **AutoSens** in **Algo**, check **Run Algorithm** for the current channel, then use **Run Algo** in **Region Data** to select the regions to inspect. Repeat for the other channels. Click **OK** to apply the settings or **Cancel** to discard the draft.
+
+Choose **Production** (the default) for conservative detection or **Engineering** for more aggressive detection. The mode applies across the test. To illustrate the difference, the simulator uses its existing Dim category. Production omits dark candidates with a simulated signal below 80 from AutoSens results. Engineering includes them. Other enabled detectors can still report those candidates. This rule applies only to the simulator.
+
+**ArrayMode** assumes a stable noise floor. Use it in quiet regions with no visible pattern structure, such as Fourier-filtered arrays or bare areas. Select a channel and choose **ArrayMode** in **Algo**. In **Region Data**, double-click **Threshold**, **Noise** or **Absmin** to edit that region. New settings start at 6.0, 0.5 and 40 respectively. Check **Run Algo** only for suitable regions. ArrayMode can run alongside other detectors. **Dark Defect Factor** is unavailable while viewing ArrayMode. With **Enhanced Secondary Die** enabled, choose **Secondary ArrayMode** to edit independent values for secondary die.
+
+**Wafer Scale Profile (WSP)** detects broad intensity changes that can span several die. Select a channel, choose **Wafer Scale Profile** in **Algo** and check **Run Algorithm**. In **Region Data**, adjust **Mean Threshold** and **Max Threshold** for each region and clear **Run Algo** for regions to skip. Both thresholds start at 4095. Click **OK** to save. WSP can run alongside HLAT, FAST or AutoSens and can also be combined with ArrayMode, channel fusion and GAP Max Threshold.
+
+WSP reports a candidate only when the raw regional mean exceeds **Mean Threshold** and the raw pixel intensity exceeds **Max Threshold**. Equality at either limit gives no WSP detection. The simulator scales channel samples from the wafer photo or simulated image to 0–4095. Lower both defaults to allow detections. The mean covers the region's care areas on the current die, or the wafer for wafer-based care areas. With no region mask the simulator uses the full image. Imported candidates need both `raw_mean_intensity` and `raw_intensity` when no image is available.
+
+**Secondary die** are assigned by selecting **Secondary Threshold** in the test's Sample Plan. With **Enhanced Secondary Die** off, the simulator multiplies the primary channel or segment threshold by **Secondary Die Factor**. For example, a primary threshold of 6.0 and a factor of 1.5 give a secondary threshold of 9.0. The noise settings stay unchanged.
+
+1. Tune **HLAT** for the primary die. Check **Enhanced Secondary Die**. The factor box shows 0 and is disabled while independent settings are in use.
+2. Select **Secondary HLAT** in **Algo**. Set the five values for each region in **Region Data**. Check **Run Algo** for specific regions or **Run Algorithm** for all regions on the current channel. Repeat for each channel to inspect.
+3. Click **OK** to apply the draft or **Cancel** to discard it. Turning off **Enhanced Secondary Die** restores the previous factor and clears the secondary run selections. The independent numeric values remain available the next time you enable the option.
+
+Enabling HLAT, FAST or AutoSens in the region overview clears the other two across the test. Check every region after switching. Other algorithms can run alongside it by region. CF2 combines channel signals and CF3 combines signal-to-noise ratios. Select at least one fusion flavor before enabling channel fusion.
+
+The simulator records the WIN collection selection and enabled CF2 combinations. It does not collect hardware WIN images or compute fused pixel signals. The e-Fence tabs are unavailable.
+
+**Decoupled Channel Fusion** lets you tune HLAT fusion separately from the individual detectors.
+
+1. In **Sensitivity Parameters**, open **Channel Fusion** and select **HLAT**. Enable **Enhanced Secondary Die** to configure **Secondary HLAT** independently.
+2. Set **Threshold** and **Noise** in **Region Data**. Use **Run Algo** for each region or **Run Algorithm** for all regions. These switches control fusion independently of the three detector tabs.
+3. Check **Decouple Channel Fusion** and click **Advanced Parameters > Algorithm**. Expand **HLAT** or **Secondary HLAT**, select the **DecoupledCFHLATRecipe** for the channel, then choose **REGION_PARAM_INFO** for the region. Double-click a value to edit **MinDiff** (Absmin), **Gradient**, **Noise**, **Color** or **PostFilter**.
+4. Use **HLAT_CF_Recipe > REGION_PARAM_INFO** for the separate fusion **MinDiff**. Its **RunAlgo**, **Threshold** and **Noise** also appear in the Channel Fusion grid. Click **OK** in both windows to apply. **Save XML** and **Load XML** exchange the simulator's HLAT and fusion tree values for matching region names. General settings are on the **General** tab.
+
+After a simulated run with decoupling enabled, the default Review Defect Grid shows the fusion MinDiff under **HLATCFAbsmin**. The **HLATCF_CH1_** and **HLATCF_CH2_** columns show the configured Noise, Absmin, Gradient and Color for each defect's region and threshold mode. The simulator reports recipe settings here. It does not measure per-defect hardware noise or reproduce the optical fusion algorithm.
+
+**GAP** groups two independent settings. Select a detector tab and choose **GAP** in **Algo**. In **Region Data**, double-click **Max Threshold** or **Local Noise** for a region. Each channel has its own values, shared across segments. **Run Algorithm** is disabled. To enable or disable either feature, select the region and click **Edit Parameters**. Check the corresponding rows under **GAP**, click **Save**, then **OK**. Editing values alone preserves the existing switches.
+
+- **Max Threshold** starts at 1500. It retains large events when the absolute intensity difference reaches or exceeds the limit, even when local noise suppresses the primary detection. The simulator uses `signal` if `intensity_difference` is unavailable. Enable HLAT, FAST, ArrayMode or WSP in the same region.
+- **Local Noise** starts at 0.01. The filter suppresses HLAT, FAST and CF2 detections above this limit. The simulator uses a supplied `local_noise` measurement when available. For simulated scans it estimates local variation from the standard deviation of the surrounding pixels in a 3 × 3 channel image patch, divided by 255. The candidate pixel is excluded. Without a measurement or image the filter leaves that candidate unchanged. This estimate is specific to the simulator.
+
 ### Single Die Inspection
 
 1. Load and align a patterned wafer. Match the stage to the current test orientation and open **Set Up > Tests > Sensitivity Setup > Single Die Inspection**.
@@ -56,16 +196,26 @@ The PUMA-DEMO-300 simulator takes the three channel inputs from the RGB planes o
 
 ### SDI algorithm parameters
 
-1. Open **Sensitivity Setup > Sensitivity > Algorithm Parameters**. Use **Select Region** to choose a sensitivity region. **All Regions** applies edits to every region. A partially checked switch indicates that regions differ.
+1. Open **Sensitivity Setup > Sensitivity > Edit Parameters > SDI / Filters**. Use **Select Region** to choose a sensitivity region. **All Regions** applies edits to every region. A partially checked switch indicates that regions differ.
 2. Under **Single Die Inspection**, check **Run SDI** for individual channels and **Run CF SDI** for channel fusion. These switches toggle all segments in their respective tables. Use the separate **Secondary Single Die Inspection** switches if needed.
 3. Edit **Threshold** and select the segments to **Run** or **Enable**. Each enabled algorithm needs at least one active segment. **Segment Mask** selects the mask shared by both segments of the corresponding fusion pair or triplet.
-4. Click **OK** to apply the changes or **Cancel** to discard them.
+4. Click **Save** and then **OK** to apply the changes or **Cancel** to discard them.
 
 ### Enable SDI in Test Summary
 
 1. In **Setup > Tests**, find **Run Single Die Inspection** between **Optics Name** and **Focus Offset**. After you finish SDI measurement, the grid focuses this row in the current test column.
 2. Check the box for each test that should run SDI. Measuring cell size and configuring **Run SDI** or **Run CF SDI** leave this test switch unchanged. Clearing it retains the measurements and algorithm settings.
 3. If cell size is missing, complete **Measure Cell Size** in **Sensitivity Setup > Single Die Inspection**. Choose **End** to leave Sensitivity Setup, then **End** in Tests and **File > Save Inspection** to keep the settings.
+
+### Move SDI images to another simulator
+
+1. After **Measure Cell Size**, choose **Finish**, leave Tests and save the inspection. Each measured image box has its own folder containing **Ch1.png**, **Ch2.png** and **Ch3.png**. Re-grabbing creates a new folder on save. Existing recipe copies keep their original images.
+2. In **Select Inspection**, select the recipe and click **Open selected recipe path**. Double-click each **SdiImages-1**, **SdiImages-2** and subsequent shortcut. Copy the entire target folder with its original name. The shortcuts alone do not contain images.
+3. Place the folders directly under **%LOCALAPPDATA%\Puma9980UI\Images** on the destination simulator. For a custom recipe store, use **Images** next to **recipes.json**.
+4. If the simulator recipe is absent on the destination, copy **recipe.json** from the source recipe folder. Choose **Recipe Generation > Import Recipe > Browse recipe.json...** and select the file. This importer reads simulator JSON. Native equipment XML and proprietary image formats require conversion.
+5. Reopen the recipe and return to **Sensitivity Setup > Single Die Inspection** with the simulated patterned wafer loaded and aligned. A missing or unreadable channel makes the box unavailable. Hover over the preview to see the expected folder. Restore the complete folder and reopen the recipe.
+
+Older simulator recipes with only measurement coordinates use the original simulator crop on first save. Once an image folder is referenced, the viewer uses its saved pixels for the original, processed and graph views.
 
 ### Define Don't Care Areas
 

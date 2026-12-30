@@ -71,10 +71,22 @@ class CellAnalysis:
         return result
 
 
-def analyze_box(state, box):
+def analyze_box(state, box, images=None):
     rect = pixel_box(box)
-    return [CellAnalysis(channel_image(state, rect, ch), rect, state["die_size_um"])
-            for ch in (1, 2, 3)]
+    if images is None:
+        images = (channel_image(state, rect, ch) for ch in (1, 2, 3))
+    return [CellAnalysis(image, rect, state["die_size_um"]) for image in images]
+
+
+def box_results(record, count):
+    results = list(record.get("box_results") or [])[:count]
+    fields = ("feature_scores", "feature_score", "cell_pitch_x", "cell_pitch_y",
+              "axis", "detected_pattern_type")
+    if (not results and not record.get("needs_regrab") and record.get("feature_score") is not None
+            and all(k in record for k in fields)):
+        # Before multi-box support, only the first measurement was stored.
+        results.append({k: record[k] for k in fields})
+    return results + [None]*(count-len(results))
 
 
 def measure_sdi_record(record, images):

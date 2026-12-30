@@ -16,9 +16,11 @@ from uuid import uuid4
 from ...machine_profile import COPY_FILL_MIN_GAP_UM, UI_VERSION, collection_optics, die_size_error, scan_error, scan_reference
 from ..die_grid import (
     InspectionGrid, care_rectangles, excluded_group, inside_care_area, inspection_geometry,
-    inspection_group_masks, inspection_layout, wafer_layers_coverage,
+    inspection_group_masks, inspection_layout, region_type, wafer_layers_coverage,
 )
 from ..reticle import reticle_indices
+from ..swath_coverage import SwathSchedule
+from ..wafer_scale_profile import WSP_DEFAULTS, intensity_sampler, wsp_detected
 from ..klarf_output import ORIENTATIONS, orientation_degrees
 from ..nanopoint_tuning import update_reported_counts
 from ..nanopoint_design import nanopoint_care_issue
@@ -416,7 +418,7 @@ _SUMMARY_GRID = 31
 _SUMMARY_DIE_SCALE = 0.90
 
 
-def _summary_die_cells(plan) -> dict:
+def _summary_die_cells(plan, *, reportable=False) -> dict:
     """Inspected die centers, using the same grid as the run wafer map."""
     from ..inspection_tests.sample_plan import edge_boundary_fraction, normalized_sample_plan
 
@@ -431,7 +433,8 @@ def _summary_die_cells(plan) -> dict:
             if math.hypot(column - center, row - center) > center - 0.35:
                 continue
             key = f"{int(column - _SUMMARY_GRID // 2)},{int(row - _SUMMARY_GRID // 2)}"
-            if overrides.get(key, "Primary Threshold") == "Do Not Inspect":
+            mode = overrides.get(key, "Primary Threshold")
+            if mode == "Do Not Inspect" or (reportable and mode == "Do Not Report"):
                 continue
             if boundary is not None and math.hypot(column - center, row - center) / center + half_cell >= boundary:
                 continue
@@ -441,7 +444,7 @@ def _summary_die_cells(plan) -> dict:
     return cells
 
 
-def _summary_cells_for_tests(recipe: dict, test_names: list[str]) -> dict:
+def _summary_cells_for_tests(recipe: dict, test_names: list[str], *, reportable=False) -> dict:
     tests = [
         test for test in (recipe or {}).get("tests") or []
         if isinstance(test, dict)
@@ -452,7 +455,7 @@ def _summary_cells_for_tests(recipe: dict, test_names: list[str]) -> dict:
         chosen = tests or [{}]
     cells = {}
     for test in chosen:
-        cells.update(_summary_die_cells(test.get("sample_plan")))
+        cells.update(_summary_die_cells(test.get("sample_plan"), reportable=reportable))
     return cells
 
 
@@ -542,12 +545,14 @@ def lot_wafer_statistics(defects, tests, recipe=None, *, minimum_y=None) -> dict
         cells = {}
         for grid in grids.values():
             for cell in grid.cells(inspected=True):
-                cells[cell] = max(cells.get(cell, 0), grid.area_um2(*cell))
+                area_um2 = 0 if grid.mode(*cell) == "Do Not Report" else grid.area_um2(*cell)
+                cells[cell] = max(cells.get(cell, 0), area_um2)
         area = sum(cells.values()) / 1e8
     else:
         grids = {}
         cells = _summary_cells_for_tests(recipe or {}, names)
-        area = len(cells) * _die_area_cm2(recipe or {})
+        reportable = _summary_cells_for_tests(recipe or {}, names, reportable=True)
+        area = len(reportable) * _die_area_cm2(recipe or {})
     counted = []
     for defect in defects or []:
         if not isinstance(defect, dict):
@@ -1788,9 +1793,13 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
         errors.append("Define Inner Die in Wafer Map before using Inner Die KLARF output.")
     for test in _selected_test_states(recipe, selected):
         plan = test.get("sample_plan") or {}
+        grid = InspectionGrid(plan, inspection_layout(recipe_for_test(recipe, test)))
+        if test.get("mode") == "Random" and (recipe.get("wafer_properties") or {}).get("type") != "Blank":
+            issue, _ = grid.random_row_issues()
+            if issue:
+                errors.append(f"{test.get('name', 'Test')}: {issue}")
         if plan.get("inspection_type") not in ("Partial Die", "Inner Die"):
             continue
-        grid = InspectionGrid(plan, inspection_layout(recipe_for_test(recipe, test)))
         if plan["inspection_type"] == "Inner Die":
             if not grid.inner or not grid.defined:
                 errors.append("Define Die Values and Inner Die in Wafer Map before running Inner Die inspection.")
@@ -1824,7 +1833,8 @@ def validate_run_setup(setup: dict, recipe: dict) -> list[str]:
     return errors
 
 
-def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *, test_layouts=None):
+def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *, test_layouts=None,
+                       include_unreported=False):
     """Apply per-die sample modes and simulated swath coverage before reporting."""
     test_states = {test.get("name", "Test 1"): test for test in tests}
     layouts = {name: (test_layouts or {}).get(name, wafer_map or {}) for name in test_states}
@@ -1836,23 +1846,13 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
         care = test.get("care_areas") or {}
         groups = [g for g in care.get("groups") or [] if not g.get("npi_template")]
         rectangles[name] = care_rectangles({"care_areas": dict(care, groups=groups)}, apply_border=True)
-    reticle_heights = {
-        name: max(1, int(layout.get("reticle_size_height") or layout.get("reticle_height") or 1))
-        for name, layout in layouts.items()
-    }
+    schedules = {name: SwathSchedule(test, layouts[name], grids[name]) for name, test in test_states.items()}
     report = {}
     kept = []
-    swaths = {}
     for defect in defects:
-        if defect.get("swath") not in (None, ""):
-            swaths.setdefault(defect.get("test", "Test 1"), set()).add(defect["swath"])
-    sampled_swaths = {}
-    for name, ids in swaths.items():
-        state = test_states.get(name, {})
-        percent = float((state.get("sample_plan") or {}).get("coverage", state.get("coverage", 100)))
-        count = min(len(ids), max(0, round(len(ids) * percent / 100)))
-        ordered = sorted(ids, key=str)
-        sampled_swaths[name] = {ordered[i * len(ids) // count] for i in range(count)}
+        schedule = schedules.get(defect.get("test", "Test 1"))
+        if schedule is not None:
+            schedule.observe(defect)
     for defect in defects:
         test_name = defect.get("test", "Test 1")
         test = test_states.get(test_name, {})
@@ -1881,19 +1881,9 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
                 _, _, u, v = grid.recipe_position(float(defect["x"]), float(defect["y"]))
                 if not inside_care_area(u, v, ([], bounds[1])):
                     mode = "Do Not Inspect"
-        coverage = float(plan.get("coverage", test.get("coverage", 100.0)))
-        basis = plan.get("coverage_basis", "Die Based")
-        die_x = int(defect.get("die_x", 0))
-        die_y = int(defect.get("die_y", 0))
-        row_phase = die_y if basis == "Die Based" else die_y // reticle_heights.get(test_name, 1)
-        if defect.get("swath") not in (None, ""):
-            covered = defect["swath"] in sampled_swaths[test_name]
-        else:
-            # Retain deterministic synthetic coverage for results without swath IDs.
-            phase_key = f"{die_x}:{die_y}:{int(defect.get('scan_defect_id', defect.get('id', 0)))}:{row_phase}"
-            phase = int(hashlib.sha256(phase_key.encode("ascii")).hexdigest()[:8], 16)
-            denominator = {100: 1, 50: 2, 25: 4, 12: 8, 12.5: 8}.get(coverage)
-            covered = phase % denominator == 0 if denominator else phase % 100 < coverage
+        schedule = schedules.get(test_name)
+        coverage = schedule.percent if schedule else 100
+        basis = schedule.basis if schedule else "Die Based"
         summary = report.setdefault(
             test_name,
             {
@@ -1913,16 +1903,18 @@ def apply_sample_plans(defects: list[dict], tests: list[dict], wafer_map=None, *
         if mode == "Do Not Inspect":
             summary["do_not_inspect"] += 1
             continue
-        if not covered:
+        if schedule and not schedule.includes(defect):
             summary["outside_swath_coverage"] += 1
             continue
         if mode == "Do Not Report":
             summary["do_not_report"] += 1
-            continue
+            if not include_unreported:
+                continue
+        else:
+            summary["reported_defects"] += 1
         defect["threshold_mode"] = (
             "Secondary" if mode == "Secondary Threshold" else "Primary"
         )
-        summary["reported_defects"] += 1
         kept.append(defect)
     return kept, report
 
@@ -1949,15 +1941,77 @@ def _assign_care_group(defect, masks, grid, wafer):
     return None
 
 
+def _dim_signal(defect):
+    return defect.get("polarity") == "Dark" and float(defect.get("signal", 0.0)) < 80
+
+
+def _detection_routes(defect, active, parameters, autosens_mode):
+    """Evaluate simulated candidates without suppressing independent detections."""
+    routes = [name for name in active if not name.startswith("GAP ")]
+    for name in ("Wafer Scale Profile", "Secondary Wafer Scale Profile"):
+        if name in routes and not wsp_detected(defect, parameters[name]):
+            routes.remove(name)
+    if "AutoSens" in routes:
+        # Use the simulator's Dim sizing category as a proxy for borderline detections.
+        defect["autosens_mode"] = autosens_mode
+        if autosens_mode == "Production" and defect.get("signal") is not None and _dim_signal(defect):
+            routes.remove("AutoSens")
+    if "GAP Local Noise Filter" in active:
+        limit = float(parameters.get("GAP Local Noise Filter", {}).get("Local Noise", 0.01))
+        defect["local_noise_threshold"] = limit
+        noise = defect.get("local_noise")
+        if noise is not None and float(noise) > limit:
+            routes = [name for name in routes
+                      if name.removeprefix("Secondary ") not in {"HLAT", "FAST", "CF2"}]
+    if "GAP Max Threshold" in active:
+        limit = float(parameters.get("GAP Max Threshold", {}).get("Max Threshold", 1500))
+        difference = defect.get("intensity_difference", defect.get("signal"))
+        if difference is not None and abs(float(difference)) >= limit:
+            routes.append("GAP Max Threshold")
+    return routes
+
+
+def _sensitivity_channel_enabled(settings, index, segment):
+    flags = settings.get("segment_run") or []
+    # Some legacy recipes only set Run, leaving every channel flag empty.
+    if index >= len(flags) or not any(any(row.values()) for row in flags):
+        return True
+    return flags[index].get(segment, flags[index].get("Sensitivity", True))
+
+
+def _hlat_fusion_parameters(defect, sensitivity, region, algorithm, settings, channel):
+    """Keep the fusion gate independent of each channel's MinDiff."""
+    fusion = dict(settings.get("fusion") or {})
+    if not sensitivity.get("decouple_channel_fusion"):
+        return fusion
+    key = "secondary_decoupled_cf" if algorithm == "Secondary HLAT" else "decoupled_cf"
+    channels = (sensitivity.get(key) or sensitivity.get("decoupled_cf") or {}).get(region) or []
+    # Old results used the candidate channel's MinDiff before a CF gate existed.
+    legacy = channels[channel - 1] if channel <= len(channels) else {}
+    defect["HLATCFAbsmin"] = float(fusion.get("MinDiff", legacy.get("MinDiff", 0)))
+    for i, values in enumerate(channels[:3], 1):
+        for name in ("Noise", "MinDiff", "Gradient", "Color"):
+            label = "Absmin" if name == "MinDiff" else name
+            defect[f"HLATCF_CH{i}_{label}"] = float(values.get(name, 0))
+    fusion["channels"] = deepcopy(channels)
+    return fusion
+
+
 def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_layouts=None):
-    """Attach configured detection algorithms and apply the process-noise filter."""
+    """Apply region and channel settings before the independent process-noise filter."""
     test_states = {test.get("name", "Test 1"): test for test in tests}
+    array_regions = {
+        name: {item["name"] for item in (test.get("care_areas") or {}).get("thresholds") or []
+               if item.get("name") and region_type(item) == "Array"}
+        for name, test in test_states.items()
+    }
     grids = {name: InspectionGrid(test.get("sample_plan") or {}, (test_layouts or {}).get(name))
              for name, test in test_states.items() if (test.get("care_areas") or {}).get("groups")}
     care_masks = {}
     for name in grids:
         care = test_states[name]["care_areas"]
         care_masks[name] = list(inspection_group_masks(care))
+    samplers = {}
     report = {}
     kept = []
     for defect in defects:
@@ -1981,35 +2035,90 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
         else:
             region_name = requested_region or "Default"
         region = regions.get(region_name) or {}
+        algorithms = region.get("algorithms") or {}
+        secondary = defect.get("threshold_mode") == "Secondary"
+        enhanced = sensitivity.get("enhanced_secondary_die")
+        if secondary and enhanced is None:
+            # Older recipes selected independent algorithms without a test-wide switch.
+            enhanced = any(name.startswith("Secondary ") and (cfg.get("run") or cfg.get("fusion_run"))
+                           for name, cfg in algorithms.items())
+        independent = secondary and bool(enhanced)
         active_algorithms = [
-            name
-            for name, settings in (region.get("algorithms") or {}).items()
-            if settings.get("run")
+            name for name, settings in algorithms.items()
+            if (settings.get("run") or settings.get("fusion_run"))
+            and (name.startswith("Secondary ") == independent or name.startswith("GAP "))
         ]
         if defect.get("npi_target_id"):
             active_algorithms = ["NanoPoint"]
-        elif not active_algorithms:
+        elif not algorithms and not independent:
             active_algorithms = ["HLAT"]
         defect["sensitivity_region"] = region_name
-        defect["detection_algorithms"] = active_algorithms
         defect["histogram_remap"] = bool(sensitivity.get("histogram_remap", True))
-        defect["projection_remap"] = bool(region.get("enable_remap", False))
+        defect["projection_remap"] = bool(region.get("enable_remap") and
+                                         region_name not in array_regions.get(test_name, ()))
         channel = max(1, min(3, int(defect.get("channel", 1))))
-        if sensitivity.get("decouple_channel_fusion") and any(
-            name in active_algorithms for name in ("HLAT", "Secondary HLAT")
-        ):
-            values = (
-                (sensitivity.get("decoupled_cf") or {}).get(region_name) or [{}, {}, {}]
-            )
-            channel_values = values[channel - 1] if channel - 1 < len(values) else {}
-            defect["HLATCFAbsmin"] = float(channel_values.get("MinDiff", 0.0))
-            for fusion_channel in range(1, 4):
-                settings = values[fusion_channel - 1] if fusion_channel - 1 < len(values) else {}
-                prefix = f"HLATCF_CH{fusion_channel}_"
-                defect[prefix + "Noise"] = float(settings.get("Noise", 0.0))
-                defect[prefix + "Absmin"] = float(settings.get("MinDiff", 0.0))
-                defect[prefix + "Gradient"] = float(settings.get("Gradient", 0.0))
-                defect[prefix + "Color"] = float(settings.get("Color", 0.0))
+        segment = str(defect.get("segment", defect.get("segment_id", "Sensitivity")))
+        if segment in ("0", "1"):
+            segment = "Seg" + segment
+        if segment not in ("Seg0", "Seg1"):
+            segment = "Sensitivity"
+        active_algorithms = [
+            name for name in active_algorithms
+            if algorithms.get(name, {}).get("fusion_run")
+            or _sensitivity_channel_enabled(algorithms.get(name, {}), channel - 1, segment)
+        ]
+        cib = sensitivity.get("cib") or []
+        if channel <= len(cib):
+            defect["cib"] = dict(cib[channel - 1])
+        if test_layouts and test_name in test_layouts and "x" in defect and "y" in defect:
+            sample_noise = "GAP Local Noise Filter" in active_algorithms and "local_noise" not in defect
+            sample_wsp = (("Wafer Scale Profile" in active_algorithms or "Secondary Wafer Scale Profile" in active_algorithms)
+                          and not defect.keys() & {"raw_mean_intensity", "raw_intensity",
+                                                   "region_raw_mean", "pixel_raw_intensity"})
+            if sample_noise or sample_wsp:
+                if test_name not in samplers:
+                    layout = test_layouts[test_name]
+                    grid = grids.get(test_name) or InspectionGrid(test.get("sample_plan") or {}, layout)
+                    samplers[test_name] = intensity_sampler(test, layout, grid, care_masks.get(test_name, []))
+                samplers[test_name](defect, region_name, channel, wsp=sample_wsp, local_noise=sample_noise)
+        parameters = {}
+        for name in active_algorithms:
+            settings = algorithms.get(name) or {}
+            channels = settings.get("channels") or []
+            segments = settings.get("segments") or []
+            if (channel <= len(channels) and settings.get("run")
+                    and _sensitivity_channel_enabled(settings, channel - 1, segment)):
+                parameters[name] = dict(channels[channel - 1])
+                if channel <= len(segments) and not name.startswith("GAP "):
+                    parameters[name].update(segments[channel - 1].get(segment, {}))
+            base = name.removeprefix("Secondary ")
+            if base == "Wafer Scale Profile":
+                parameters[name] = {**WSP_DEFAULTS, **parameters.get(name, {})}
+            if base in ("CF2", "CF3"):
+                flavors = settings.get("flavors", (sensitivity.get("fusion_flavors") or {}).get(base, []))
+                parameters.setdefault(name, {})["flavors"] = {
+                    item["name"]: item["threshold"] for item in flavors if item.get("enabled")
+                }
+            if base == "HLAT" and (settings.get("fusion_run") or sensitivity.get("decouple_channel_fusion")):
+                fusion = _hlat_fusion_parameters(defect, sensitivity, region_name, name, settings, channel)
+                if settings.get("fusion_run"):
+                    parameters.setdefault(name, {})["fusion"] = fusion
+        if secondary and not independent and not defect.get("npi_target_id"):
+            # Scale the resolved channel/segment copy, never the primary recipe.
+            factor = float(sensitivity.get("secondary_die_factor", 1.0))
+            for i, name in enumerate(active_algorithms):
+                values = parameters.get(name, {})
+                if "Threshold" in values:
+                    values["Threshold"] = float(values["Threshold"]) * factor
+                if name == "HLAT" or "Secondary " + name in algorithms:
+                    label = "Secondary " + name
+                    active_algorithms[i] = label
+                    if name in parameters:
+                        parameters[label] = parameters.pop(name)
+        if parameters:
+            defect["detection_parameters"] = parameters
+        autosens_mode = sensitivity.get("autosens_mode", "Production")
+        defect["detection_algorithms"] = _detection_routes(defect, active_algorithms, parameters, autosens_mode)
         vnc = sensitivity.get("vnc") or {}
         if vnc.get("enabled") and region_name in (vnc.get("regions") or []):
             max_bw = list((vnc.get("max_bw") or {}).get(region_name) or [])
@@ -2017,13 +2126,13 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
             defect["vnc_max_bw"] = max_bw[channel - 1] if channel - 1 < len(max_bw) else None
 
         filters = sensitivity.get("defect_filters") or {}
-        filtered = False
+        filtered = not defect["detection_algorithms"]
         if filters.get("run_process_noise_filter"):
             side_ratio = round(0.5 + (int(defect.get("scan_defect_id", defect.get("id", 0))) % 10) / 5.0, 3)
             top_ratio = round(0.5 + (int(defect.get("scan_defect_id", defect.get("id", 0))) % 7) / 4.0, 3)
             defect["process_noise_side_ratio"] = side_ratio
             defect["process_noise_top_ratio"] = top_ratio
-            filtered = (
+            filtered = filtered or (
                 float(defect.get("signal", 0.0)) < float(filters.get("intensity", 0.0))
                 or side_ratio < float(filters.get("side_ratio", 0.0))
                 or top_ratio < float(filters.get("top_ratio", 0.0))
@@ -2035,13 +2144,14 @@ def apply_sensitivity_settings(defects: list[dict], tests: list[dict], *, test_l
                 "process_noise_filter": bool(filters.get("run_process_noise_filter")),
                 "filtered_defects": 0,
                 "histogram_remap": bool(sensitivity.get("histogram_remap", True)),
-                "autosens_mode": sensitivity.get("autosens_mode", "Production"),
+                "autosens_mode": autosens_mode,
                 "post_filter": sensitivity.get("post_filter", "None"),
                 "dark_defect_factor": float(sensitivity.get("dark_defect_factor", 1.0)),
                 "rta": deepcopy(sensitivity.get("runtime_alignment") or {}),
             },
         )
-        summary["regions"].setdefault(region_name, active_algorithms)
+        region_algorithms = summary["regions"].setdefault(region_name, [])
+        region_algorithms.extend(name for name in active_algorithms if name not in region_algorithms)
         if filtered:
             summary["filtered_defects"] += 1
             continue
@@ -2519,17 +2629,21 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     defects, classifier_execution, nef_filtered_count, feature_vector_file = _apply_inspection_classifiers(
         defects, selected_test_states
     )
-    defects, sensitivity_execution = apply_sensitivity_settings(
-        defects,
-        selected_test_states,
-        test_layouts=test_layouts,
-    )
     defects, sample_plan_execution = apply_sample_plans(
         defects,
         selected_test_states,
         layout,
         test_layouts=test_layouts,
+        include_unreported=True,
     )
+    defects, sensitivity_execution = apply_sensitivity_settings(
+        defects, selected_test_states, test_layouts=test_layouts,
+    )
+    defects = [d for d in defects if d["sample_plan_mode"] != "Do Not Report"]
+    for summary in sample_plan_execution.values():
+        summary["reported_defects"] = 0
+    for defect in defects:
+        sample_plan_execution[defect.get("test", "Test 1")]["reported_defects"] += 1
     if layout.get("photo_rect"):
         from ...photo_wafer import die_rect
         grid = InspectionGrid({}, layout)
@@ -2665,7 +2779,7 @@ def generate_inspection_result(recipe: dict, setup: dict, *, repeat_index=1, sta
     if sizing_enabled:
         for index, defect in enumerate(defects):
             raw_size = float(defect.get("size_um", 0.0))
-            if defect.get("polarity") == "Dark" and float(defect.get("signal", 0.0)) < 80:
+            if _dim_signal(defect):
                 group = "Dim"
             elif raw_size < 0.8:
                 group = "Small"

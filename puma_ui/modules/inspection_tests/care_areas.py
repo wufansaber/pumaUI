@@ -35,6 +35,7 @@ from ..wafer_alignment.dialogs import alignment_stage_step, install_alignment_mo
 from .sensitivity import SensitivityDialog, remap_sensitivity_region
 from ... import theme
 from ...machine_profile import COPY_FILL_MIN_GAP_UM
+from ...display_colors import display_colors
 from ...qt_compat import (
     QAbstractItemView,
     QAction,
@@ -3735,6 +3736,7 @@ class CareAreasDialog(QDialog):
         dialog = ThresholdDialog(
             self.state["thresholds"][row], self,
             region_names=[item["name"] for item in self.state["thresholds"]],
+            region_types={item["name"]: region_type(item) for item in self.state["thresholds"]},
             sensitivity_state=self.test_parameters.get("sensitivity"),
             segmentation_state=self.test_parameters.get("segmentation"),
             feature_vector_version=self.test_parameters["feature_vector_version"],
@@ -4771,7 +4773,7 @@ class CareAreaCanvas(QWidget):
                 anchor = self.grow_shrink_editor.measurement_anchor
             if anchor is not None:
                 x, y = map(round, self._to_view(*anchor))
-                painter.setPen(QPen(QColor("#143aff"), 2))
+                painter.setPen(QPen(QColor(display_colors(self, "Setup").get("Care Area Corner Mark", "#143aff")), 2))
                 painter.drawLine(x - 6, y, x + 6, y)
                 painter.drawLine(x, y - 6, x, y + 6)
             if self.tape_reading is not None:
@@ -4812,11 +4814,12 @@ class ThresholdDialog(SensitivityDialog):
 
     def __init__(
         self, threshold, parent=None, *, region_names=None, sensitivity_state=None,
-        segmentation_state=None, feature_vector_version="3.0A",
+        segmentation_state=None, feature_vector_version="3.0A", region_types=None,
     ):
         selected_name = threshold.get("name", "Threshold")
         super().__init__(
             sensitivity_state, region_names or [selected_name], parent,
+            region_types=region_types or {selected_name: region_type(threshold)},
             feature_vector_version=feature_vector_version,
             segmentation_state=segmentation_state,
         )
@@ -4837,6 +4840,7 @@ class ThresholdDialog(SensitivityDialog):
         self.region_type.addItem("Logic (Random, no Fourier filter)", "Logic")
         self.region_type.addItem("Array (Fourier-filtered)", "Array")
         self.region_type.setCurrentIndex(self.region_type.findData(region_type(threshold)))
+        self.region_type.currentIndexChanged.connect(lambda: self._region_type_changed(selected_name))
         self.region_type.setToolTip("Logic takes precedence over Array at overlapping Care Area borders.")
         layout.addWidget(QLabel("Region Type:"), 6, 0)
         layout.addWidget(self.region_type, 6, 1, 1, 3)
@@ -4866,6 +4870,13 @@ class ThresholdDialog(SensitivityDialog):
             layout.addWidget(check, 5, index + 1)
         self.details_tab = self.tabs.addTab(details, "Care Area Threshold")
         self.tabs.setCurrentIndex(1)
+
+    def _region_type_changed(self, name):
+        self.region_types[name] = self.region_type.currentData()
+        self.changed = True
+        self._enforce_remap_types()
+        self._sync_remap()
+        self._refresh_validation()
 
     def _finish(self):
         self._accept()

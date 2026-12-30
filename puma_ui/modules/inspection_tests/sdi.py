@@ -1,7 +1,9 @@
 """Single Die Inspection workspace for the current test."""
 from copy import deepcopy
 from math import isfinite
+from pathlib import Path
 
+from ...recipe_store import capture_paths, default_recipes_root
 from ...qt_compat import (
     QAbstractItemView, QCheckBox, QColor, QComboBox, QDialog, QDoubleSpinBox, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QIcon, QImage, QLabel, QMessageBox, QPainter, QPen, QPixmap,
@@ -14,9 +16,9 @@ from .care_areas import (care_area_command_icon, care_area_hand_icon, die_view_i
                          normalized_care_area_state, threshold_colors)
 from .measuring_tape import TapeLegend
 from .segment_map import SegmentMap, SegmentProfile, effective_channel, source_index
-from .segmentation_grab import MarkSitesTools, SiteCanvas, _toolbar
+from .segmentation_grab import MarkSitesTools, SiteCanvas, _encode_image, _toolbar, load_capture
 from .segmentation_view import SiteImageView, channel_tabs, region_masks, toolbar_action, zoom_controls
-from .sdi_analysis import analyze_box, channel_image, image_boxes, measure_sdi_record, pixel_box, summarize_boxes
+from .sdi_analysis import analyze_box, box_results, channel_image, image_boxes, measure_sdi_record, pixel_box, summarize_boxes
 from .sdi_boxes import BoxEditor
 
 
@@ -104,6 +106,8 @@ def peak_graph(analysis):
 
 
 class SDIPreview(SiteImageView):
+    missing_capture = False
+
     def __init__(self, state, slider=None):
         super().__init__(slider or QSlider(Qt.Horizontal))
         self.channel = 1
@@ -128,6 +132,11 @@ class SDIPreview(SiteImageView):
             return super().paintEvent(event)
         painter = QPainter(self)
         painter.drawTiledPixmap(self.rect(), self.checker)
+        if self.missing_capture:
+            painter.fillRect(self.rect(), QColor("#efede2"))
+            painter.drawText(self.rect().adjusted(6, 4, -6, -4), Qt.AlignCenter | Qt.TextWordWrap,
+                             "SDI images unavailable.\nCopy the image folder to Images and reopen the recipe. "
+                             "Hover for the folder path.")
         painter.end()
 
 
@@ -169,9 +178,10 @@ class ScoreHeader(QHeaderView):
 
 class SingleDieInspectionDialog(QDialog, MarkSitesTools):
     def __init__(self, state, care_groups, parent=None, *, care_state=None, regions=None,
-                 die_size_um=None, wafer_map=None, test_number=1):
+                 die_size_um=None, wafer_map=None, test_number=1, images_root=None):
         super().__init__(parent)
         self.setWindowTitle("Single Die Inspection")
+        self.images_root = Path(images_root) if images_root else default_recipes_root().parent / "Images"
         self.resize(1200, 700)
         self.result_state = deepcopy(state or {})
         self.groups = {g.get("name", f"CAG {i+1}"): g for i, g in enumerate(care_groups or [])}
@@ -481,15 +491,7 @@ class SingleDieInspectionDialog(QDialog, MarkSitesTools):
         self.progress.hide()
 
     def _box_results(self, name):
-        record = self.records[name]
-        count = len(self.boxes[name])
-        results = list(record.get("box_results") or [])[:count]
-        fields = ("feature_scores", "feature_score", "cell_pitch_x", "cell_pitch_y",
-                  "axis", "detected_pattern_type")
-        if not results and self._measured(record) and all(k in record for k in fields):
-            # Recipes created before multi-box support stored only the first measurement.
-            results.append({k: record[k] for k in fields})
-        return results + [None]*(count-len(results))
+        return box_results(self.records[name], len(self.boxes[name]))
 
     def _show_boxes(self):
         boxes = self.box_editor.drafts if self.editing else self.boxes
@@ -607,6 +609,7 @@ class SingleDieInspectionDialog(QDialog, MarkSitesTools):
 
     def _update_image_preview(self):
         view = self.preview
+        view.missing_capture = False
         view.channel = self.image_channel.currentIndex()+1
         view.image_mode = self.image_mode.currentText()
         graph = view.image_mode == "Graph with Peaks"
@@ -628,8 +631,20 @@ class SingleDieInspectionDialog(QDialog, MarkSitesTools):
             view.render_site(None, None, {})
             return
         box = self.boxes[name][index]
+        result = self._box_results(name)[index] or record
         if key not in self.cache:
-            self.cache[key] = analyze_box(self.state, box)
+            if "image_set" in result or "pending_images" in result:
+                originals = load_capture(result, self.images_root)
+                if not originals:
+                    paths = capture_paths(self.images_root, result.get("image_set"))
+                    view.missing_capture = True
+                    view.setToolTip(f"Expected Ch1.png, Ch2.png and Ch3.png in {paths[0].parent}"
+                                    if paths else "Invalid SDI capture. Use Re-Grab Images.")
+                    view.render_site(None, None, {})
+                    return
+                self.cache[key] = analyze_box(self.state, box, originals)
+            else:
+                self.cache[key] = analyze_box(self.state, box)
         images = self.cache[key]
         target = view.channel-1
         analysis = images[target]
@@ -640,7 +655,6 @@ class SingleDieInspectionDialog(QDialog, MarkSitesTools):
             return
         image = analysis.image
         if view.image_mode == "Processed Image":
-            result = self._box_results(name)[index] or record
             image = analysis.processed(result.get("axis", int(result.get("detected_pattern_type") == "Vertical")))
             if image is None:
                 view.setToolTip("No repeat peak detected. Try another image box or pattern type.")
@@ -681,6 +695,7 @@ class SingleDieInspectionDialog(QDialog, MarkSitesTools):
             self.cache[name, index] = images
             result = dict(pattern_type=self.records[name].get("pattern_type", "Auto"))
             measure_sdi_record(result, images)
+            result["pending_images"] = [_encode_image(analysis.image) for analysis in images]
             pending[name][index] = result
             self.progress.setValue(round(100*step/len(targets)))
         for name in dict.fromkeys(n for n, _ in targets):

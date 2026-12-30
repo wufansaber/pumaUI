@@ -7,6 +7,7 @@ from ...machine_profile import DEFAULT_SCAN_LINE, SCAN_LINES, scan_line
 from ..optics import PIXEL_SIZES
 from ..klarf_output import ORIENTATIONS, orientation_degrees
 from ..image_display.dialog import AdvancedOpticsDialog, ImageDisplayWindow, SIMULATED_ALIGNMENT_IMAGES
+from ...display_colors import display_colors
 from ...qt_compat import (
     QCheckBox,
     QColor,
@@ -1919,13 +1920,13 @@ class AlignmentSiteImageView(QWidget):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing, False)
-            painter.fillRect(self.rect(), QColor("#2f6b5c"))
+            painter.fillRect(self.rect(), QColor(display_colors(self, "Alignment").get("Image Background", "#2f6b5c")))
             width = max(self.width(), 1)
             height = max(self.height(), 1)
             if getattr(self, "photo_rect", None):
                 from ...photo_wafer import photo
                 painter.drawImage(self.rect(), photo().copy(*self.photo_rect))
-                painter.setPen(QPen(QColor("#d51010"), 1))
+                painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Crosshair", "#d51010")), 1))
                 painter.drawLine(width//2, 0, width//2, height)
                 painter.drawLine(0, height//2, width, height//2)
                 return
@@ -1937,7 +1938,7 @@ class AlignmentSiteImageView(QWidget):
                 painter.drawPoint(x, y)
             cross_x = int(width * 0.47)
             cross_y = int(height * 0.56)
-            painter.setPen(QPen(QColor("#d51010"), 2))
+            painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Crosshair", "#d51010")), 2))
             painter.drawLine(cross_x, 2, cross_x, int(height * 0.70))
             painter.drawLine(2, cross_y, int(width * 0.70), cross_y)
             pad_left = int(width * 0.64)
@@ -3373,7 +3374,7 @@ class AlignmentSiteCanvas(QWidget):
 
             box_left, box_top, box_width, box_height = self._alignment_box_rect()
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#2f4bff"), 1))
+            painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Die Grid", "#2f4bff")), 1))
             painter.drawRect(box_left, box_top, box_width, box_height)
 
             def draw_square(stage_point, color: str):
@@ -3389,13 +3390,13 @@ class AlignmentSiteCanvas(QWidget):
 
             for index, (x_value, y_value) in enumerate(self.marked_sites, start=1):
                 x_screen, y_screen = self._screen_from_stage(x_value, y_value)
-                painter.setPen(QPen(QColor("#20b64a"), 2))
+                painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Site Marker", "#20b64a")), 2))
                 painter.drawLine(x_screen - 9, y_screen, x_screen + 9, y_screen)
                 painter.drawLine(x_screen, y_screen - 9, x_screen, y_screen + 9)
                 painter.drawText(x_screen + 7, y_screen - 7, str(index))
 
             x_screen, y_screen = self._screen_from_stage(*self.stage_position)
-            painter.setPen(QPen(QColor("#ff2d2d"), 1))
+            painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Crosshair", "#ff2d2d")), 1))
             painter.drawLine(x_screen - 12, y_screen, x_screen + 12, y_screen)
             painter.drawLine(x_screen, y_screen - 12, x_screen, y_screen + 12)
         finally:
@@ -3715,7 +3716,7 @@ class LowMagDieCornerCanvas(QWidget):
             x_value, y_value = self.crosshair_position
             x_value = max(image_rect.left(), min(image_rect.right(), x_value))
             y_value = max(image_rect.top(), min(image_rect.bottom(), y_value))
-            painter.setPen(QPen(QColor("#00e060"), 2))
+            painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Crosshair", "#00e060")), 2))
             painter.drawLine(int(x_value) - 55, int(y_value), int(x_value) + 55, int(y_value))
             painter.drawLine(int(x_value), int(y_value) - 55, int(x_value), int(y_value) + 55)
         finally:
@@ -4471,7 +4472,7 @@ class DieCornerSelectionView(QWidget):
             self._draw_wafer_center_mark(painter, center_x, center_y)
             box_left, box_top, box_width, box_height = self.alignment_box(center_x, center_y, side)
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#2f4bff"), 1))
+            painter.setPen(QPen(QColor(display_colors(self, "Alignment").get("Die Grid", "#2f4bff")), 1))
             painter.drawRect(box_left, box_top, box_width, box_height)
 
             cursor_x, cursor_y = self.cursor_point(center_x, center_y, side)

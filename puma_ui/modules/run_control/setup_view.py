@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from math import hypot
 
+from ...display_colors import display_colors
 from ...qt_compat import (
     QAbstractItemView,
     QColor,
@@ -28,7 +29,9 @@ from ...qt_compat import (
 )
 from ...widgets import ClassicButton, SubmenuButtonRow
 from ..die_grid import InspectionGrid
-from ..inspection_tests.sample_plan import edge_boundary_fraction, normalized_sample_plan, paint_sample_grid
+from ..inspection_tests.sample_plan import (
+    edge_boundary_fraction, normalized_sample_plan, paint_inspection_grid, paint_sample_grid,
+)
 from .models import default_slot_wafer_id
 
 
@@ -51,6 +54,7 @@ class SetupRunWaferCanvas(QWidget):
         self.inspection_grid = None
         self._fiducial = (180, "notch")
         self._scan_swath = 0
+        self._scan_abort = False
         self._scan_defects = []
         self._snapped_key = None
         self._snapped_points = []
@@ -98,7 +102,7 @@ class SetupRunWaferCanvas(QWidget):
         self._cached_size = (0, 0)
         self.update()
 
-    def set_scan(self, swath, defects=None):
+    def set_scan(self, swath, defects=None, *, aborting=False):
         """Show the current swath line and defects already passed by the scan."""
         try:
             swath = int(swath or 0)
@@ -110,8 +114,9 @@ class SetupRunWaferCanvas(QWidget):
                 points.append((float(point[0]), float(point[1])))
             except (TypeError, ValueError, IndexError):
                 continue
-        if swath == self._scan_swath and points == self._scan_defects:
+        if swath == self._scan_swath and points == self._scan_defects and self._scan_abort == aborting:
             return
+        self._scan_abort = aborting
         if points != self._scan_defects:
             self._snapped_key = None
         self._scan_swath = swath
@@ -123,7 +128,8 @@ class SetupRunWaferCanvas(QWidget):
         super().resizeEvent(event)
 
     def paintEvent(self, event):  # noqa: N802 - Qt override
-        size = (self.width(), self.height())
+        colors = display_colors(self, "Run")
+        size = (self.width(), self.height(), tuple(colors.items()), self._scan_swath if "Completed Die" in colors else 0)
         if self._cached_size != size or self._cache.isNull():
             self._cache = QPixmap(max(1, self.width()), max(1, self.height()))
             self._paint_map(QPainter(self._cache))
@@ -144,6 +150,7 @@ class SetupRunWaferCanvas(QWidget):
 
     def _draw_map(self, painter):
         plan = self.sample_plan
+        colors = display_colors(self, "Run")
         background = QColor(self.WAFER_BG)
         painter.fillRect(self.rect(), background)
         side = min(self.width(), self.height()) - 26
@@ -155,7 +162,13 @@ class SetupRunWaferCanvas(QWidget):
         painter.drawEllipse(int(x0), int(y0), int(side), int(side))
         painter.setRenderHint(QPainter.Antialiasing, False)
         if self.inspection_grid is not None:
-            paint_sample_grid(painter, self.inspection_grid, x0, y0, side, run=True)
+            paint_sample_grid(painter, self.inspection_grid, x0, y0, side, run=True, palette=colors)
+            if "Completed Die" in colors and self._scan_swath > 1:
+                painter.save()
+                painter.setClipRect(int(x0), int(y0), int(side), int(side * (self._scan_swath - 1) / self.GRID))
+                paint_sample_grid(painter, self.inspection_grid, x0, y0, side, run=True,
+                                  palette={"Valid Die": colors["Completed Die"]})
+                painter.restore()
             self._paint_fiducial(painter, x0, y0, side, background)
             return
         die_side = side * self.DIE_SCALE
@@ -171,7 +184,8 @@ class SetupRunWaferCanvas(QWidget):
             for column in range(self.GRID):
                 if hypot(column - center, row - center) > center - 0.35:
                     continue
-                painter.setBrush(QColor(self.DIE_COLOR))
+                feature = "Completed Die" if "Completed Die" in colors and row + 1 < self._scan_swath else "Valid Die"
+                painter.setBrush(QColor(colors.get(feature, self.DIE_COLOR)))
                 painter.setPen(QPen(QColor("#ffffff"), 1))
                 painter.drawRect(
                     int(die_x0 + column * cell),
@@ -179,6 +193,7 @@ class SetupRunWaferCanvas(QWidget):
                     max(1, int(cell - 1)),
                     max(1, int(cell - 1)),
                 )
+        paint_inspection_grid(painter, plan, die_x0, cell, self.GRID, y0, side)
         painter.restore()
         if plan.get("edge_exclusion_enabled"):
             fraction = edge_boundary_fraction(plan)
@@ -190,13 +205,6 @@ class SetupRunWaferCanvas(QWidget):
                 int(side * fraction),
                 int(side * fraction),
             )
-        pitch = max(1, int(plan.get("grid_pitch") or 1))
-        offset = int(plan.get("grid_offset") or 0) % pitch
-        if pitch > 1:
-            painter.setPen(QPen(QColor("#202020"), 2, Qt.DashLine))
-            for index in range(offset, self.GRID, pitch):
-                coordinate = int(die_x0 + index * cell)
-                painter.drawLine(coordinate, int(y0), coordinate, int(y0 + side))
         painter.setRenderHint(QPainter.Antialiasing, True)
         self._paint_fiducial(painter, x0, y0, side, background)
 
@@ -248,7 +256,8 @@ class SetupRunWaferCanvas(QWidget):
         half_sq = radius * radius - offset * offset
         if half_sq > 0:
             half = half_sq ** 0.5
-            painter.setPen(QPen(QColor("#2f9a32"), 3))
+            feature = "Aborted Die" if self._scan_abort else "Current Die"
+            painter.setPen(QPen(QColor(display_colors(self, "Run").get(feature, "#2f9a32")), 3))
             painter.drawLine(int(center_x - half), int(line_y), int(center_x + half), int(line_y))
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor("#1a4fbe"))

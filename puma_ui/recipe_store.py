@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .machine_profile import UI_VERSION
 from .config import DEFAULT_OPERATOR
+from .modules.master_sample_plan import recipe_master
 
 
 SCHEMA_VERSION = 4
@@ -53,6 +54,15 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def klarf_directory(store=None) -> Path:
+    """Use the tool's configured Usr/KlarfDir or its simulator equivalent."""
+    configured = os.environ.get("PUMA_KLARF_DIR") or (store and store.get_preferences().get("klarf_dir"))
+    if configured:
+        return Path(configured)
+    root = store.path.parent if store else Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Puma9980UI"
+    return root / "KlarfDir"
+
+
 def default_recipes_root() -> Path:
     """Folder that holds one directory per inspection recipe."""
     configured = os.environ.get("PUMA_RECIPES_DIR", "").strip()
@@ -62,42 +72,84 @@ def default_recipes_root() -> Path:
     return local_data / "Puma9980UI" / "Recipes"
 
 
-def segmentation_paths(root, image_set):
+def _capture_id(value):
+    return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+
+
+def capture_paths(root, image_set):
     """Resolve portable capture IDs only within this machine's Images directory."""
-    if not isinstance(image_set, str) or len(image_set) != 32 or any(
-        c not in "0123456789abcdef" for c in image_set
-    ):
+    if not _capture_id(image_set):
         return ()
     folder = Path(root) / image_set
-    return tuple(folder / f"Ch{n}.png" for n in (1, 2, 3))
+    paths = tuple(folder / f"Ch{n}.png" for n in (1, 2, 3))
+    try:
+        if folder.resolve().parent != Path(root).resolve() or any(p.is_symlink() for p in paths):
+            return ()
+    except (OSError, RuntimeError):
+        return ()
+    return paths
 
 
-def _save_segmentation_images(recipe, root):
-    # Never replace a capture referenced by another copy of the recipe.
+segmentation_paths = capture_paths  # Also used by older segmentation clients.
+
+
+def _save_capture(root, pending):
+    """Allocate a fresh folder so re-grabbing never changes another recipe's images."""
+    if not isinstance(pending, (tuple, list)) or len(pending) != 3:
+        raise ValueError("A capture requires three channel images.")
+    data = [base64.b64decode(encoded, validate=True) for encoded in pending]
+    image_set = uuid4().hex
+    paths = capture_paths(root, image_set)
+    if not paths:
+        raise OSError(f"Cannot access the local image directory {root}")
+    paths[0].parent.mkdir(parents=True)
+    try:
+        for path, contents in zip(paths, data):
+            path.write_bytes(contents)
+    except OSError:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        paths[0].parent.rmdir()
+        raise
+    return image_set
+
+
+def _save_inspection_images(recipe, root):
     for test in recipe.get("tests") or []:
         if not isinstance(test, dict):
             continue
-        for site in (test.get("segmentation") or {}).get("sites") or []:
+        segmentation = test.get("segmentation") or {}
+        for site in segmentation.get("sites") or []:
             pending = site.pop("pending_images", None)
             if pending is None and site.get("photo_rect") and site.get("grabbed") and not site.get("image_set"):
                 from .modules.inspection_tests.segmentation_grab import _encode_image, site_image
                 pending = [_encode_image(site_image(site, c)) for c in (1, 2, 3)]
-            if pending is None:
+            if pending is not None:
+                site["image_set"] = _save_capture(root, pending)
+        sdi = segmentation.get("sdi") or {}
+        if sdi.get("groups"):
+            _save_sdi_images(sdi, test.get("care_areas") or {}, root)
+
+
+def _save_sdi_images(sdi, care, root):
+    from .modules.inspection_tests.sdi_analysis import box_results, channel_image, pixel_box
+    from .modules.inspection_tests.segmentation_grab import _encode_image
+
+    source = care if care.get("photo_rect") else sdi
+    for record in sdi["groups"].values():
+        boxes = record.get("image_boxes") or [record.get("image_box") or sdi.get("image_box")]
+        if not record.get("box_results") and record.get("feature_score") is not None:
+            record["box_results"] = box_results(record, len(boxes))
+        for i, result in enumerate(record.get("box_results") or []):
+            if not result:
                 continue
-            if len(pending) != 3:
-                raise ValueError("A segmentation capture requires three channel images.")
-            image_set = uuid4().hex
-            paths = segmentation_paths(root, image_set)
-            paths[0].parent.mkdir(parents=True)
-            try:
-                for path, encoded in zip(paths, pending):
-                    path.write_bytes(base64.b64decode(encoded, validate=True))
-            except (OSError, ValueError):
-                for path in paths:
-                    path.unlink(missing_ok=True)
-                paths[0].parent.rmdir()
-                raise
-            site["image_set"] = image_set
+            pending = result.pop("pending_images", None)
+            if pending is None and "image_set" not in result and i < len(boxes) and boxes[i]:
+                # Older simulator measurements have coordinates but no stored pixels.
+                rect = pixel_box(boxes[i])
+                pending = [_encode_image(channel_image(source, rect, ch)) for ch in (1, 2, 3)]
+            if pending is not None:
+                result["image_set"] = _save_capture(root, pending)
 
 
 def safe_recipe_part(value, fallback: str) -> str:
@@ -131,7 +183,48 @@ def _xml_text(value) -> str:
     )
 
 
-def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iterable[str]] = None) -> Path:
+def _publish_sdi_links(folder, recipe, images_root):
+    """Publish Explorer links for people. Loading never follows an imported shortcut."""
+    targets = []
+    for test in recipe.get("tests") or []:
+        sdi = (test.get("segmentation") or {}).get("sdi") or {}
+        for group in (sdi.get("groups") or {}).values():
+            for result in group.get("box_results") or []:
+                paths = capture_paths(images_root, (result or {}).get("image_set"))
+                if paths:
+                    targets.append(paths[0].parent.absolute())
+    suffix = ".lnk" if os.name == "nt" else ""
+    existing = {p for p in folder.glob(f"SdiImages-*{suffix}")
+                if p.stem.removeprefix("SdiImages-").isdigit() and p.suffix == suffix}
+    if not targets and not existing:
+        return
+    from .qt_compat import QFile, QFileInfo
+
+    def managed_target(link):
+        path = Path(QFileInfo(str(link)).symLinkTarget())
+        return path if path.parent.name == "Images" and _capture_id(path.name) else None
+
+    for number, target in enumerate(dict.fromkeys(targets), 1):
+        link = folder / f"SdiImages-{number}{suffix}"
+        if link in existing:
+            existing.remove(link)
+            previous = managed_target(link)
+            if not previous or previous == target:
+                continue
+        temp = folder / f".sdi-{uuid4().hex}{suffix}"
+        if not QFile.link(str(target), str(temp)):
+            raise OSError(f"Cannot create SDI image link for {target}")
+        try:
+            temp.replace(link)
+        finally:
+            temp.unlink(missing_ok=True)
+    for link in existing:
+        if managed_target(link):
+            link.unlink()
+
+
+def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iterable[str]] = None,
+                        *, images_root=None) -> Path:
     """Write the recipe directory Recipe Explorer opens."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -163,10 +256,9 @@ def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iter
         '<?xml version="1.0" encoding="utf-8"?>\n<DataAnalysis/>\n',
         encoding="utf-8",
     )
-    sample_plans = []
+    master = recipe_master(recipe.get("tests"), recipe.get("master_sample_plan"))
     care_index = 1
     for test in recipe.get("tests") or []:
-        sample_plans.append(test.get("sample_plan") or {})
         groups = ((test.get("care_areas") or {}).get("groups")) or []
         for group in groups:
             (folder / f"Care Area{care_index}.xml").write_text(
@@ -186,7 +278,7 @@ def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iter
     )
     (folder / "MasterSamplePlan.xml").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        f"<MasterSamplePlan>{_xml_text(json.dumps(sample_plans, ensure_ascii=False))}</MasterSamplePlan>\n",
+        f"<MasterSamplePlan>{_xml_text(json.dumps(master, ensure_ascii=False))}</MasterSamplePlan>\n",
         encoding="utf-8",
     )
     alignment = recipe.get("alignment") or {}
@@ -200,6 +292,7 @@ def write_recipe_folder(folder: Path, recipe: dict, history_lines: Optional[Iter
         )
     payload = deepcopy(recipe)
     payload["path"] = str(folder)
+    _publish_sdi_links(folder, recipe, images_root or default_recipes_root().parent / "Images")
     (folder / "recipe.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -240,15 +333,11 @@ def ensure_recipe_folder(recipe: dict, root: Path, history_lines: Optional[Itera
             or _within_directory(current, root)
         )
     )
-    if reusable:
-        recipe["path"] = str(write_recipe_folder(current, recipe, history_lines))
-        return current
-    if current_text.lower().endswith(".json"):
-        folder = recipe_folder_for(recipe, root)
-        write_recipe_folder(folder, recipe, history_lines)
+    folder = current if reusable else recipe_folder_for(recipe, root)
+    write_recipe_folder(folder, recipe, history_lines, images_root=Path(root).parent / "Images")
+    if not reusable and current_text.lower().endswith(".json"):
         return Path(current_text)
-    folder = recipe_folder_for(recipe, root)
-    recipe["path"] = str(write_recipe_folder(folder, recipe, history_lines))
+    recipe["path"] = str(folder)
     return folder
 
 
@@ -694,7 +783,7 @@ class RecipeStore:
 
     def save_recipe(self, recipe: dict, *, event: str = "Save Recipe", detail: str = "") -> dict:
         saved = self._normalize_recipe(recipe)
-        _save_segmentation_images(saved, self.images_root)
+        _save_inspection_images(saved, self.images_root)
         saved["last_modified"] = _now()
         saved["dirty"] = False
         managed_file = str(saved.get("path") or "").lower().endswith(".json")
@@ -719,16 +808,16 @@ class RecipeStore:
     def publish_recipe_folder(self, recipe: dict) -> Path:
         lines = history_log_lines(recipe, self.recipe_history(recipe))
         current = Path(str(recipe.get("path") or ""))
-        if str(recipe.get("path") or "").lower().endswith(".json"):
-            return write_recipe_folder(recipe_folder_for(recipe, self.recipes_root), recipe, lines)
-        if current.exists() and current.is_dir():
-            return write_recipe_folder(current, recipe, lines)
         folder = recipe_folder_for(recipe, self.recipes_root)
-        recipe["path"] = str(folder)
-        stored = self._find(recipe.get("id", ""))
-        if stored is not None:
-            stored["path"] = recipe["path"]
-        return write_recipe_folder(folder, recipe, lines)
+        if not str(recipe.get("path") or "").lower().endswith(".json"):
+            if recipe.get("path") and current.is_dir():
+                folder = current
+            else:
+                recipe["path"] = str(folder)
+                stored = self._find(recipe.get("id", ""))
+                if stored is not None:
+                    stored["path"] = recipe["path"]
+        return write_recipe_folder(folder, recipe, lines, images_root=self.images_root)
 
     def install_recipe_if_missing(
         self,

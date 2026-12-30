@@ -7,6 +7,8 @@ from io import StringIO
 from math import isfinite
 from pathlib import Path
 
+from ..die_grid import region_type
+from ..wafer_scale_profile import WSP_DEFAULTS
 from .sdi_parameters import CHANNELS, MASKS, SDIParameterPanel, SDI_FUSION_NAMES, SegmentHeader
 from .segment_map import (
     OWN, TYPES, SegmentMap, configure_sources, effective_channel, source_error, source_index,
@@ -43,16 +45,24 @@ from ...qt_compat import (
 )
 
 
+HLAT_DEFAULTS = {
+    "Threshold": 6.0,
+    "Noise": 1.0,
+    "ABSMIN": 80.0,
+    "Gradient": 0.2,
+    "Color": 0.2,
+}
+ARRAY_MODE_DEFAULTS = {"Threshold": 6.0, "Noise": 0.5, "ABSMIN": 40.0}
 ALGORITHM_PARAMETERS = {
-    "HLAT": ["Threshold", "Noise", "ABSMIN", "Gradient", "Color"],
-    "Secondary HLAT": ["Threshold", "Noise", "ABSMIN", "Gradient", "Color"],
+    "HLAT": list(HLAT_DEFAULTS),
+    "Secondary HLAT": list(HLAT_DEFAULTS),
     "FAST": ["Threshold"],
     "Secondary FAST": ["Threshold"],
     "AutoSens": [],
-    "ArrayMode": ["Threshold", "Noise", "ABSMIN"],
-    "Secondary ArrayMode": ["Threshold", "Noise", "ABSMIN"],
-    "Secondary Wafer Scale Profile": ["Mean Threshold", "Max Threshold"],
-    "Wafer Scale Profile": ["Mean Threshold", "Max Threshold"],
+    "ArrayMode": list(ARRAY_MODE_DEFAULTS),
+    "Secondary ArrayMode": list(ARRAY_MODE_DEFAULTS),
+    "Secondary Wafer Scale Profile": list(WSP_DEFAULTS),
+    "Wafer Scale Profile": list(WSP_DEFAULTS),
     "CF2": ["Threshold", "Noise"],
     "CF3": ["Threshold", "Noise"],
     "Secondary CF2": ["Threshold", "Noise"],
@@ -60,6 +70,7 @@ ALGORITHM_PARAMETERS = {
     "GAP Max Threshold": ["Max Threshold"],
     "GAP Local Noise Filter": ["Local Noise", "Suppression Threshold"],
 }
+GAP_FIELDS = {"Max Threshold": "GAP Max Threshold", "Local Noise": "GAP Local Noise Filter"}
 ALGORITHM_GROUPS = {
     "Primary Test Parameters": [
         "HLAT",
@@ -77,10 +88,11 @@ ALGORITHM_GROUPS = {
         "Secondary CF2",
         "Secondary CF3",
     ],
-    "GAP": ["GAP Max Threshold", "GAP Local Noise Filter"],
+    "GAP": list(GAP_FIELDS.values()),
 }
 PARAMETER_OBJECTS = ("Sensitivity", "Seg0", "Seg1")
 EXCLUSIVE_ALGORITHMS = {"HLAT", "FAST", "AutoSens"}
+AUTOSENS_MODES = ("Production", "Engineering")
 SECONDARY_ALGORITHMS = {
     "Secondary HLAT",
     "Secondary FAST",
@@ -89,8 +101,11 @@ SECONDARY_ALGORITHMS = {
     "Secondary CF2",
     "Secondary CF3",
 }
-PRIMARY_DETECTION = {"HLAT", "FAST", "AutoSens", "ArrayMode", "CF2", "CF3"}
+PRIMARY_DETECTION = {"HLAT", "FAST", "AutoSens", "ArrayMode", "Wafer Scale Profile", "CF2", "CF3"}
 POSTFILTERS = {"None", "Off", "Weak", "Medium", "Strong"}
+HLAT_CF_DEFAULTS = {"Threshold": 2.0, "Noise": 0.5, "MinDiff": 80.0}
+DECOUPLED_DEFAULTS = {"MinDiff": 80.0, "Gradient": 0.2, "Noise": 1.0, "Color": 0.2, "Postfilter": "Weak"}
+DECOUPLED_KEYS = {"HLAT": "decoupled_cf", "Secondary HLAT": "secondary_decoupled_cf"}
 FUSION_FLAVOR_NAMES = [
     "Channel 1 + Channel 2",
     "Channel 1 + Channel 3",
@@ -101,6 +116,20 @@ FUSION_FLAVOR_NAMES = [
 
 def _fusion_base_algorithm(name: str) -> str:
     return name.removeprefix("Secondary ")
+
+
+def region_flavors(state, region, algorithm):
+    """Older parameter files supply one shared set of fusion defaults."""
+    config = state["regions"][region]["algorithms"][algorithm]
+    return config.get("flavors", state["fusion_flavors"][_fusion_base_algorithm(algorithm)])
+
+
+def set_algorithm_run(config, enabled, channel=None):
+    """A channel switch applies to its sensitivity and both segment switches."""
+    for index, flags in enumerate(config["segment_run"]):
+        if channel is None or channel == index:
+            flags.update(dict.fromkeys(PARAMETER_OBJECTS, enabled))
+    config["run"] = any(any(flags.values()) for flags in config["segment_run"])
 
 
 def _default_sdi_mode() -> dict:
@@ -135,11 +164,19 @@ def _algorithm_defaults(name: str) -> dict:
         "ABSMIN": 0.0,
         "Gradient": 0.0,
         "Color": 0.0,
-        "Mean Threshold": 800.0,
         "Max Threshold": 1500.0,
         "Local Noise": 0.01,
         "Suppression Threshold": 0.0,
     }
+    base = _fusion_base_algorithm(name)
+    if base == "HLAT":
+        values.update(HLAT_DEFAULTS)
+    elif base == "ArrayMode":
+        values.update(ARRAY_MODE_DEFAULTS)
+    elif base == "Wafer Scale Profile":
+        values.update(WSP_DEFAULTS)
+    elif base == "FAST":
+        values["Threshold"] = 6.0
     channels = [
         {parameter: values[parameter] for parameter in ALGORITHM_PARAMETERS[name]}
         for _ in range(3)
@@ -147,6 +184,7 @@ def _algorithm_defaults(name: str) -> dict:
     run_by_default = name == "HLAT"
     return {
         "run": run_by_default,
+        **({"fusion": HLAT_CF_DEFAULTS.copy(), "fusion_run": False} if base == "HLAT" else {}),
         "channels": channels,
         "segments": [
             {
@@ -189,21 +227,8 @@ def default_sensitivity_state(region_names=None) -> dict:
             "max_bw": {},
         },
         "decouple_channel_fusion": False,
-        "decoupled_cf": {
-            name: [
-                {
-                    "Threshold": 2.0,
-                    "Noise": 1.0,
-                    "ABSMIN": 0.0,
-                    "Color": 0.0,
-                    "Gradient": 0.0,
-                    "MinDiff": 0.0,
-                    "Postfilter": "None",
-                }
-                for _ in range(3)
-            ]
-            for name in names
-        },
+        **{key: {name: [DECOUPLED_DEFAULTS.copy() for _ in range(3)] for name in names}
+           for key in DECOUPLED_KEYS.values()},
         "fusion_flavors": {
             algorithm: [
                 {"name": name, "enabled": False, "threshold": 45.0}
@@ -216,6 +241,7 @@ def default_sensitivity_state(region_names=None) -> dict:
             for _ in range(3)
         ],
         "autosens_mode": "Production",
+        "win_image_data_collection": "OFF",
         "post_filter": "None",
         "dark_defect_factor": 1.0,
         "runtime_alignment": {
@@ -240,7 +266,7 @@ def remap_sensitivity_region(parameters, old_name, new_name):
     segmentation = parameters.get("segmentation") or {}
     vnc = sensitivity.get("vnc") or {}
     for owner, key in (
-        (sensitivity, "regions"), (sensitivity, "decoupled_cf"),
+        (sensitivity, "regions"), (sensitivity, "decoupled_cf"), (sensitivity, "secondary_decoupled_cf"),
         (segmentation, "regions"), (vnc, "max_bw"), (vnc, "analysis"),
     ):
         settings = owner.get(key)
@@ -277,8 +303,8 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
                 result[key] = deepcopy(value)
         for name, region in (state.get("regions") or {}).items():
             result["regions"][name] = deepcopy(region)
-    for name in names:
-        region = result["regions"].setdefault(name, default_sensitivity_state([name])["regions"][name])
+    for region in result["regions"].values():
+        region.setdefault("enable_remap", False)
         algorithms = region.setdefault("algorithms", {})
         for algorithm in ALGORITHM_PARAMETERS:
             supplied = algorithms.get(algorithm)
@@ -331,6 +357,13 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
                     for channel_index in range(3)
                 ],
             }
+            config = algorithms[algorithm]
+            if algorithm in DECOUPLED_KEYS:
+                fusion = supplied.get("fusion") or {}
+                config["fusion"] = {key: fusion.get(key, value) for key, value in HLAT_CF_DEFAULTS.items()}
+            if not config["run"] or not any(any(flags.values()) for flags in config["segment_run"]):
+                # Legacy recipes sometimes set just the region switch.
+                set_algorithm_run(config, bool(config["run"]))
     vnc = result.setdefault("vnc", {})
     if legacy_vnc is not None:
         vnc["enabled"] = legacy_vnc
@@ -343,16 +376,21 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
     vnc.setdefault("data_source", "")
     result["variable_noise_control"] = bool(vnc["enabled"])
     defaults = default_sensitivity_state(list(result["regions"]))
-    decoupled = result.setdefault("decoupled_cf", {})
-    for name in result["regions"]:
-        channels = list(decoupled.get(name) or [])
-        while len(channels) < 3:
-            channels.append({})
-        for index in range(3):
-            merged = deepcopy(defaults["decoupled_cf"][name][index])
-            merged.update(channels[index] if isinstance(channels[index], dict) else {})
-            channels[index] = merged
-        decoupled[name] = channels[:3]
+    # Older recipes shared the decoupled channels between primary and secondary HLAT.
+    for key in DECOUPLED_KEYS.values():
+        source = result.get(key) or {}
+        if key == "secondary_decoupled_cf" and isinstance(state, dict) and key not in state:
+            source = result["decoupled_cf"]
+        result[key] = {}
+        for name in result["regions"]:
+            channels = list(source.get(name) or [])
+            result[key][name] = []
+            for index in range(3):
+                item = channels[index] if index < len(channels) else {}
+                values = DECOUPLED_DEFAULTS.copy()
+                if isinstance(item, dict):
+                    values.update(item)
+                result[key][name].append(values)
     flavors = result.setdefault("fusion_flavors", {})
     for algorithm in ("CF2", "CF3"):
         stored = {
@@ -364,11 +402,12 @@ def normalized_sensitivity_state(state: dict | None, region_names=None) -> dict:
             {**deepcopy(item), **deepcopy(stored.get(item["name"], {}))}
             for item in defaults["fusion_flavors"][algorithm]
         ]
-    cib = list(result.get("cib") or [])
+    cib = list(state.get("cib") or []) if isinstance(state, dict) else []
     while len(cib) < 3:
         cib.append({})
     result["cib"] = [
-        {**deepcopy(defaults["cib"][index]), **(cib[index] if isinstance(cib[index], dict) else {})}
+        {**deepcopy(defaults["cib"][index]), "preconvolver": result["preconvolver"],
+         **(cib[index] if isinstance(cib[index], dict) else {})}
         for index in range(3)
     ]
     runtime_alignment = result.setdefault("runtime_alignment", {})
@@ -472,26 +511,54 @@ def analyze_bandwidth_csv(text, region_names):
     return report
 
 
-def validate_sensitivity(state: dict) -> list[str]:
+def _preprocessing_settings(state):
+    return (state["histogram_remap"], state["preconvolver"], state["cib"], state["vnc"],
+            {name: bool(region.get("enable_remap")) for name, region in state["regions"].items()})
+
+
+def validate_sensitivity(state: dict, region_types=None) -> list[str]:
     state = normalized_sensitivity_state(state, list((state or {}).get("regions", {})) or None)
     errors = []
-    active_exclusive = set()
-    for region_name, region in state.get("regions", {}).items():
-        active = [
-            name for name, config in region.get("algorithms", {}).items()
-            if config.get("run")
-        ]
-        active_exclusive.update(EXCLUSIVE_ALGORITHMS.intersection(active))
-        if not active:
-            errors.append(f"{region_name}: no sensitivity algorithm is enabled")
-    if len(active_exclusive) > 1:
-        errors.append("HLAT, FAST, and AutoSens cannot run in the same test")
     all_active = {
         name
         for region in state["regions"].values()
         for name, config in region["algorithms"].items()
-        if config.get("run")
+        if config.get("run") or config.get("fusion_run")
     }
+    if state["autosens_mode"] not in AUTOSENS_MODES:
+        errors.append("AutoSens mode must be Production or Engineering")
+    for region_name, region in state.get("regions", {}).items():
+        active = [
+            name for name, config in region.get("algorithms", {}).items()
+            if config.get("run") or config.get("fusion_run")
+        ]
+        # AutoSens and WSP can be restricted to a subset of the test's regions.
+        if not active and all_active.isdisjoint({"AutoSens", "Wafer Scale Profile"}):
+            errors.append(f"{region_name}: no sensitivity algorithm is enabled")
+        prefix = f"{region_name}: " if len(state["regions"]) > 1 else ""
+        if "GAP Max Threshold" in active and {"HLAT", "FAST", "ArrayMode", "Wafer Scale Profile"}.isdisjoint(active):
+            errors.append(prefix + "GAP Max Threshold requires HLAT, FAST, ArrayMode, or Wafer Scale Profile")
+        if "GAP Local Noise Filter" in active and not {"HLAT", "FAST", "CF2"}.intersection(active):
+            errors.append(prefix + "GAP Local Noise Filter requires HLAT, FAST, or CF2")
+        if region.get("enable_remap") and (region_types or {}).get(region_name, region.get("region_type")) == "Array":
+            errors.append(f"{region_name}: Projection Remap is only available for Logic regions")
+        for algorithm in ("CF2", "CF3", "Secondary CF2", "Secondary CF3"):
+            flavors = region_flavors(state, region_name, algorithm)
+            try:
+                thresholds = [float(item["threshold"]) for item in flavors]
+                valid = ([item["name"] for item in flavors] == FUSION_FLAVOR_NAMES
+                         and all(isfinite(t) and t >= 0 for t in thresholds)
+                         and all(isinstance(item["enabled"], bool) for item in flavors))
+            except (KeyError, TypeError, ValueError):
+                valid = False
+            if not valid:
+                errors.append(f"{region_name}: invalid {algorithm} flavor thresholds")
+            elif algorithm in active and not any(item["enabled"] for item in flavors):
+                errors.append(f"{prefix}{algorithm} requires at least one Channel Fusion Flavor")
+    if len(EXCLUSIVE_ALGORITHMS.intersection(all_active)) > 1 or (
+        "AutoSens" in all_active and {"Secondary HLAT", "Secondary FAST"}.intersection(all_active)
+    ):
+        errors.append("HLAT, FAST, and AutoSens cannot run in the same test")
     for region_name, region in state["regions"].items():
         for algorithm, config in region["algorithms"].items():
             expected = ALGORITHM_PARAMETERS[algorithm]
@@ -522,27 +589,22 @@ def validate_sensitivity(state: dict) -> list[str]:
     if state.get("enhanced_secondary_die"):
         if not SECONDARY_ALGORITHMS.intersection(all_active):
             errors.append("Enhanced Secondary Die requires a Secondary algorithm")
-    elif SECONDARY_ALGORITHMS.intersection(all_active):
-        errors.append("Secondary algorithms require Enhanced Secondary Die")
-    if "GAP Max Threshold" in all_active and not {
-        "HLAT",
-        "FAST",
-        "ArrayMode",
-    }.intersection(all_active):
-        errors.append("GAP Max Threshold requires HLAT, FAST, or ArrayMode")
-    if "GAP Local Noise Filter" in all_active and not {"HLAT", "FAST"}.intersection(all_active):
-        errors.append("GAP Local Noise Filter requires HLAT or FAST")
+    else:
+        if SECONDARY_ALGORITHMS.intersection(all_active):
+            errors.append("Secondary algorithms require Enhanced Secondary Die")
+        try:
+            factor = float(state["secondary_die_factor"])
+        except (TypeError, ValueError):
+            factor = 0
+        if not 0.1 <= factor <= 10:
+            errors.append("Secondary Die Factor must be between 0.1 and 10")
+    if state.get("preconvolver") not in POSTFILTERS - {"Off"}:
+        errors.append("Preconvolver must be None, Weak, Medium, or Strong")
     if state.get("decouple_channel_fusion") and not {
         "HLAT",
         "Secondary HLAT",
     }.intersection(all_active):
         errors.append("Decoupled Channel Fusion requires HLAT or Secondary HLAT")
-    for algorithm in ("CF2", "CF3", "Secondary CF2", "Secondary CF3"):
-        flavor_algorithm = _fusion_base_algorithm(algorithm)
-        if algorithm in all_active and not any(
-            item.get("enabled") for item in state["fusion_flavors"][flavor_algorithm]
-        ):
-            errors.append(f"{algorithm} requires at least one Channel Fusion Flavor")
     for channel_index, values in enumerate(state.get("cib", []), start=1):
         try:
             numeric = [
@@ -569,12 +631,21 @@ def validate_sensitivity(state: dict) -> list[str]:
             values = vnc.get("max_bw", {}).get(name, [])
             if len(values) != 3 or any(not 0 < float(value) <= 10000 for value in values):
                 errors.append(f"{name}: VNC MaxBW requires three values from 0 to 10000")
-    for region_name, channels in state.get("decoupled_cf", {}).items():
-        for channel_index, values in enumerate(channels, start=1):
-            if values.get("Postfilter") not in POSTFILTERS:
-                errors.append(
-                    f"{region_name}, channel {channel_index}: invalid Channel Fusion Postfilter"
-                )
+    for algorithm, key in DECOUPLED_KEYS.items():
+        for name, region in state["regions"].items():
+            fusion = region["algorithms"][algorithm]["fusion"]
+            for index, values in enumerate([fusion, *state[key][name]]):
+                label = f"{name}, {algorithm} CF" + (f", channel {index}" if index else "")
+                if index and values.get("Postfilter") not in POSTFILTERS:
+                    errors.append(f"{label}: invalid Channel Fusion Postfilter")
+                fields = DECOUPLED_DEFAULTS if index else HLAT_CF_DEFAULTS
+                for field in fields.keys() - {"Postfilter"}:
+                    try:
+                        value = float(values[field])
+                    except (TypeError, ValueError):
+                        value = -1
+                    if not isfinite(value) or value < 0:
+                        errors.append(f"{label}: {field} must be finite and nonnegative")
     runtime_alignment = state.get("runtime_alignment", {})
     if runtime_alignment.get("max_y_init_shift") not in (0, 1):
         errors.append("RTA+ MaxYInitShift must be 0 or 1")
@@ -828,11 +899,11 @@ class DecoupledChannelFusionDialog(QDialog):
                     f"{region_name}: all Channel Fusion values must be numeric.",
                 )
                 return
-            if not all(isfinite(value) for value in values.values()):
+            if not all(isfinite(value) and value >= 0 for value in values.values()):
                 QMessageBox.warning(
                     self,
                     "Decoupled Channel Fusion",
-                    f"{region_name}: Channel Fusion values must be finite.",
+                    f"{region_name}: Channel Fusion values must be finite and nonnegative.",
                 )
                 return
             values["Postfilter"] = self.table.cellWidget(row, 6).currentText()
@@ -969,7 +1040,6 @@ class AdvancedAlgorithmParametersDialog(QDialog):
         ("EventJobHdr", "CollectVOSensitiveData", ("runtime_alignment", "collect_vo_sensitive_data"), "flag"),
         ("EventJobHdr", "bEnableHistogramRemap", ("histogram_remap",), "bool"),
         ("PreProcessing", "PostFilter", ("post_filter",), "text"),
-        ("PreProcessing", "Preconvolver", ("preconvolver",), "text"),
         ("Detection", "EnhancedSecondaryDie", ("enhanced_secondary_die",), "bool"),
         ("Detection", "SecondaryDieFactor", ("secondary_die_factor",), "float"),
         ("Detection", "DarkDefectFactor", ("dark_defect_factor",), "float"),
@@ -979,23 +1049,43 @@ class AdvancedAlgorithmParametersDialog(QDialog):
         ("DefectFilters", "TopRatio", ("defect_filters", "top_ratio"), "float"),
     ]
 
-    def __init__(self, state, parent=None):
+    def __init__(self, state, parent=None, *, region_types=None):
         super().__init__(parent)
         region_names = list((state or {}).get("regions", {})) or None
         self.state = normalized_sensitivity_state(state, region_names)
+        self.region_types = region_types or {}
         self.result_state = None
         self.setWindowTitle("Algorithm Parameters")
         self.resize(720, 560)
         root = QVBoxLayout(self)
+        general = root
+        self.fusion_panel = None
+        if self.state["decouple_channel_fusion"]:
+            from .fusion_parameters import FusionParameters
+            self.resize(918, 624)
+            tabs = QTabWidget()
+            selected = parent.algorithm.currentText() if isinstance(parent, SensitivityDialog) else "HLAT"
+            if selected != "Secondary HLAT" or not self.state["enhanced_secondary_die"]:
+                selected = "HLAT"
+            region = (parent.region_selector.currentText() if isinstance(parent, SensitivityDialog)
+                      else next(iter(self.state["regions"])))
+            self.fusion_panel = FusionParameters(self.state, selected, region)
+            tabs.addTab(self.fusion_panel, "Channel Fusion")
+            settings = QWidget()
+            general = QVBoxLayout(settings)
+            tabs.addTab(settings, "General")
+            root.addWidget(tabs)
         path = QLabel(
-            "Algorithm > DarkFieldDetectionParameters. Double-click a Value to edit it."
+            "Advanced setup requires PUMA Applications training. Double-click a value to edit it. "
+            "Re-optimize detection after any preprocessing change."
         )
-        root.addWidget(path)
+        path.setWordWrap(True)
+        general.addWidget(path)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Parameter", "Value"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        root.addWidget(self.tree, 1)
+        general.addWidget(self.tree, 1)
 
         algorithm = QTreeWidgetItem(["Algorithm", ""])
         detection = QTreeWidgetItem(["DarkFieldDetectionParameters", ""])
@@ -1003,7 +1093,15 @@ class AdvancedAlgorithmParametersDialog(QDialog):
         self.tree.addTopLevelItem(algorithm)
         sections = {}
         self.parameter_items = []
-        for section, label, value_path, value_type in self.FIELD_SPECS:
+        fields = list(self.FIELD_SPECS)
+        for index in range(3):
+            for key, kind in (("L0", "float"), ("K", "float"), ("preconvolver", "text")):
+                fields.append(("PreProcessing", f"Channel {index + 1} {key.capitalize() if kind == 'text' else key}",
+                               ("cib", index, key), kind))
+        for name in self.state["regions"]:
+            fields.append(("PreProcessing", f"Projection Remap ({name})",
+                           ("regions", name, "enable_remap"), "bool"))
+        for section, label, value_path, value_type in fields:
             parent_item = sections.get(section)
             if parent_item is None:
                 parent_item = QTreeWidgetItem([section, ""])
@@ -1018,6 +1116,10 @@ class AdvancedAlgorithmParametersDialog(QDialog):
                 text = str(value)
             item = QTreeWidgetItem([label, text])
             item.setFlags(item.flags() | Qt.ItemIsEditable)
+            if value_path[0] == "regions" and self.region_types.get(value_path[1]) == "Array":
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable & ~Qt.ItemIsEnabled)
+                item.setToolTip(0, "Projection Remap is available for Logic regions only.")
+                item.setText(1, "0")
             item.setData(1, Qt.UserRole, (value_path, value_type))
             parent_item.addChild(item)
             self.parameter_items.append(item)
@@ -1028,7 +1130,7 @@ class AdvancedAlgorithmParametersDialog(QDialog):
             "Other boolean values use 0 or 1. PostFilter accepts None, Off, Weak, Medium, or Strong."
         )
         note.setWordWrap(True)
-        root.addWidget(note)
+        general.addWidget(note)
         footer = QHBoxLayout()
         footer.addStretch(1)
         apply_button = QPushButton("OK")
@@ -1076,7 +1178,7 @@ class AdvancedAlgorithmParametersDialog(QDialog):
         except (TypeError, ValueError) as exc:
             QMessageBox.warning(self, "Algorithm Parameters", str(exc))
             return
-        errors = validate_sensitivity(self.state)
+        errors = validate_sensitivity(self.state, self.region_types)
         if errors:
             QMessageBox.warning(self, "Algorithm Parameters", "\n".join(errors))
             return
@@ -1095,9 +1197,15 @@ class SensitivityDialog(QDialog):
         *,
         feature_vector_version="3.0A",
         segmentation_state=None,
+        region_types=None,
+        overview=False,
+        regional=False,
     ):
         super().__init__(parent)
         self.state = normalized_sensitivity_state(state, region_names)
+        self.initial_preprocessing = deepcopy(_preprocessing_settings(self.state))
+        self.region_types = {name: (region_types or {}).get(name, region_type({"name": name, **region}))
+                             for name, region in self.state["regions"].items()}
         self.result_state = None
         self.feature_vector_version = str(feature_vector_version or "")
         self.result_feature_vector_version = self.feature_vector_version
@@ -1124,8 +1232,14 @@ class SensitivityDialog(QDialog):
         root = QVBoxLayout(self)
         selectors = QHBoxLayout()
         selectors.addWidget(QLabel("Algo"))
+        self._overview_mode = overview
         self.algorithm = QComboBox()
         self.algorithm.addItems(self._available_algorithms())
+        if overview:
+            for name in ("AutoSens", "FAST", "HLAT", "ArrayMode", "Wafer Scale Profile"):
+                if any(r["algorithms"][name]["run"] for r in self.state["regions"].values()):
+                    self.algorithm.setCurrentText(name)
+                    break
         self.algorithm.currentTextChanged.connect(self._populate)
         self.algorithm.setMinimumWidth(210)
         selectors.addWidget(self.algorithm)
@@ -1223,9 +1337,13 @@ class SensitivityDialog(QDialog):
         region_tools.addWidget(copy_region)
         region_tools.addWidget(paste_region)
         region_tools.addStretch(1)
-        root.addLayout(region_tools)
+        region_bar = QWidget()
+        region_bar.setLayout(region_tools)
+        region_tools.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(region_bar)
         region_options = QHBoxLayout()
-        self.enable_remap = QCheckBox("Enable Remap for selected region")
+        self.enable_remap = QCheckBox("Projection Remap")
+        self.enable_remap.setToolTip("Enable GAP projection remapping for the selected Logic region.")
         self.enable_remap.toggled.connect(self._remap_changed)
         region_options.addWidget(self.enable_remap)
         region_options.addStretch(1)
@@ -1290,21 +1408,63 @@ class SensitivityDialog(QDialog):
         algorithm_page_layout.addWidget(algorithm_scroll)
         self.tabs.addTab(algorithm_page, "Algorithm Parameters")
         root.addWidget(self.tabs, 1)
+        self.overview = self.regional = None
+        if overview:
+            from .sensitivity_regions import SensitivityOverview
+            self.setMinimumSize(0, 0)
+            self.resize(940, 600)
+            region_bar.hide()
+            self.tabs.hide()
+            self.overview = SensitivityOverview(self, advanced_algorithm, save_parameters,
+                                                load_parameters, delete_parameters)
+            root.addWidget(self.overview, 1)
+        elif regional:
+            from .sensitivity_regions import RegionalParameters
+            self.setWindowTitle("Algo Parameters")
+            self.setMinimumSize(880, 560)
+            self.resize(1020, 718)
+            for name, button in self.region_buttons.items():
+                button.setText("Region " + name)
+            self.regional = RegionalParameters(self)
+            self.tabs.setTabText(1, "SDI / Filters")
+            self.tabs.insertTab(1, self.regional, "Algorithm Parameters")
+            for title in ("e-Fence Segmentation", "e-Fence Parameters"):
+                index = self.tabs.insertTab(self.tabs.count() - 1, QWidget(), title)
+                self.tabs.setTabEnabled(index, False)
+                self.tabs.setTabToolTip(index, "e-Fence is unavailable in the simulator.")
+            self.tabs.setCurrentIndex(1)
+            self.tabs.currentChanged.connect(self._regional_tab_changed)
+            self.all_regions_button.hide()
         footer = QHBoxLayout()
         self.validation = QLabel()
         self.validation.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        footer.addWidget(self.validation, 1)
-        finish = QPushButton("OK")
+        if not overview:
+            footer.addWidget(self.validation, 1)
+        finish = QPushButton("Save" if regional else "OK")
         finish.clicked.connect(self._finish)
+        if overview:
+            finish.setDefault(True)
+            self.algorithm.setFocus()
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
         footer.addWidget(finish)
         footer.addWidget(cancel)
+        if overview:
+            finish.setMinimumWidth(112)
+            cancel.setMinimumWidth(112)
+            footer.addSpacing(12)
+            footer.addWidget(self.validation, 1)
         root.addLayout(footer)
         self._populate()
         self._populate_segmentation_table()
         self._refresh_fx_version()
         self._sync_region_buttons()
+
+    def _regional_tab_changed(self, index):
+        self.all_regions_button.setVisible(index == self.tabs.count() - 1)
+        if index == 1:
+            self._select_region(self.region_selector.currentText())
+            self.regional.refresh()
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "algorithm_scroll", None) and event.type() == QEvent.Show:
@@ -1363,7 +1523,7 @@ class SensitivityDialog(QDialog):
         if not hasattr(self, "algorithm_matrix") or not self.state["regions"]:
             return
         algorithm = self.algorithm.currentText()
-        if not algorithm:
+        if not algorithm or algorithm == "GAP":
             return
         region_name = self._selected_region()
         config = self.state["regions"][region_name]["algorithms"][algorithm]
@@ -1392,7 +1552,7 @@ class SensitivityDialog(QDialog):
                 self.algorithm_matrix.setItem(
                     row, column, QTableWidgetItem(f"{float(values.get(parameter, 0)):g}")
                 )
-            fusion_values = self.state["decoupled_cf"][region_name][0]
+            fusion_values = config.get("fusion", {})
             fusion_item = QTableWidgetItem(
                 f"{float(fusion_values[parameter]):g}" if parameter in fusion_values else "--"
             )
@@ -1414,7 +1574,7 @@ class SensitivityDialog(QDialog):
         fusion_run = QTableWidgetItem("")
         if algorithm in {"HLAT", "Secondary HLAT"}:
             fusion_run.setCheckState(
-                Qt.Checked if self.state.get("decouple_channel_fusion") else Qt.Unchecked
+                Qt.Checked if config["fusion_run"] else Qt.Unchecked
             )
             fusion_run.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
         else:
@@ -1441,13 +1601,12 @@ class SensitivityDialog(QDialog):
             if item.column() == 10:
                 if algorithm not in {"HLAT", "Secondary HLAT"}:
                     return
-                self.state["decouple_channel_fusion"] = checked
-                self.decouple_cf.setChecked(checked)
+                config["fusion_run"] = checked
             else:
                 fusion_algorithm = _fusion_base_algorithm(algorithm)
                 if checked and fusion_algorithm in {"CF2", "CF3"} and not any(
                     flavor.get("enabled")
-                    for flavor in self.state["fusion_flavors"][fusion_algorithm]
+                    for flavor in region_flavors(self.state, region_name, algorithm)
                 ):
                     QMessageBox.warning(
                         self,
@@ -1485,7 +1644,8 @@ class SensitivityDialog(QDialog):
             self._populate_algorithm_matrix()
             return
         if item.column() == 10:
-            self.state["decoupled_cf"][region_name][0][parameter] = value
+            if parameter in config.get("fusion", {}):
+                config["fusion"][parameter] = value
         else:
             channel_index = (item.column() - 1) // 3
             object_name = PARAMETER_OBJECTS[(item.column() - 1) % 3]
@@ -1805,7 +1965,7 @@ class SensitivityDialog(QDialog):
         cib.clicked.connect(self._cib_settings)
         layout.addWidget(cib, 1, 2, 1, 2)
         self.autosens_mode = QComboBox()
-        self.autosens_mode.addItems(["Production", "Engineering"])
+        self.autosens_mode.addItems(AUTOSENS_MODES)
         self.autosens_mode.setCurrentText(self.state.get("autosens_mode", "Production"))
         self.autosens_mode.currentTextChanged.connect(
             lambda value: self._set_value("autosens_mode", value)
@@ -1817,12 +1977,12 @@ class SensitivityDialog(QDialog):
         self.enhanced_secondary.toggled.connect(self._secondary_changed)
         layout.addWidget(self.enhanced_secondary, 2, 2, 1, 2)
         self.secondary_factor = QDoubleSpinBox()
-        self.secondary_factor.setRange(0.1, 10.0)
-        self.secondary_factor.setValue(float(self.state.get("secondary_die_factor", 1.0)))
+        self.secondary_factor.setMaximum(10.0)
+        self.secondary_factor.setSingleStep(0.1)
+        self._sync_secondary_controls()
         self.secondary_factor.valueChanged.connect(lambda value: self._set_value("secondary_die_factor", value))
         layout.addWidget(QLabel("Secondary Die Factor"), 3, 0)
         layout.addWidget(self.secondary_factor, 3, 1)
-        self.secondary_factor.setEnabled(not self.enhanced_secondary.isChecked())
         self.variable_noise = QCheckBox("Variable Noise Control")
         self.variable_noise.setChecked(bool(self.state.get("vnc", {}).get("enabled")))
         self.variable_noise.toggled.connect(self._vnc_enabled)
@@ -1911,6 +2071,8 @@ class SensitivityDialog(QDialog):
     def _set_value(self, key, value):
         self.state[key] = value
         self.changed = True
+        if key == "histogram_remap":
+            self._refresh_validation()
 
     def _set_filter(self, key, value):
         self.state["defect_filters"][key] = value
@@ -1928,9 +2090,29 @@ class SensitivityDialog(QDialog):
         self.state["runtime_alignment"]["max_y_init_shift"] = int(value)
         self.changed = True
 
+    def _sync_secondary_controls(self):
+        # Zero indicates an inactive factor. Keep the operator's last multiplier in the draft.
+        enhanced = bool(self.state["enhanced_secondary_die"])
+        self.enhanced_secondary.blockSignals(True)
+        self.enhanced_secondary.setChecked(enhanced)
+        self.enhanced_secondary.blockSignals(False)
+        spin = self.secondary_factor
+        spin.blockSignals(True)
+        spin.setMinimum(0 if enhanced else 0.1)
+        spin.setSpecialValueText("0" if enhanced else "")
+        spin.setValue(0 if enhanced else float(self.state["secondary_die_factor"]))
+        spin.setEnabled(not enhanced)
+        spin.blockSignals(False)
+
     def _secondary_changed(self, checked):
         self.state["enhanced_secondary_die"] = bool(checked)
-        self.secondary_factor.setEnabled(not checked)
+        if not checked:
+            for region in self.state["regions"].values():
+                for name in SECONDARY_ALGORITHMS:
+                    set_algorithm_run(region["algorithms"][name], False)
+                region["algorithms"]["Secondary HLAT"]["fusion_run"] = False
+            if not self.state.get("secondary_die_factor"):
+                self.state["secondary_die_factor"] = 1.0
         self.changed = True
         self._refresh_algorithm_choices()
 
@@ -1939,16 +2121,28 @@ class SensitivityDialog(QDialog):
         self.decoupled_button.setEnabled(
             self.decouple_cf.isEnabled() and bool(checked)
         )
+        self._refresh_validation()
 
     def _remap_changed(self, checked):
         if self._loading:
             return
+        if self.region_types.get(self._selected_region()) == "Array":
+            self._sync_remap()
+            return
         self.state["regions"][self._selected_region()]["enable_remap"] = bool(checked)
         self.changed = True
+        self._refresh_validation()
+
+    def _enforce_remap_types(self):
+        for name, region in self.state["regions"].items():
+            if self.region_types.get(name) == "Array" and region.get("enable_remap"):
+                region["enable_remap"] = False
+                self.changed = True
 
     def _sync_remap(self):
         if not hasattr(self, "enable_remap") or not self.state["regions"]:
             return
+        self.enable_remap.setEnabled(self.region_types.get(self._selected_region()) != "Array")
         self.enable_remap.blockSignals(True)
         self.enable_remap.setChecked(
             bool(self.state["regions"][self._selected_region()].get("enable_remap"))
@@ -1972,6 +2166,8 @@ class SensitivityDialog(QDialog):
             self._populate_algorithm_matrix()
             self._populate_sdi_panels()
             self._sync_region_buttons()
+            if self.regional:
+                self.regional.refresh()
 
     def _select_all_regions(self):
         self._all_regions_selected = True
@@ -2032,22 +2228,22 @@ class SensitivityDialog(QDialog):
         self._populate_segmentation_table()
 
     def _available_algorithms(self):
-        return list(ALGORITHM_PARAMETERS)
+        choices = [name for name in ALGORITHM_PARAMETERS
+                   if self.state["enhanced_secondary_die"] or name not in SECONDARY_ALGORITHMS]
+        if getattr(self, "overview", None) and self.overview.tabs.currentIndex() == 3:
+            return [a for a in choices if _fusion_base_algorithm(a) in ("HLAT", "CF2", "CF3")]
+        if self._overview_mode:
+            return [a for a in choices if a not in GAP_FIELDS.values()] + ["GAP"]
+        return choices
 
     def _algorithm_toggled(self, algorithm, checked):
         if self._loading:
             return
         region_name = self.region_selector.currentText() or next(iter(self.state["regions"]))
         config = self.state["regions"][region_name]["algorithms"][algorithm]
-        if checked and algorithm in SECONDARY_ALGORITHMS:
-            self.state["enhanced_secondary_die"] = True
-            self.enhanced_secondary.blockSignals(True)
-            self.enhanced_secondary.setChecked(True)
-            self.enhanced_secondary.blockSignals(False)
-            self.secondary_factor.setEnabled(False)
         fusion_algorithm = _fusion_base_algorithm(algorithm)
         if checked and fusion_algorithm in {"CF2", "CF3"} and not any(
-            flavor.get("enabled") for flavor in self.state["fusion_flavors"][fusion_algorithm]
+            flavor.get("enabled") for flavor in region_flavors(self.state, region_name, algorithm)
         ):
             QMessageBox.warning(
                 self,
@@ -2056,18 +2252,9 @@ class SensitivityDialog(QDialog):
             )
             self._sync_algorithm_checks()
             return
-        if checked and algorithm in EXCLUSIVE_ALGORITHMS:
-            for region in self.state["regions"].values():
-                for other in EXCLUSIVE_ALGORITHMS - {algorithm}:
-                    other_config = region["algorithms"][other]
-                    other_config["run"] = False
-                    for channel_runs in other_config["segment_run"]:
-                        for object_name in channel_runs:
-                            channel_runs[object_name] = False
-        config["run"] = bool(checked)
-        for channel_runs in config["segment_run"]:
-            for object_name in channel_runs:
-                channel_runs[object_name] = bool(checked)
+        if checked:
+            self._clear_conflicting_algorithms(algorithm)
+        set_algorithm_run(config, bool(checked))
         if algorithm in self._available_algorithms():
             self.algorithm.setCurrentText(algorithm)
         self.changed = True
@@ -2081,6 +2268,7 @@ class SensitivityDialog(QDialog):
         for algorithm, check in self.algorithm_checks.items():
             check.blockSignals(True)
             check.setVisible(True)
+            check.setEnabled(algorithm not in SECONDARY_ALGORITHMS or self.state["enhanced_secondary_die"])
             check.setChecked(bool(algorithms[algorithm].get("run")))
             check.blockSignals(False)
 
@@ -2092,19 +2280,21 @@ class SensitivityDialog(QDialog):
         return config["segments"][channel_index][object_name]
 
     def _refresh_algorithm_choices(self):
+        self._sync_secondary_controls()
         current = self.algorithm.currentText()
+        if not self.state["enhanced_secondary_die"]:
+            current = _fusion_base_algorithm(current)
         self.algorithm.blockSignals(True)
         self.algorithm.clear()
         self.algorithm.addItems(self._available_algorithms())
-        if current in self._available_algorithms():
-            self.algorithm.setCurrentText(current)
+        self.algorithm.setCurrentText(current)
         self.algorithm.blockSignals(False)
-        self._sync_algorithm_checks()
         self._populate()
 
     def _advanced_algorithm_parameters(self):
-        dialog = AdvancedAlgorithmParametersDialog(self.state, self)
+        dialog = AdvancedAlgorithmParametersDialog(self.state, self, region_types=self.region_types)
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        dialog.deleteLater()
         if result != QDialog.Accepted:
             return
         self.state = normalized_sensitivity_state(
@@ -2112,8 +2302,6 @@ class SensitivityDialog(QDialog):
         )
         self.histogram_remap.setChecked(bool(self.state.get("histogram_remap", True)))
         self.post_filter.setCurrentText(self.state.get("post_filter", "None"))
-        self.enhanced_secondary.setChecked(bool(self.state.get("enhanced_secondary_die")))
-        self.secondary_factor.setValue(float(self.state.get("secondary_die_factor", 1.0)))
         self.dark_defect_factor.setValue(float(self.state.get("dark_defect_factor", 1.0)))
         self.enable_rta.setChecked(
             bool(self.state["runtime_alignment"].get("enable_new_rta", True))
@@ -2142,9 +2330,15 @@ class SensitivityDialog(QDialog):
         if result == QDialog.Accepted:
             self.state["vnc"] = dialog.result_state
             self.state["variable_noise_control"] = dialog.result_state["enabled"]
-            self.variable_noise.setChecked(dialog.result_state["enabled"])
+            self._sync_vnc()
             self.changed = True
             self._refresh_validation()
+
+    def _sync_vnc(self):
+        # Updating the checkbox must not switch Collect Bandwidth to Apply.
+        previous = self.variable_noise.blockSignals(True)
+        self.variable_noise.setChecked(bool(self.state["vnc"].get("enabled")))
+        self.variable_noise.blockSignals(previous)
 
     def _save_parameters(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -2173,11 +2367,17 @@ class SensitivityDialog(QDialog):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Sensitivity Parameter Set", str(exc))
             return
+        if loaded["regions"].keys() != self.state["regions"].keys():
+            QMessageBox.warning(self, "Sensitivity Parameter Set", "The file contains regions outside this test.")
+            return
         self.state = loaded
+        self.autosens_mode.setCurrentText(loaded["autosens_mode"])
+        filters = loaded["defect_filters"]
+        self.process_filter.setChecked(bool(filters.get("run_process_noise_filter")))
+        for key, control in self.filter_controls.items():
+            control.setValue(float(filters.get(key, 0 if key == "intensity" else 1)))
         self.histogram_remap.setChecked(bool(self.state.get("histogram_remap", True)))
-        self.enhanced_secondary.setChecked(bool(self.state.get("enhanced_secondary_die")))
-        self.secondary_factor.setValue(float(self.state.get("secondary_die_factor", 1.0)))
-        self.variable_noise.setChecked(bool(self.state["vnc"].get("enabled")))
+        self._sync_vnc()
         self.decouple_cf.setChecked(bool(self.state.get("decouple_channel_fusion")))
         self.enable_rta.setChecked(bool(self.state["runtime_alignment"].get("enable_new_rta", True)))
         self.max_y_init_shift.setValue(int(self.state["runtime_alignment"].get("max_y_init_shift", 0)))
@@ -2207,14 +2407,15 @@ class SensitivityDialog(QDialog):
             QMessageBox.warning(self, "Sensitivity Parameter Set", str(exc))
 
     def _decoupled_settings(self):
+        key = DECOUPLED_KEYS[self.algorithm.currentText()]
         dialog = DecoupledChannelFusionDialog(
-            self.state["decoupled_cf"],
+            self.state[key],
             list(self.state["regions"]),
             self,
         )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
-            self.state["decoupled_cf"] = dialog.result_state
+            self.state[key] = dialog.result_state
             self.state["decouple_channel_fusion"] = True
             self.decouple_cf.setChecked(True)
             self.changed = True
@@ -2238,23 +2439,34 @@ class SensitivityDialog(QDialog):
                 "Select CF2 or CF3 to configure Channel Fusion Flavors.",
             )
             return
+        name = self._selected_region()
+        if fusion_algorithm == "CF2":
+            self._edit_cf2(name, algorithm)
+            return
         dialog = ChannelFusionFlavorDialog(
-            self.state["fusion_flavors"][fusion_algorithm],
+            region_flavors(self.state, name, algorithm),
             fusion_algorithm,
             self,
         )
         result = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
         if result == QDialog.Accepted:
-            self.state["fusion_flavors"][fusion_algorithm] = dialog.result_state
+            self.state["regions"][name]["algorithms"][algorithm]["flavors"] = dialog.result_state
             self.changed = True
             self._refresh_validation()
 
-    def _populate(self, *args):
-        self._loading = True
-        algorithm = self.algorithm.currentText()
-        if not algorithm:
-            self._loading = False
-            return
+    def _edit_cf2(self, name, algorithm="CF2"):
+        from .sensitivity_regions import ChannelFusion2Dialog
+        config = self.state["regions"][name]["algorithms"][algorithm]
+        dialog = ChannelFusion2Dialog(config, region_flavors(self.state, name, algorithm), self)
+        if dialog.exec() == QDialog.Accepted:
+            config.update(dialog.result_state)
+            if config["run"] and algorithm in SECONDARY_ALGORITHMS:
+                self.enhanced_secondary.setChecked(True)
+            self.changed = True
+        self._populate()
+        dialog.deleteLater()
+
+    def _populate_channel_table(self, algorithm):
         parameters = ALGORITHM_PARAMETERS[algorithm]
         object_name = self.parameter_object.currentText() or "Sensitivity"
         parameter_text = ", ".join(parameters) if parameters else "No editable numeric parameters"
@@ -2284,6 +2496,17 @@ class SensitivityDialog(QDialog):
                     QTableWidgetItem(f"{float(channel.get(parameter, 0)):g}"),
                 )
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+    def _populate(self, *args):
+        self._loading = True
+        self._enforce_remap_types()
+        algorithm = self.algorithm.currentText()
+        if not algorithm:
+            self._loading = False
+            return
+        # GAP combines two recipe entries only in the channel overview.
+        if algorithm != "GAP":
+            self._populate_channel_table(algorithm)
         self._loading = False
         selected_row = max(0, self.region_selector.currentIndex())
         if self.table.rowCount():
@@ -2292,12 +2515,30 @@ class SensitivityDialog(QDialog):
         self._sync_algorithm_checks()
         self._populate_algorithm_matrix()
         self._populate_sdi_panels()
-        supports_decoupled = algorithm in {"HLAT", "Secondary HLAT"}
+        base = _fusion_base_algorithm(algorithm)
+        fusion_tab = self.overview and self.overview.tabs.currentIndex() == 3
+        supports_decoupled = base == "HLAT" and (not self.overview or fusion_tab)
+        auto = algorithm == "AutoSens"
+        self.algorithm.setToolTip({
+            "GAP": "Edit Max Threshold and Local Noise by region. Use Edit Parameters to enable each GAP feature.",
+            "ArrayMode": "Use ArrayMode in quiet regions with a stable noise floor and no visible pattern, "
+                         "such as Fourier-filtered arrays or bare areas.",
+            "Wafer Scale Profile": "WSP detects large-scale defects when the raw region mean exceeds "
+                                   "Mean Threshold and the raw pixel intensity exceeds Max Threshold.",
+        }.get(base, ""))
+        self.post_filter.setEnabled(not fusion_tab and base not in ("FAST", "AutoSens", "Wafer Scale Profile", "GAP"))
+        self.enhanced_secondary.setEnabled(base not in ("AutoSens", "GAP"))
+        self.secondary_factor.setEnabled(not auto and not self.state["enhanced_secondary_die"])
+        self.dark_defect_factor.setEnabled(not fusion_tab and base not in ("ArrayMode", "AutoSens", "Wafer Scale Profile"))
         self.decouple_cf.setEnabled(supports_decoupled)
         self.decoupled_button.setEnabled(
             supports_decoupled and self.decouple_cf.isChecked()
         )
-        self.autosens_mode.setEnabled(algorithm == "AutoSens")
+        self.autosens_mode.setEnabled(auto)
+        if self.overview:
+            self.overview.refresh()
+        if self.regional:
+            self.regional.refresh()
         self._refresh_validation()
 
     def _item_changed(self, item):
@@ -2311,7 +2552,7 @@ class SensitivityDialog(QDialog):
             fusion_algorithm = _fusion_base_algorithm(algorithm)
             if enabled and fusion_algorithm in {"CF2", "CF3"} and not any(
                 flavor.get("enabled")
-                for flavor in self.state["fusion_flavors"][fusion_algorithm]
+                for flavor in region_flavors(self.state, region_name, algorithm)
             ):
                 QMessageBox.warning(
                     self,
@@ -2334,10 +2575,7 @@ class SensitivityDialog(QDialog):
                     item.setCheckState(Qt.Unchecked)
                     self._loading = False
                     return
-            config["run"] = enabled
-            for channel_runs in config["segment_run"]:
-                for object_name in channel_runs:
-                    channel_runs[object_name] = enabled
+            set_algorithm_run(config, enabled)
         else:
             parameter = ALGORITHM_PARAMETERS[algorithm][item.column() - 2]
             try:
@@ -2352,7 +2590,8 @@ class SensitivityDialog(QDialog):
         conflicts = set()
         for region in self.state["regions"].values():
             for algorithm in EXCLUSIVE_ALGORITHMS - {selected}:
-                if region["algorithms"][algorithm].get("run"):
+                settings = region["algorithms"][algorithm]
+                if settings.get("run") or settings.get("fusion_run"):
                     conflicts.add(algorithm)
         return conflicts
 
@@ -2402,12 +2641,31 @@ class SensitivityDialog(QDialog):
         self.changed = True
         self._populate()
 
+    def _clear_conflicting_algorithms(self, algorithm):
+        if algorithm not in EXCLUSIVE_ALGORITHMS:
+            return
+        for other in self._exclusive_conflicts(algorithm):
+            for region in self.state["regions"].values():
+                set_algorithm_run(region["algorithms"][other], False)
+                if other == "HLAT":
+                    region["algorithms"][other]["fusion_run"] = False
+        if algorithm in ("FAST", "AutoSens"):
+            self.decouple_cf.setChecked(False)
+        if algorithm == "AutoSens":
+            for region in self.state["regions"].values():
+                for name in ("Secondary HLAT", "Secondary FAST"):
+                    set_algorithm_run(region["algorithms"][name], False)
+                region["algorithms"]["Secondary HLAT"]["fusion_run"] = False
+            if not any(region["algorithms"][name]["run"]
+                       for region in self.state["regions"].values() for name in SECONDARY_ALGORITHMS):
+                self.enhanced_secondary.setChecked(False)
+
     def _apply_all(self):
         algorithm = self.algorithm.currentText()
         fusion_algorithm = _fusion_base_algorithm(algorithm)
-        if fusion_algorithm in {"CF2", "CF3"} and not any(
-            flavor.get("enabled")
-            for flavor in self.state["fusion_flavors"][fusion_algorithm]
+        if fusion_algorithm in {"CF2", "CF3"} and not all(
+            any(f.get("enabled") for f in region_flavors(self.state, name, algorithm))
+            for name in self.state["regions"]
         ):
             QMessageBox.warning(
                 self,
@@ -2415,35 +2673,28 @@ class SensitivityDialog(QDialog):
                 f"Enable at least one {algorithm} Channel Fusion Flavor first.",
             )
             return
-        if algorithm in EXCLUSIVE_ALGORITHMS:
-            for region in self.state["regions"].values():
-                for other in EXCLUSIVE_ALGORITHMS - {algorithm}:
-                    other_config = region["algorithms"][other]
-                    other_config["run"] = False
-                    for channel_runs in other_config["segment_run"]:
-                        for object_name in channel_runs:
-                            channel_runs[object_name] = False
+        self._clear_conflicting_algorithms(algorithm)
         for region in self.state["regions"].values():
             config = region["algorithms"][algorithm]
-            config["run"] = True
-            for channel_runs in config["segment_run"]:
-                for object_name in channel_runs:
-                    channel_runs[object_name] = True
+            set_algorithm_run(config, True)
         self.changed = True
         self._populate()
 
     def _refresh_validation(self):
-        errors = validate_sensitivity(self.state)
+        errors = validate_sensitivity(self.state, self.region_types)
         self.validation.setToolTip("\n".join(errors))
         if errors:
             self.validation.setText(" | ".join(errors))
             self.validation.setStyleSheet("color: #a82929;")
+        elif self.initial_preprocessing != _preprocessing_settings(self.state):
+            self.validation.setText("Preprocessing changed. Fully re-optimize detection before inspection.")
+            self.validation.setStyleSheet("color: #784800;")
         else:
             self.validation.setText("Sensitivity parameters are valid.")
             self.validation.setStyleSheet("color: #11752a;")
 
     def _finish(self):
-        errors = validate_sensitivity(self.state)
+        errors = validate_sensitivity(self.state, self.region_types)
         errors.extend(validate_segmentation_regions(self.segmentation_state["regions"]))
         if errors:
             QMessageBox.warning(self, "Sensitivity Parameters", "\n".join(errors))

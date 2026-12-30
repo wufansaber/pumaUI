@@ -177,18 +177,19 @@ class ManualGrayControlTests(unittest.TestCase):
         self.assertTrue(dialog.move_up.isEnabled())
         self.assertTrue(dialog.move_down.isEnabled())
 
-    def test_sample_plan_edge_method_and_value_have_attainable_states(self):
+    def test_sample_plan_storage_controls_replace_edge_and_coverage_editors(self):
         dialog = self.show_widget(SamplePlanDialog())
-        self.assertFalse(dialog.edge_method.isEnabled())
-        self.assertFalse(dialog.edge_value.isEnabled())
-        click(dialog.edge_enabled)
-        self.assertTrue(dialog.edge_method.isEnabled())
-        self.assertTrue(dialog.edge_value.isEnabled())
-        select_combo(dialog.edge_method, "To current stage position")
-        self.assertTrue(dialog.edge_method.isEnabled())
-        self.assertFalse(dialog.edge_value.isEnabled())
-        select_combo(dialog.edge_method, "In microns")
-        self.assertTrue(dialog.edge_value.isEnabled())
+        storage = dialog.command_buttons["Storage Sample Plan"]
+        apply = dialog.command_buttons["Apply Test Plan to Storage"]
+        for control in (storage, apply, dialog.grid_pitch, dialog.annular_value):
+            self.assertTrue(control.isVisible())
+        self.assertFalse(storage.isEnabled())
+        self.assertTrue(apply.isEnabled())
+        for name in ("edge_enabled", "edge_method", "edge_value", "edge_percent",
+                     "apply_edge_button", "coverage", "coverage_basis"):
+            self.assertFalse(hasattr(dialog, name))
+        click(apply)
+        self.assertIn("storage_sample_plan", dialog.state)
 
     def test_segmentation_break_editor_unlocks_only_for_a_selected_break(self):
         dialog = self.show_widget(SegmentationSetupDialog({}, [{"name": "Logic"}]))
